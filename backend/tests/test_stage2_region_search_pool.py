@@ -58,7 +58,7 @@ def _metrics(candidate_id: str, prefix_k: int, *, n: int, cv: float = 40.0) -> P
 
 
 def _patch_validate(monkeypatch, captured: dict | None = None):
-    def fake_validate(conn, *, req, admin_level, search_pool, anchor_df):
+    def fake_validate(conn, *, req, admin_level, search_pool, anchor_df, **kwargs):
         if captured is not None:
             captured["search_pool"] = list(search_pool)
 
@@ -69,6 +69,7 @@ def _patch_validate(monkeypatch, captured: dict | None = None):
                 {"region_code": "11110252", "similarity_score": 0.8},
             ]
             gate_summary = None
+            source_rows = None
 
         return V()
 

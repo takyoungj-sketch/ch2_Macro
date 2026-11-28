@@ -72,6 +72,15 @@ def _region_where_clauses(
     return column, clauses, params
 
 
+def select_candidate_regions(
+    df: pd.DataFrame, *, admin_level: str, region_codes: tuple[str, ...]
+) -> pd.DataFrame:
+    if df.empty:
+        return df
+    column = _ADMIN_LEVEL_COLUMN[admin_level]
+    return df.loc[df[column].astype("string").str.strip().isin(region_codes)]
+
+
 def region_counts_from_frame(
     df: pd.DataFrame,
     *,
@@ -79,11 +88,7 @@ def region_counts_from_frame(
 ) -> dict[str, int]:
     """built 원장의 canonical 지역코드별 거래건수를 계산한다."""
 
-    column = {
-        "sigungu": "sigungu_code",
-        "eupmyeondong": "eupmyeondong_code",
-        "beopjungri": "beopjungri_code",
-    }.get(admin_level)
+    column = _ADMIN_LEVEL_COLUMN.get(admin_level)
     if not column or column not in df.columns:
         return {}
     values = df[column].astype("string").str.strip()
@@ -209,6 +214,7 @@ def fetch_candidate_rows(
     include_partial: bool = False,
     enrich: bool = False,
     req=None,
+    defer_postprocessing: bool = False,
 ) -> pd.DataFrame:
     """후보 지역 원장을 조회한다. req가 있으면 분석 화면의 표본 필터를 같이 건다.
 
@@ -255,13 +261,20 @@ def fetch_candidate_rows(
         FROM built_transactions
         WHERE {where}
     """
-    from app.built.enrichment_join import apply_wrapped_zone_columns, wrap_tx_enrichment
+    from app.built.enrichment_join import wrap_tx_enrichment
 
     if outer_zones:
         params["zone_types"] = outer_zones
     sql = wrap_tx_enrichment(inner, enrich=enrich, zone_types=outer_zones or None)
     rows = conn.execute(text(sql), params).mappings().all()
     df = pd.DataFrame(rows)
+    if defer_postprocessing:
+        return df
+    return postprocess_candidate_rows(df, enrich=enrich, req=req)
+
+
+def postprocess_candidate_rows(df: pd.DataFrame, *, enrich: bool, req) -> pd.DataFrame:
+    """Apply pool-dependent filters in the same order for validation and fitting."""
     if df.empty:
         return df
     if req is not None and bool(getattr(req, "exclude_outliers_iqr", False)):
@@ -271,6 +284,8 @@ def fetch_candidate_rows(
         if df.empty:
             return df
     if enrich:
+        from app.built.enrichment_join import apply_wrapped_zone_columns
+
         df = apply_wrapped_zone_columns(df)
         if req is not None:
             from app.built.regression.age_backfill import apply_age_range, backfill_age_from_ledger

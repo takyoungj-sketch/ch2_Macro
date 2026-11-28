@@ -141,6 +141,9 @@ def run_stage2_twin(conn, inp: Stage2Input) -> RecommendationStage2:
         admin_level=inp.ctx.admin_level,
         search_pool=list(inp.blocks),
         anchor_df=inp.ctx.df,
+        local_ctx=inp.ctx,
+        fixed_blocks=twin1_blocks,
+        region_col=twin1_region_col,
     )
     chosen = [str(code).strip() for code in (inp.req.selected_twin_codes or []) if str(code).strip()]
     if chosen:
@@ -188,6 +191,7 @@ def run_stage2_twin(conn, inp: Stage2Input) -> RecommendationStage2:
         fixed_response_scale=scale,
         mode="diagnose",
         pool_mode=pool_mode,
+        source_rows=validated.source_rows,
     )
 
     gate_note = hard_gate_summary(list(pooling.twin_gates))

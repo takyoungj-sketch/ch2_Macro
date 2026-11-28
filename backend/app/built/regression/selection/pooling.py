@@ -17,9 +17,16 @@ from __future__ import annotations
 
 from typing import Literal
 
+import pandas as pd
+
 from app.built.regression.candidates.adjacency import is_adjacent_region
 from app.built.regression.candidates.base import CandidateSpec
-from app.built.regression.candidates.factory import fetch_candidate_rows, region_price_levels_from_db
+from app.built.regression.candidates.factory import (
+    fetch_candidate_rows,
+    postprocess_candidate_rows,
+    region_price_levels_from_db,
+    select_candidate_regions,
+)
 from app.built.regression.region_features import (
     attach_region_features,
     is_region_block,
@@ -417,6 +424,66 @@ def _attach_paired_anchor_cv(
     return metrics
 
 
+def fetch_pool_source_rows(
+    conn, req: RegressionSelectionRequest, admin_level: str, region_codes: tuple[str, ...]
+) -> pd.DataFrame:
+    """Fetch once before the price IQR and enrichment age filter are applied."""
+    return fetch_candidate_rows(
+        conn,
+        admin_level=admin_level,
+        region_codes=region_codes,
+        asset_type=req.asset_type,
+        contract_year_from=req.contract_year_from,
+        contract_year_to=req.contract_year_to,
+        as_of_month=req.as_of_month,
+        window_years=req.window_years,
+        include_partial=req.include_partial,
+        enrich=req.enrich,
+        req=req,
+        defer_postprocessing=True,
+    )
+
+
+def build_pool_frame(
+    source_rows: pd.DataFrame,
+    *,
+    req: RegressionSelectionRequest,
+    local_ctx: SelectionContext,
+    region_codes: tuple[str, ...] | None,
+    blocks: list[BlockId] | list[str],
+    region_col: str | None,
+    scope_label: str = "",
+    search: bool = False,
+) -> tuple[SelectionContext, list[BlockId] | list[str]]:
+    """Select one pool, then apply its IQR, enrichments and complete-case lock."""
+    admin_level = local_ctx.admin_level
+    rows = source_rows
+    if region_codes is not None:
+        rows = select_candidate_regions(rows, admin_level=admin_level, region_codes=region_codes)
+    rows = postprocess_candidate_rows(rows, enrich=req.enrich, req=req)
+    if req.include_region_features or any(is_region_block(str(b)) for b in blocks):
+        pv = (req.profile_version or "v2.1-national").strip() or "v2.1-national"
+        wy = int(req.profile_window_years or req.window_years or 3)
+        tier = normalize_region_feature_tier(req.region_feature_tier)
+        rows = attach_region_features(
+            rows, profile_version=pv, window_years=wy,
+            block_ids=region_blocks_for_asset(req.asset_type, tier=tier),
+        )
+
+    ctx = SelectionContext(
+        df=rows,
+        scope_label=scope_label,
+        admin_level=admin_level,
+        addr4_city=local_ctx.addr4_city,
+        mode=local_ctx.mode,
+        unified=local_ctx.unified,
+        time_adjuster=_pool_adjuster(local_ctx, rows, req.as_of_month) if not rows.empty else None,
+    )
+    if search:
+        blocks, _ = filter_pool_by_coverage(ctx, list(blocks))
+    return with_complete_case(ctx, list(blocks), region_col=region_col), blocks
+
+
 def _fit_pool_variant(
     conn,
     *,
@@ -433,46 +500,17 @@ def _fit_pool_variant(
     prefix_k: int = 0,
     local_fit: BlockFitResult | None = None,
     local_region_col: str | None = None,
+    source_rows: pd.DataFrame | None = None,
 ) -> PoolingCandidateMetrics | None:
     pool_codes = tuple(dict.fromkeys((*anchor_region_codes, *twin_codes)))
-    pooled_rows = fetch_candidate_rows(
-        conn,
-        admin_level=admin_level,
-        region_codes=pool_codes,
-        asset_type=req.asset_type,
-        contract_year_from=req.contract_year_from,
-        contract_year_to=req.contract_year_to,
-        as_of_month=req.as_of_month,
-        window_years=req.window_years,
-        include_partial=bool(getattr(req, "include_partial", False)),
-        enrich=bool(getattr(req, "enrich", False)),
-        req=req,
+    subset_codes = pool_codes if source_rows is not None else None
+    if source_rows is None:
+        source_rows = fetch_pool_source_rows(conn, req, admin_level, pool_codes)
+    pooled_ctx, _ = build_pool_frame(
+        source_rows, req=req, local_ctx=local_ctx, region_codes=subset_codes,
+        blocks=blocks, region_col=region_col, scope_label=variant_id,
     )
-    if pooled_rows.empty:
-        return None
-
-    if getattr(req, "include_region_features", False) or any(is_region_block(str(b)) for b in blocks):
-        pv = (req.profile_version or "v2.1-national").strip() or "v2.1-national"
-        wy = int(req.profile_window_years or req.window_years or 3)
-        tier = normalize_region_feature_tier(getattr(req, "region_feature_tier", None))
-        pooled_rows = attach_region_features(
-            pooled_rows,
-            profile_version=pv,
-            window_years=wy,
-            block_ids=region_blocks_for_asset(req.asset_type, tier=tier),
-        )
-
-    pooled_ctx = SelectionContext(
-        df=pooled_rows,
-        scope_label=variant_id,
-        admin_level=admin_level,
-        addr4_city=local_ctx.addr4_city,
-        mode=local_ctx.mode,
-        unified=local_ctx.unified,
-        time_adjuster=_pool_adjuster(local_ctx, pooled_rows, req.as_of_month),
-    )
-    pooled_ctx = with_complete_case(pooled_ctx, list(blocks), region_col=region_col)
-    if pooled_ctx.selection_n < local_ctx.selection_n:
+    if pooled_ctx.df.empty or pooled_ctx.selection_n < local_ctx.selection_n:
         # pool은 anchor를 포함하므로 정상적으로는 Local 표본 이상이어야 한다.
         return None
 
@@ -766,6 +804,7 @@ def evaluate_pooling_candidates(
     twin_blocks: list[BlockId] | list[str] | None = None,
     twin_region_col: str | None = None,
     pool_mode: str = "prefix",
+    source_rows: pd.DataFrame | None = None,
 ) -> PoolingEvaluation:
     """Local과 Twin 접두 표본을 실측 비교한다.
 
@@ -854,6 +893,7 @@ def evaluate_pooling_candidates(
                 prefix_k=prefix_k,
                 local_fit=local_fit,
                 local_region_col=region_col,
+                **({"source_rows": source_rows} if source_rows is not None else {}),
             )
         if metrics is not None:
             all_candidates.append(metrics)
