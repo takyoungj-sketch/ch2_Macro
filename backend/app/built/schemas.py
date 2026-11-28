@@ -703,6 +703,7 @@ class RegressionSelectionRequest(RegressionRunRequest):
     profile_twin_neighbors: list[dict[str, object]] = Field(default_factory=list)
     # 비어 있으면 기존처럼 구조 1위만. 값이 있으면 그 지역만 한 표본으로 합친다.
     selected_twin_codes: list[str] = Field(default_factory=list)
+    twin_search_region_code: str | None = None
     run_stage2: bool = False
     run_stage2_research: bool = False
     # Lab/실험: 지역 프로필 공변량을 후보 풀에 추가 (제품 기본 경로 off)

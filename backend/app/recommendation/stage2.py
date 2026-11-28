@@ -80,7 +80,7 @@ def _rank1_pool_rows(candidates: list[PoolingCandidateMetrics]) -> list[PoolingC
     return [min(others, key=lambda c: int(c.prefix_k or 10**9))]
 
 
-def _anchor_codes(scope: AnalysisScope, req: RegressionSelectionRequest) -> tuple[str, ...]:
+def _gate_anchor_codes(scope: AnalysisScope, req: RegressionSelectionRequest) -> tuple[str, ...]:
     if scope.anchor_unit and scope.anchor_unit.code:
         return (scope.anchor_unit.code,)
     codes = tuple(c for c in (req.region_codes or []) if str(c).strip())
@@ -133,7 +133,7 @@ def run_stage2_twin(conn, inp: Stage2Input) -> RecommendationStage2:
     twin1_region_col = _twin1_region_col(inp.ctx, twin1_blocks, inp.region_col)
     region_candidates = [b for b in twin1_blocks if is_region_block(str(b))]
     local_cv = inp.primary_raw.fit.cv_mape
-    anchor_codes = _anchor_codes(inp.analysis_scope, inp.req)
+    anchor_codes = _gate_anchor_codes(inp.analysis_scope, inp.req)
 
     validated = validate_recommend_twin_neighbors(
         conn,

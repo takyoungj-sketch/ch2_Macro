@@ -176,8 +176,9 @@ export default function RecommendationModal({
       profile_window_years: twin.window_years,
       profile_twin_neighbors: twinNeighbors,
       selected_twin_codes: checkedTwinCodes,
+      twin_search_region_code: twinAnchor?.code,
     };
-  }, [regBody, twinQ.data, twinNeighbors, checkedTwinCodes, runStage2, runTwinResearch]);
+  }, [regBody, twinQ.data, twinNeighbors, checkedTwinCodes, runStage2, runTwinResearch, twinAnchor?.code]);
 
   useEffect(() => {
     if (!open) {

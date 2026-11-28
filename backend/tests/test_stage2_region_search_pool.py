@@ -78,6 +78,16 @@ def _patch_validate(monkeypatch, captured: dict | None = None):
     )
 
 
+def test_search_code_and_existing_gate_code_can_differ():
+    from app.recommendation.stage2 import _gate_anchor_codes
+
+    inp = _stage2_input(
+        region_codes=["11110251", "11110250"], twin_search_region_code="11110251"
+    )
+    assert inp.req.twin_search_region_code == inp.req.region_codes[0]
+    assert _gate_anchor_codes(inp.analysis_scope, inp.req) == ("11110250",)
+
+
 def test_region_blocks_for_commercial_nonempty():
     blocks = region_blocks_for_asset("commercial")
     assert "region_land_p50" in blocks

@@ -849,6 +849,7 @@ export interface RegressionSelectionRequest extends RegressionRunRequest {
   profile_twin_neighbors?: ProfileTwinCandidateNeighbor[];
   /** 사용자가 고른 쌍둥이. 있으면 그 지역만 한 표본으로 합친다. */
   selected_twin_codes?: string[];
+  twin_search_region_code?: string;
   /** R3.5 — true일 때만 Twin 2단계 실행 (기본 false, 사용자 opt-in) */
   run_stage2?: boolean;
   /** Twin 실험2 — Local + Twin 1위 표본에서 예측형 식 재탐색 (확인용) */

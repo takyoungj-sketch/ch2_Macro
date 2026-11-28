@@ -16,6 +16,7 @@ from app.built.regression.candidates import (
     region_counts_from_db,
 )
 from app.built.regression.candidates.profile_adapter import normalize_profile_twin_neighbors
+from app.built.regression.candidates.profile_twin import distinct_twin_regions
 from app.built.regression.selection.blocks import BlockId
 from app.built.schemas import (
     RecommendationPoolCandidate,
@@ -42,6 +43,7 @@ class ValidatedTwinNeighbors:
     twin_codes: tuple[str, ...]
     rejected_n: int
     gate_summary: str | None = None
+    duplicate_regions: tuple[tuple[int, str, str], ...] = ()
 
 
 def _anchor_codes(req: RegressionSelectionRequest, admin_level: str, df) -> tuple[str, ...]:
@@ -253,10 +255,12 @@ def validate_recommend_twin_neighbors(
     accepted_twin_codes.difference_update(anchor_codes)
 
     filtered: list[dict[str, object]] = []
-    for row in normalized:
-        code = str(row.get("region_code") or row.get("twin_region_code") or "").strip()
-        if code in accepted_twin_codes:
-            filtered.append(row)
+    duplicates: list[tuple[int, str, str]] = []
+    for rank, row, code, reason in distinct_twin_regions(normalized, anchor_codes):
+        if reason is not None:
+            duplicates.append((rank, code, reason))
+        elif code in accepted_twin_codes:
+            filtered.append({**row, "region_code": code})
 
     rejected = max(0, len(normalized) - len(filtered))
     summary = None
@@ -280,6 +284,7 @@ def validate_recommend_twin_neighbors(
         twin_codes=ranked_codes,
         rejected_n=rejected,
         gate_summary=summary,
+        duplicate_regions=tuple(duplicates),
     )
 
 
