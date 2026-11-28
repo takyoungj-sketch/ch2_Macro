@@ -257,6 +257,8 @@ def fetch_candidate_rows(
     """
     from app.built.enrichment_join import apply_wrapped_zone_columns, wrap_tx_enrichment
 
+    if outer_zones:
+        params["zone_types"] = outer_zones
     sql = wrap_tx_enrichment(inner, enrich=enrich, zone_types=outer_zones or None)
     rows = conn.execute(text(sql), params).mappings().all()
     df = pd.DataFrame(rows)

@@ -128,6 +128,24 @@ def test_twin_fetch_keeps_the_analysis_filters():
     assert captured["params"]["road_width_labels"] == ["narrow"]
 
 
+def test_twin_fetch_binds_enriched_zone_filter():
+    from types import SimpleNamespace
+
+    from app.built.regression.candidates.factory import fetch_candidate_rows
+
+    class Conn:
+        def execute(self, sql, params):
+            assert "WHERE c.canon = ANY(:zone_types)" in str(sql)
+            assert sql.compile().construct_params(params)["zone_types"] == ["상업지역"]
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: []))
+
+    req = RegressionRunRequest(asset_type="commercial", enrich=True, zone_types=["상업지역"])
+    fetch_candidate_rows(
+        Conn(), admin_level="eupmyeondong", region_codes=("30140101",),
+        asset_type=req.asset_type, req=req,
+    )
+
+
 def test_prediction_uses_the_recommendation_sample_lock(monkeypatch):
     import pytest
     from app.built.regression import engine
