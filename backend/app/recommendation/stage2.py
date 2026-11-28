@@ -195,15 +195,15 @@ def run_stage2_twin(conn, inp: Stage2Input) -> RecommendationStage2:
     if not twin_codes:
         return skipped(validated.gate_summary or "Profile Twin 후보가 없습니다.")
 
-    try:
-        pooling = evaluate_pooling_candidates(
+    def evaluate(codes: tuple[str, ...], sample_audit: PoolSampleAudit):
+        return evaluate_pooling_candidates(
             conn,
             local_ctx=inp.ctx,
             req=req_for_pool,
             blocks=primary_blocks,
             local_fit=inp.primary_raw.fit,
             anchor_region_codes=anchor_codes,
-            twin_region_codes=twin_codes,
+            twin_region_codes=codes,
             admin_level=inp.ctx.admin_level,
             region_col=inp.region_col,
             twin_blocks=twin1_blocks,
@@ -212,21 +212,43 @@ def run_stage2_twin(conn, inp: Stage2Input) -> RecommendationStage2:
             mode="diagnose",
             pool_mode=pool_mode,
             source_rows=validated.source_rows,
-            sample_audit=audit,
+            sample_audit=sample_audit,
             gate_anchor_region_codes=gate_codes,
         )
+
+    refit_excluded: dict[str, int] = {}
+    twin1_failure = None
+    try:
+        pooling = evaluate(twin_codes, audit)
+        initial_gates = list(pooling.twin_gates)
+        if not audit.has_error:
+            refit_excluded = audit.below_minimum()
+            if refit_excluded:
+                remaining = tuple(code for code in audit.fitted_twins if code not in refit_excluded)
+                if not remaining:
+                    twin1_failure = "최종 표본 기준을 충족한 쌍둥이 지역이 없어 Local을 유지합니다."
+                else:
+                    retry_audit = PoolSampleAudit(anchor_codes, audit.raw_counts)
+                    pooling = evaluate(remaining, retry_audit)
+                    audit = retry_audit
+                    if audit.below_minimum() or not any(
+                        candidate.candidate_id != "local" for candidate in pooling.candidates
+                    ):
+                        twin1_failure = "재계산 후에도 통합회귀 기준을 충족하지 못해 Local을 유지합니다."
     except SQLAlchemyError:
-        logger.warning("Stage2 pool lookup failed", exc_info=False)
+        logger.warning("Stage2 pool lookup failed")
         audit.lookup_failed()
         return skipped("본 지역 표본 조회 오류로 통합회귀를 중단했습니다.")
     if audit.has_error:
         return skipped("본 지역이 통합회귀 표본에서 누락되어 Local을 유지합니다.")
 
-    gate_note = hard_gate_summary(list(pooling.twin_gates))
-    skipped_parts = [p for p in (validated.gate_summary, gate_note) if p]
+    gate_note = hard_gate_summary(initial_gates)
+    skipped_parts = [p for p in (validated.gate_summary, gate_note, twin1_failure) if p]
+    if refit_excluded and twin1_failure is None:
+        skipped_parts.append("최종 표본이 5건 미만인 쌍둥이를 제외하고 한 번 다시 계산했습니다.")
 
     local_metrics = next((c for c in pooling.candidates if c.candidate_id == "local"), None)
-    rank1_candidates = _rank1_pool_rows(list(pooling.candidates))
+    rank1_candidates = [] if twin1_failure else _rank1_pool_rows(list(pooling.candidates))
     prefix_rows = []
     for c in rank1_candidates:
         prefix_rows.append(
@@ -306,30 +328,48 @@ def run_stage2_twin(conn, inp: Stage2Input) -> RecommendationStage2:
     research = None
     research_ran = False
     research_skipped_reason = None
+    research_below_criteria = False
     if bool(getattr(inp.req, "run_stage2_research", False)):
         research_ran = True
-        research_metrics = research_full_twin_pool(
-            conn,
-            local_ctx=inp.ctx,
-            req=req_for_pool,
-            search_pool=list(inp.blocks),
-            anchor_region_codes=anchor_codes,
-            twin_region_codes=twin_codes,
-            admin_level=inp.ctx.admin_level,
-            region_col=inp.region_col,
-            local_fit=inp.primary_raw.fit,
-            # T-3: 제품 Twin2는 일반 사용자에게 보이므로 Twin1과 같이 지역 더미를 붙인다.
-            force_region_leaf=True,
-            forced_region_col=twin1_region_col,
-            gate_anchor_region_codes=gate_codes,
-        )
-        if research_metrics is None:
+        research_audit = PoolSampleAudit(anchor_codes, audit.raw_counts)
+        try:
+            research_metrics = research_full_twin_pool(
+                conn,
+                local_ctx=inp.ctx,
+                req=req_for_pool,
+                search_pool=list(inp.blocks),
+                anchor_region_codes=anchor_codes,
+                twin_region_codes=twin_codes,
+                admin_level=inp.ctx.admin_level,
+                region_col=inp.region_col,
+                local_fit=inp.primary_raw.fit,
+                # T-3: 제품 Twin2는 일반 사용자에게 보이므로 Twin1과 같이 지역 더미를 붙인다.
+                force_region_leaf=True,
+                forced_region_col=twin1_region_col,
+                gate_anchor_region_codes=gate_codes,
+                source_rows=validated.source_rows,
+                sample_audit=research_audit,
+            )
+        except SQLAlchemyError:
+            logger.warning("Stage2 Twin2 sample lookup failed")
+            research_audit.lookup_failed()
+            research_metrics = None
+        if research_audit.has_error:
+            research_skipped_reason = "본 지역 표본을 확인할 수 없어 Twin2를 중단했습니다."
+        elif research_metrics is None:
             research_skipped_reason = "선택한 지역 표본에서 식을 다시 고를 수 없습니다."
         else:
             research = _pool_candidate(research_metrics, local_cv=local_search)
+            if research_audit.below_minimum():
+                research_below_criteria = True
+
+    if research_below_criteria:
+        warning = "Twin2 기준 미달 모형 · 최종 표본이 5건 미만인 쌍둥이 지역이 있습니다."
+        decision_reason = f"{decision_reason} — {warning}" if decision_reason else warning
 
     return RecommendationStage2(
         ran=True,
+        skipped_reason=twin1_failure,
         pools=twin_pools,
         primary=primary_pool,
         inspect_pool=inspect_pool,
@@ -337,7 +377,7 @@ def run_stage2_twin(conn, inp: Stage2Input) -> RecommendationStage2:
         research_ran=research_ran,
         research_skipped_reason=research_skipped_reason,
         local_cv_mape=local_search,
-        twin_gates=list(pooling.twin_gates),
+        twin_gates=initial_gates,
         decision=prefix_decision.decision,
         decision_reason=decision_reason,
         twin_validation=twin_validation,

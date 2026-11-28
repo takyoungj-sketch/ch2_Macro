@@ -70,6 +70,21 @@ class PoolSampleAudit:
     anchor_codes: tuple[str, ...]
     raw_counts: dict[str, int]
     anchors: list[AnchorSampleCheck] = field(default_factory=list)
+    fitted_twins: tuple[str, ...] = ()
+    fitted_counts: dict[str, int] = field(default_factory=dict)
+
+    def record_fit(self, local_ctx, pool_ctx, pool_codes, twin_codes, fit) -> None:
+        fitted_rows = pool_ctx.df.loc[fit.x_const.index]
+        self.check_anchors(local_ctx, fitted_rows, pool_codes)
+        self.fitted_twins = twin_codes
+        self.fitted_counts = region_counts_from_frame(fitted_rows, admin_level=pool_ctx.admin_level)
+
+    def below_minimum(self) -> dict[str, int]:
+        return {
+            code: self.fitted_counts.get(code, 0)
+            for code in self.fitted_twins
+            if self.fitted_counts.get(code, 0) < MIN_REGION_N
+        }
 
     def lookup_failed(self) -> None:
         self.anchors = [
@@ -202,6 +217,8 @@ def research_full_twin_pool(
     force_region_leaf: bool = False,
     forced_region_col: str | None = None,
     gate_anchor_region_codes: tuple[str, ...] | None = None,
+    source_rows: pd.DataFrame | None = None,
+    sample_audit: PoolSampleAudit | None = None,
 ) -> PoolingCandidateMetrics | None:
     """통과한 선택 지역을 모두 합쳐 Stage1과 같은 예측형 풀로 식을 다시 고른다."""
     _gates, passed = filter_twins_by_hard_gates(
@@ -232,6 +249,8 @@ def research_full_twin_pool(
         local_region_col=region_col,
         force_region_leaf=force_region_leaf,
         forced_region_col=forced_region_col,
+        source_rows=source_rows,
+        sample_audit=sample_audit,
     )
 
 
@@ -595,6 +614,10 @@ def _fit_pool_variant(
         )
     if pooled_fit is None:
         return None
+    if sample_audit is not None:
+        sample_audit.record_fit(local_ctx, pooled_ctx, pool_codes, twin_codes, pooled_fit)
+        if sample_audit.has_error:
+            return None
     metrics = _metrics_from_fit(
         variant_id,
         label,
@@ -630,6 +653,8 @@ def _research_pool_variant(
     local_region_col: str | None = None,
     force_region_leaf: bool = False,
     forced_region_col: str | None = None,
+    source_rows: pd.DataFrame | None = None,
+    sample_audit: PoolSampleAudit | None = None,
 ) -> PoolingCandidateMetrics | None:
     """확장 표본 위에서 stage1과 동일 SSOT 풀로 best-subset 재탐색.
 
@@ -638,60 +663,21 @@ def _research_pool_variant(
     재적합이 안 되거나 지역 더미가 식별되지 않으면 더미 없는 식을 두고 사유를 남긴다.
     """
     pool_codes = tuple(dict.fromkeys((*anchor_region_codes, *twin_codes)))
-    pooled_rows = fetch_candidate_rows(
-        conn,
-        admin_level=admin_level,
-        region_codes=pool_codes,
-        asset_type=req.asset_type,
-        contract_year_from=req.contract_year_from,
-        contract_year_to=req.contract_year_to,
-        as_of_month=req.as_of_month,
-        window_years=req.window_years,
-        include_partial=bool(getattr(req, "include_partial", False)),
-        enrich=bool(getattr(req, "enrich", False)),
-        req=req,
+    subset_codes = pool_codes if source_rows is not None else None
+    if source_rows is None:
+        source_rows = fetch_pool_source_rows(conn, req, admin_level, pool_codes)
+    leaf_col = forced_region_col if force_region_leaf and forced_region_col else region_col
+    pooled_ctx, pool_blocks = build_pool_frame(
+        source_rows, req=req, local_ctx=local_ctx, region_codes=subset_codes,
+        blocks=search_pool, region_col=leaf_col, scope_label=variant_id, search=True,
     )
-    if pooled_rows.empty:
-        return None
-
-    if getattr(req, "include_region_features", False) or any(
-        is_region_block(str(b)) for b in search_pool
-    ):
-        pv = (req.profile_version or "v2.1-national").strip() or "v2.1-national"
-        wy = int(req.profile_window_years or req.window_years or 3)
-        tier = normalize_region_feature_tier(getattr(req, "region_feature_tier", None))
-        pooled_rows = attach_region_features(
-            pooled_rows,
-            profile_version=pv,
-            window_years=wy,
-            block_ids=region_blocks_for_asset(req.asset_type, tier=tier),
-        )
-
-    probe_ctx = SelectionContext(
-        df=pooled_rows,
-        scope_label=variant_id,
-        admin_level=admin_level,
-        addr4_city=local_ctx.addr4_city,
-        mode=local_ctx.mode,
-        unified=local_ctx.unified,
-    )
-    pool_blocks, _ = filter_pool_by_coverage(probe_ctx, list(search_pool))  # type: ignore[arg-type]
-    if not pool_blocks:
+    if sample_audit is not None:
+        sample_audit.check_anchors(local_ctx, pooled_ctx.df, pool_codes)
+        if sample_audit.has_error:
+            return None
+    if not pool_blocks or pooled_ctx.df.empty or pooled_ctx.selection_n < local_ctx.selection_n:
         return None
     pool_spec = spec_from_blocks(pool_blocks)
-    pooled_ctx = SelectionContext(
-        df=pooled_rows,
-        scope_label=variant_id,
-        admin_level=admin_level,
-        addr4_city=local_ctx.addr4_city,
-        mode=local_ctx.mode,
-        unified=local_ctx.unified,
-        time_adjuster=_pool_adjuster(local_ctx, pooled_rows, req.as_of_month),
-    )
-    leaf_col = forced_region_col if force_region_leaf and forced_region_col else region_col
-    pooled_ctx = with_complete_case(pooled_ctx, pool_blocks, region_col=leaf_col)
-    if pooled_ctx.selection_n < local_ctx.selection_n:
-        return None
 
     req_for_fit = req.model_copy(update={"variables": pool_spec})
     from app.recommendation.built_pool import fit_is_offerable
@@ -721,6 +707,10 @@ def _research_pool_variant(
             region_col=leaf_col,
             fallback_region_col=region_col,
         )
+    if sample_audit is not None:
+        sample_audit.record_fit(local_ctx, pooled_ctx, pool_codes, twin_codes, chosen_fit)
+        if sample_audit.has_error:
+            return None
     metrics = _metrics_from_fit(
         variant_id,
         label,

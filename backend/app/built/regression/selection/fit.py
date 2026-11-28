@@ -127,7 +127,7 @@ def fit_block_subset(
             if (y_fit <= 0).any():
                 return None
             y_fit = np.log(y_fit)
-        x_const = pd.DataFrame({"const": np.ones(len(y_fit))})
+        x_const = pd.DataFrame({"const": np.ones(len(y_fit))}, index=df.index[mask])
         try:
             model = sm.OLS(y_fit, x_const).fit()
         except Exception:

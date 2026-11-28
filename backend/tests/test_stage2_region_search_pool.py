@@ -344,3 +344,128 @@ def test_stage2_omitted_anchor_prevents_pool_result(monkeypatch):
     assert not result.ran
     assert result.inspect_pool is None
     assert "본 지역이 통합회귀 표본에서 누락" in result.skipped_reason
+
+
+@pytest.mark.parametrize("after_retry", ["passes", "still_thin", "cannot_fit", "none_left"])
+def test_twin1_retries_once_and_only_with_remaining_twins(monkeypatch, after_retry):
+    from app.built.schemas import PoolingEvaluation
+
+    first, second = "11110251", "11110252"
+    _patch_validate(monkeypatch)
+    calls = []
+
+    def evaluate(_conn, **kwargs):
+        codes = kwargs["twin_region_codes"]
+        calls.append(codes)
+        audit = kwargs["sample_audit"]
+        candidates = [_metrics("local", 0, n=12)]
+        audit.fitted_twins = codes
+        if len(calls) == 1:
+            audit.fitted_counts = {first: 4, second: 4 if after_retry == "none_left" else 6}
+        elif after_retry == "cannot_fit":
+            return PoolingEvaluation(candidates=candidates, decision="local", decision_reason="fit failed")
+        else:
+            audit.fitted_counts = {second: 4 if after_retry == "still_thin" else 6}
+        candidates.append(_metrics("twin_selected", len(codes), n=18, cv=30.0))
+        return PoolingEvaluation(candidates=candidates, decision="local", decision_reason="test")
+
+    monkeypatch.setattr("app.recommendation.stage2.evaluate_pooling_candidates", evaluate)
+    result = run_stage2_twin(None, _stage2_input(selected_twin_codes=[first, second]))
+    assert calls == ([(first, second)] if after_retry == "none_left" else [(first, second), (second,)])
+    if after_retry == "passes":
+        assert result.inspect_pool is not None
+        assert "한 번 다시 계산" in result.decision_reason
+    else:
+        assert result.decision == "local"
+        assert result.inspect_pool is None and result.primary is None and not result.pools
+        assert "Local을 유지" in result.skipped_reason
+
+
+def test_combined_iqr_uses_same_rows_for_validation_and_one_twin1_retry(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.built.regression.selection import pooling
+    from app.built.regression.selection.context import SelectionContext
+    from app.built.regression.selection.fit import fit_block_subset
+
+    anchor, first, second = "11110250", "11110251", "11110252"
+    rows_by_code = {
+        anchor: list(range(100, 112)),
+        first: list(range(200, 205)),
+        second: list(range(100, 126)),
+    }
+    rows = {
+        code: [dict(
+            transaction_id=100 * index + i, eupmyeondong_code=code, addr3=code,
+            gross_area=float(30 + i), price=float(price),
+        ) for i, price in enumerate(prices)]
+        for index, (code, prices) in enumerate(rows_by_code.items())
+    }
+
+    class Conn:
+        source_queries = 0
+
+        def execute(self, sql, params):
+            codes = params["codes"]
+            if "median_psqm" in str(sql):
+                result = [dict(code=code, median_psqm=10) for code in codes]
+            elif "COUNT(*)" in str(sql):
+                result = [dict(code=code, n=len(rows[code])) for code in codes]
+            else:
+                self.source_queries += 1
+                result = [row for code in codes for row in rows[code]]
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: result))
+
+    local = pd.DataFrame(rows[anchor])
+    ctx = SelectionContext(local, "Local", "eupmyeondong", False, "two_way", False, selection_n=len(local))
+    fit = fit_block_subset(
+        local, ["gross_area"], unified=False, response_scale="linear", region_col=None,
+        admin_level="eupmyeondong",
+    )
+    inp = _stage2_input(region_codes=[anchor], selected_twin_codes=[first, second], exclude_outliers_iqr=True)
+    req = inp.req.model_copy(update={
+        "profile_version": "v2.1-national",
+        "include_region_features": False,
+        "profile_twin_neighbors": [{"region_code": code} for code in (first, second)],
+    })
+    calls = []
+    original_fit_variant = pooling._fit_pool_variant
+
+    def counted_fit_variant(conn, **kwargs):
+        calls.append(kwargs["twin_codes"])
+        return original_fit_variant(conn, **kwargs)
+
+    monkeypatch.setattr(pooling, "_fit_pool_variant", counted_fit_variant)
+    conn = Conn()
+    result = run_stage2_twin(conn, Stage2Input(
+        ctx, req, ["gross_area"], SimpleNamespace(fit=fit, blocks=["gross_area"]),
+        inp.analysis_scope, None,
+    ))
+    assert calls == [(first, second), (second,)]
+    assert conn.source_queries == 1
+    assert result.inspect_pool.region_codes == [anchor, second]
+    assert result.inspect_pool.n == len(rows[anchor]) + len(rows[second])
+
+
+def test_twin2_warns_about_final_thin_twin_without_retry(monkeypatch):
+    from app.built.schemas import PoolingEvaluation
+
+    first = "11110251"
+    _patch_validate(monkeypatch)
+    monkeypatch.setattr("app.recommendation.stage2.evaluate_pooling_candidates", lambda *_a, **_kw:
+        PoolingEvaluation(candidates=[_metrics("local", 0, n=12)], decision="local", decision_reason="test")
+    )
+    calls = []
+
+    def research(_conn, **kwargs):
+        calls.append(kwargs["twin_region_codes"])
+        audit = kwargs["sample_audit"]
+        audit.fitted_twins = (first,)
+        audit.fitted_counts = {first: 4}
+        return _metrics("research", 1, n=16)
+
+    monkeypatch.setattr("app.recommendation.stage2.research_full_twin_pool", research)
+    result = run_stage2_twin(None, _stage2_input(selected_twin_codes=[first], run_stage2_research=True))
+    assert calls == [(first,)]
+    assert result.research is not None
+    assert "Twin2 기준 미달 모형" in result.decision_reason
