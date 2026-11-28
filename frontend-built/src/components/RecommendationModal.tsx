@@ -498,6 +498,7 @@ export default function RecommendationModal({
             researchPredictIdentity={researchTarget ? contentSignature({ vars: researchTarget.vars, scale: researchTarget.scale, fitN: researchTarget.fitN, regionCodes: researchTarget.regionCodes }) : null}
             researchPredictActiveLabel={researchTarget?.label ?? null}
             regionNameByCode={regionNameByCode}
+            twinSearchRegionCode={twinAnchor?.code}
             onRunTwin={
               twinCandidateStatus === "ready" && !recommendM.isPending
                 ? () => {

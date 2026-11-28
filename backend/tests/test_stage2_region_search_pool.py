@@ -62,6 +62,8 @@ def _metrics(candidate_id: str, prefix_k: int, *, n: int, cv: float = 40.0) -> P
 
 def _patch_validate(monkeypatch, captured: dict | None = None):
     def fake_validate(conn, *, req, admin_level, search_pool, anchor_df, **kwargs):
+        from app.recommendation.twin_validation import TwinSampleCheck
+
         if captured is not None:
             captured["search_pool"] = list(search_pool)
 
@@ -74,6 +76,10 @@ def _patch_validate(monkeypatch, captured: dict | None = None):
             gate_summary = None
             source_rows = None
             raw_counts = None
+            sample_checks = (
+                TwinSampleCheck(1, "11110251", 8, 6),
+                TwinSampleCheck(2, "11110252", 8, 6),
+            )
 
         return V()
 
@@ -326,6 +332,9 @@ def test_stage2_lookup_error_keeps_local(monkeypatch):
     assert not result.ran
     assert result.primary is None
     assert "표본 조회 오류" in result.skipped_reason
+    assert [(row.region_code, row.status, row.reason_code) for row in result.anchor_status] == [
+        ("11110250", "error", "anchor_region_error"), ("11110253", "error", "anchor_region_error"),
+    ]
 
 
 def test_stage2_omitted_anchor_prevents_pool_result(monkeypatch):
@@ -445,6 +454,13 @@ def test_combined_iqr_uses_same_rows_for_validation_and_one_twin1_retry(monkeypa
     assert conn.source_queries == 1
     assert result.inspect_pool.region_codes == [anchor, second]
     assert result.inspect_pool.n == len(rows[anchor]) + len(rows[second])
+    assert result.pool_region_codes == [anchor]
+    assert result.model_eligibility["twin1"].status == "eligible"
+    assert sum(row.effective_count for row in result.anchor_status) == len(rows[anchor])
+    first_check, second_check = result.twin_validation_details
+    assert first_check.effective_count == 5 and first_check.final_effective_count == 0
+    assert first_check.refit_excluded and first_check.reason_code == "final_sample_below_min"
+    assert second_check.final_effective_count == len(rows[second])
 
 
 def test_twin2_warns_about_final_thin_twin_without_retry(monkeypatch):
@@ -469,3 +485,29 @@ def test_twin2_warns_about_final_thin_twin_without_retry(monkeypatch):
     assert calls == [(first,)]
     assert result.research is not None
     assert "Twin2 기준 미달 모형" in result.decision_reason
+    assert result.model_eligibility["twin2"].status == "below_criteria"
+    detail = next(row for row in result.twin_validation_details if row.count_basis == "twin2_final")
+    assert detail.final_effective_count == 4
+    assert detail.reason_code == "final_sample_below_min"
+    assert detail.refit_excluded is None
+
+
+def test_stage2_response_keeps_existing_fields_and_reports_gate_search_mismatch(monkeypatch):
+    from app.built.schemas import PoolingEvaluation, RecommendationStage2
+
+    _patch_validate(monkeypatch)
+    monkeypatch.setattr("app.recommendation.stage2.evaluate_pooling_candidates", lambda *_a, **_kw:
+        PoolingEvaluation(candidates=[], decision="local", decision_reason="test")
+    )
+    result = run_stage2_twin(None, _stage2_input(
+        region_codes=["11110253", "11110250"], twin_search_region_code="11110253",
+    ))
+    schema_fields = RecommendationStage2.model_fields
+    for field in ("twin_search_region_code", "twin_gate_region_codes", "pool_region_codes",
+                  "twin_validation_details", "anchor_status", "model_eligibility"):
+        assert not schema_fields[field].is_required()
+    data = result.model_dump(mode="json")
+    assert data["twin_search_region_code"] == "11110253"
+    assert data["twin_gate_region_codes"] == ["11110250"]
+    assert data["pool_region_codes"] == ["11110253", "11110250"]
+    assert (data["ran"], data["skipped_reason"], data["decision"], data["pools"]) == (True, None, "local", [])

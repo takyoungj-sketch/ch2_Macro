@@ -312,6 +312,27 @@ export interface TwinExperimentStep {
   local_confirm_eval_n?: number | null;
 }
 
+export interface TwinSampleDetail {
+  region_code: string;
+  rank?: number | null;
+  role: "twin" | "anchor";
+  status: "eligible" | "ineligible" | "below_criteria" | "ok" | "thin" | "empty_by_filter" | "error";
+  raw_count?: number | null;
+  effective_count?: number | null;
+  min_required: number;
+  count_basis: "twin1_candidate" | "twin1_final" | "twin2_final";
+  reason_code?: string | null;
+  reason_text?: string | null;
+  final_effective_count?: number | null;
+  refit_excluded?: boolean | null;
+  local_count?: number | null;
+}
+
+interface TwinModelEligibility {
+  status: "eligible" | "ineligible" | "below_criteria";
+  reason?: string | null;
+}
+
 export interface RecommendationStage2 {
   ran: boolean;
   skipped_reason?: string | null;
@@ -333,6 +354,12 @@ export interface RecommendationStage2 {
   research?: RecommendationPoolCandidate | null;
   research_ran?: boolean;
   research_skipped_reason?: string | null;
+  twin_search_region_code?: string | null;
+  twin_gate_region_codes?: string[] | null;
+  pool_region_codes?: string[] | null;
+  twin_validation_details?: TwinSampleDetail[] | null;
+  anchor_status?: TwinSampleDetail[] | null;
+  model_eligibility?: Partial<Record<"twin1" | "twin2", TwinModelEligibility>> | null;
 }
 
 export type RecommendationVerdict =

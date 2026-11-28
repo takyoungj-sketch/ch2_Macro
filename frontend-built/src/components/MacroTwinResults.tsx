@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import type { AnalysisExplain, RecommendationPoolCandidate, TwinExperimentStep } from "../types";
+import type { AnalysisExplain, RecommendationPoolCandidate, TwinExperimentStep, TwinSampleDetail } from "../types";
 import type { RecommendStagePanelProps } from "./RecommendStagePanel";
 import { BasicRegressionCoefficients, BasicRegressionEquation } from "./BasicRegressionDetails";
 import AnalysisHelpPanel from "./AnalysisHelpPanel";
@@ -39,9 +39,34 @@ function Card({ title, status, description, children }: { title: string; status:
   </section>;
 }
 
+const sampleStatus: Record<TwinSampleDetail["status"], string> = {
+  eligible: "적격", ineligible: "제외", below_criteria: "기준 미달",
+  ok: "충분", thin: "소표본", empty_by_filter: "필터 적용 후 0건", error: "조회 오류",
+};
+
+function SampleDetails({ rows, unitName }: { rows: TwinSampleDetail[]; unitName: (code: string) => string }) {
+  if (!rows.length) return null;
+  return <ul className="space-y-2 text-sm">
+    {rows.map(row => <li key={`${row.count_basis}:${row.rank ?? row.region_code}`} className="rounded-lg bg-slate-50 p-2 dark:bg-slate-900">
+      <p>
+        <strong>{row.rank != null ? `${row.rank}위 · ` : ""}{unitName(row.region_code)}</strong> · {sampleStatus[row.status]}
+      </p>
+      <p className="text-slate-600 dark:text-slate-300">
+        {row.raw_count != null && <span>원시 거래 건수 {row.raw_count}건 · </span>}
+        분석 가능 거래 건수 {row.effective_count != null ? `${row.effective_count}건` : "미산출"}
+        {row.role === "twin" && ` / 최소 ${row.min_required}건`}
+        {row.count_basis === "twin1_candidate" && row.final_effective_count != null && ` · 최종 적합 ${row.final_effective_count}건`}
+        {row.local_count != null && row.local_count !== row.effective_count && ` · Local ${row.local_count}건`}
+      </p>
+      {row.reason_text && <p className={row.status === "error" || row.status === "ineligible" || row.status === "below_criteria"
+        ? "text-amber-800 dark:text-amber-300" : "text-slate-600 dark:text-slate-300"}>{row.reason_text}</p>}
+    </li>)}
+  </ul>;
+}
+
 export default function MacroTwinResults(props: RecommendStagePanelProps & { onOpenLocal: () => void }) {
   const { data, busy = false, twinCandidateStatus = "none", twinChoices = [], checkedTwinCodes = [], resultTwinCodes = [],
-    regionNameByCode = {}, onToggleTwinCode, onRunTwin, onRunTwinResearch, twinRunning, twinResearchRunning,
+    regionNameByCode = {}, twinSearchRegionCode, onToggleTwinCode, onRunTwin, onRunTwinResearch, twinRunning, twinResearchRunning,
     twinSelectionChanged = false, twinStatus, researchStatus, onPredict, twin1PredictPanel, researchPredictPanel,
     twin1PredictActiveLabel, researchPredictActiveLabel, twin1PredictIdentity, researchPredictIdentity, onAdoptPool, adopting, minePrimary, mineScale, onOpenLocal } = props;
   const { stage1, stage2, analysis_scope } = data;
@@ -51,12 +76,28 @@ export default function MacroTwinResults(props: RecommendStagePanelProps & { onO
   const twin1 = stage2?.inspect_pool ?? visiblePool;
   const twin2 = stage2?.research;
   const local = stage1.primary;
-  const unitName = (code: string) => regionNameByCode[code] || analysis_scope.region_units.find(u => u.code === code)?.name || (analysis_scope.anchor_unit?.code === code ? analysis_scope.anchor_unit.name : "지역명 미제공");
+  const unitName = (code: string) => {
+    const unit = analysis_scope.region_units.find(u => u.code === code);
+    const parent = code.length === 8 ? analysis_scope.region_units.find(u => u.code.startsWith(code)) : undefined;
+    return regionNameByCode[code] || unit?.name || parent?.eup
+      || (analysis_scope.anchor_unit?.code === code ? analysis_scope.anchor_unit.name : code);
+  };
   const regionNames = (codes?: string[]) => codes?.length ? codes.map(unitName).join(" · ") : "지역 정보 미제공";
   const currentRegions = checkedTwinCodes.length ? regionNames(checkedTwinCodes) : "선택한 지역 없음";
   const requestedRegions = resultTwinCodes.length ? regionNames(resultTwinCodes) : "실행 기록 없음";
-  const twin1State = twinStatus ?? (twinRunning ? "계산 중" : stage2?.ran ? "계산 완료" : "미실행");
-  const twin2State = researchStatus ?? (twinResearchRunning ? "계산 중" : stage2?.research_ran ? "계산 완료" : "미실행");
+  const searchCode = stage2?.twin_search_region_code ?? twinSearchRegionCode;
+  const baseCodes = stage2?.pool_region_codes ?? analysis_scope.region_codes;
+  const gateCodes = stage2?.twin_gate_region_codes;
+  const showGateDifference = searchCode && gateCodes?.length
+    && (gateCodes.length !== 1 || gateCodes[0] !== searchCode);
+  const twin1Eligibility = stage2?.model_eligibility?.twin1;
+  const twin2Eligibility = stage2?.model_eligibility?.twin2;
+  const twinChecks = stage2?.twin_validation_details ?? [];
+  const anchorChecks = stage2?.anchor_status ?? [];
+  const twin1State = !twinRunning && twin1Eligibility?.status === "ineligible" ? "Local 유지"
+    : twinStatus ?? (twinRunning ? "계산 중" : stage2?.ran ? "계산 완료" : "미실행");
+  const twin2State = !twinResearchRunning && twin2Eligibility?.status === "below_criteria" ? "기준 미달 모형"
+    : researchStatus ?? (twinResearchRunning ? "계산 중" : stage2?.research_ran ? "계산 완료" : "미실행");
   const resolvedAssetType = props.assetType ?? (analysis_scope.asset_slice === "unified" ? "commercial" : analysis_scope.asset_slice as NonNullable<RecommendStagePanelProps["assetType"]>);
   // T-2: Twin을 실행했으면 Local도 Twin과 같은 내 지역 검증거래로 잰 값을 보인다.
   const paired = stage2?.ran && twin1?.scored_on === "anchor_common";
@@ -91,6 +132,11 @@ export default function MacroTwinResults(props: RecommendStagePanelProps & { onO
     <Card title="추가 지역" status={`${checkedTwinCodes.length}개 선택`} description="다음 실행에 추가할 지역을 선택합니다.">
       <div className="flex items-center gap-1 text-sm text-slate-600 dark:text-slate-300">쌍둥이 지역과 유사도<TwinRegionHelp /></div>
       <div className="space-y-1 text-sm"><p><strong>현재 선택</strong> · {currentRegions}</p><p className="text-slate-500 dark:text-slate-400"><strong>마지막 완료 결과의 선택</strong> · {requestedRegions}</p></div>
+      <dl className="space-y-1 text-sm">
+        {searchCode && <div><dt className="inline font-semibold">쌍둥이 검색 기준 지역</dt><dd className="ml-2 inline">{unitName(searchCode)}</dd></div>}
+        <div><dt className="inline font-semibold">통합회귀 본 지역</dt><dd className="ml-2 inline">{regionNames(baseCodes)}</dd></div>
+        {showGateDifference && <div><dt className="inline font-semibold">인접·가격 참조 지역</dt><dd className="ml-2 inline">{regionNames(gateCodes)}</dd></div>}
+      </dl>
       {twinSelectionChanged && <p role="status" className="text-sm text-amber-800 dark:text-amber-300">설정이 변경됐습니다. 아래 결과는 마지막 실행 기준이며, 다시 실행해야 새 선택이 반영됩니다.</p>}
       {twinCandidateStatus === "loading" && <p role="status" className="text-sm">유사 지역 후보를 불러오는 중입니다.</p>}
       {twinCandidateStatus === "none" && <p className="text-sm">현재 분석 범위에서는 추가할 쌍둥이 지역 후보를 제공하지 않습니다.</p>}
@@ -111,8 +157,19 @@ export default function MacroTwinResults(props: RecommendStagePanelProps & { onO
       {stage2?.ran && twin1 && <p className="text-sm text-slate-500 dark:text-slate-400">실제 사용 지역 · {regionNames(twin1.region_codes)}</p>}
       {!!stage2?.ran && <p className="text-sm">{stage2.twin_validation?.twin_adopt_recommended ? "기존 검증 기준에서 확장 재적합을 권고했습니다." : verdictKind === "unavailable" ? "같은 기준의 검증 오차가 없어 판정을 보류했습니다(동등 아님). Local 기준선을 유지합니다." : "기존 검증 기준에서는 Local 기준선을 유지합니다."}</p>}
       {!!stage2?.ran && stage2.twin_validation?.judgment_basis_ko && <p className="text-sm text-slate-600 dark:text-slate-300" data-twin-judgment-basis>판단 기준 · {stage2.twin_validation.judgment_basis_ko}</p>}
-      {stage2?.ran && !twin1 && <p className="text-sm text-amber-800 dark:text-amber-300">확장은 완료했지만 적합된 Twin1 모형이 제공되지 않았습니다.</p>}
-      {stage2?.skipped_reason && !stage2.ran && <p className="text-sm text-amber-800 dark:text-amber-300">{stage2.skipped_reason}</p>}
+      {!twin1 && (stage2?.skipped_reason || twin1Eligibility?.reason || stage2?.ran) && (
+        <p className="text-sm text-amber-800 dark:text-amber-300">
+          {stage2?.skipped_reason || twin1Eligibility?.reason || "확장은 완료했지만 적합된 Twin1 모형이 제공되지 않았습니다."}
+        </p>
+      )}
+      {twinChecks.some(row => row.count_basis === "twin1_candidate") && <section className="space-y-2" aria-label="쌍둥이 지역 검증">
+        <h4 className="text-sm font-semibold">쌍둥이 지역 검증</h4>
+        <SampleDetails rows={twinChecks.filter(row => row.count_basis === "twin1_candidate")} unitName={unitName} />
+      </section>}
+      {anchorChecks.some(row => row.count_basis === "twin1_final") && <section className="space-y-2" aria-label="본 지역 표본 확인">
+        <h4 className="text-sm font-semibold">본 지역 표본 확인</h4>
+        <SampleDetails rows={anchorChecks.filter(row => row.count_basis === "twin1_final")} unitName={unitName} />
+      </section>}
       {twin1 && stage2?.ran && estimate(twin1, "twin1", Boolean(twin1PredictActiveLabel?.startsWith("Twin 재적합")) && twin1PredictIdentity === poolIdentity(twin1), twin1PredictPanel)}
       {steps.length > 0 && <details className="rounded-lg border border-slate-200 p-3 dark:border-slate-700"><summary className="cursor-pointer text-sm font-semibold">Twin1 상세 검증</summary><div className="mt-3 space-y-3 text-sm">
         <StepTable steps={steps} regionNames={regionNames} />
@@ -126,6 +183,14 @@ export default function MacroTwinResults(props: RecommendStagePanelProps & { onO
     </Card>
     <Card title="Twin2 · 확장 표본 재탐색" status={twin2State} description="확장한 표본에서 예측형 변수 조합을 다시 탐색합니다.">
       {stage2?.research_ran && twin2 && <p className="text-sm text-slate-500 dark:text-slate-400">실제 사용 지역 · {regionNames(twin2.region_codes)}</p>}
+      {twin2Eligibility?.status === "below_criteria" && (
+        <p role="status" className="text-sm text-amber-800 dark:text-amber-300">{twin2Eligibility.reason}</p>
+      )}
+      <SampleDetails rows={twinChecks.filter(row => row.count_basis === "twin2_final")} unitName={unitName} />
+      {anchorChecks.some(row => row.count_basis === "twin2_final") && <section className="space-y-2" aria-label="Twin2 본 지역 표본 확인">
+        <h4 className="text-sm font-semibold">본 지역 표본 확인</h4>
+        <SampleDetails rows={anchorChecks.filter(row => row.count_basis === "twin2_final")} unitName={unitName} />
+      </section>}
       {stage2?.research_ran && twin2?.region_dummy_note && <p className="text-sm text-slate-600 dark:text-slate-300">{twin2.region_dummy_note}</p>}
       {!stage2?.ran && <p className="text-sm text-slate-500 dark:text-slate-400">Twin1을 실행한 뒤 재탐색할 수 있습니다.</p>}
       {stage2?.ran && !stage2.research_ran && <button type="button" className="btn btn-primary text-sm" disabled={!canResearch || twinResearchRunning} onClick={onRunTwinResearch}>{twinResearchRunning ? "Twin2 계산 중…" : "Twin2 재탐색 실행"}</button>}

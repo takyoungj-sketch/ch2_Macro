@@ -600,6 +600,27 @@ class TwinValidationVerdict(BaseModel):
     judgment_basis_ko: str = "탐색 CV 기준"
 
 
+class TwinSampleDetail(BaseModel):
+    region_code: str
+    rank: int | None = None
+    role: Literal["twin", "anchor"]
+    status: Literal["eligible", "ineligible", "below_criteria", "ok", "thin", "empty_by_filter", "error"]
+    raw_count: int | None = None
+    effective_count: int | None = None
+    min_required: int
+    count_basis: Literal["twin1_candidate", "twin1_final", "twin2_final"]
+    reason_code: str | None = None
+    reason_text: str | None = None
+    final_effective_count: int | None = None
+    refit_excluded: bool | None = None
+    local_count: int | None = None
+
+
+class TwinModelEligibility(BaseModel):
+    status: Literal["eligible", "ineligible", "below_criteria"]
+    reason: str | None = None
+
+
 class RecommendationStage2(BaseModel):
     ran: bool = False
     skipped_reason: Optional[str] = None
@@ -626,6 +647,12 @@ class RecommendationStage2(BaseModel):
     research: Optional[RecommendationPoolCandidate] = None
     research_ran: bool = False
     research_skipped_reason: Optional[str] = None
+    twin_search_region_code: str | None = None
+    twin_gate_region_codes: list[str] | None = None
+    pool_region_codes: list[str] | None = None
+    twin_validation_details: list[TwinSampleDetail] | None = None
+    anchor_status: list[TwinSampleDetail] | None = None
+    model_eligibility: dict[Literal["twin1", "twin2"], TwinModelEligibility] | None = None
 
 
 class RegressionRecommendResponse(BaseModel):

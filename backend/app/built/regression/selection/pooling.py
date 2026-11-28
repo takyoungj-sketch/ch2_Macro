@@ -63,6 +63,7 @@ class AnchorSampleCheck:
     raw_count: int | None
     effective_count: int | None
     reason: str | None = None
+    local_count: int | None = None
 
 
 @dataclass
@@ -117,7 +118,7 @@ class PoolSampleAudit:
                 status = "empty_by_filter"
             else:
                 status, reason = "error", "not_found_in_ledger"
-            self.anchors.append(AnchorSampleCheck(code, status, raw, n, reason))
+            self.anchors.append(AnchorSampleCheck(code, status, raw, n, reason, local_counts.get(code, 0)))
 
 
 def accepted_twin_region_codes(

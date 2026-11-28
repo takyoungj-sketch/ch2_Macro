@@ -28,6 +28,7 @@ export type RecommendStagePanelProps = {
   researchPredictIdentity?: string | null;
   researchPredictActiveLabel?: string | null;
   regionNameByCode?: Record<string, string>;
+  twinSearchRegionCode?: string;
   onRunTwin?: () => void;
   twinChoices?: { code: string; rank: number; label: string; similarityScore?: number | null }[];
   checkedTwinCodes?: string[];
