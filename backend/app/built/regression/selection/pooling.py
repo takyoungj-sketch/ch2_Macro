@@ -15,15 +15,17 @@ Local 포함 N개 후보를 모두 담는다는 점이 이전 버전과의 주�
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Literal
 
 import pandas as pd
 
 from app.built.regression.candidates.adjacency import is_adjacent_region
-from app.built.regression.candidates.base import CandidateSpec
+from app.built.regression.candidates.base import MIN_REGION_N, CandidateSpec
 from app.built.regression.candidates.factory import (
     fetch_candidate_rows,
     postprocess_candidate_rows,
+    region_counts_from_frame,
     region_price_levels_from_db,
     select_candidate_regions,
 )
@@ -52,6 +54,55 @@ from app.recommendation.twin_structure import key_coefficients_from_fit
 PRICE_RATIO_MIN = 0.5
 PRICE_RATIO_MAX = 2.0
 PoolingMode = Literal["diagnose", "optimize"]
+
+
+@dataclass(frozen=True)
+class AnchorSampleCheck:
+    code: str
+    status: Literal["ok", "thin", "empty_by_filter", "error"]
+    raw_count: int | None
+    effective_count: int | None
+    reason: str | None = None
+
+
+@dataclass
+class PoolSampleAudit:
+    anchor_codes: tuple[str, ...]
+    raw_counts: dict[str, int]
+    anchors: list[AnchorSampleCheck] = field(default_factory=list)
+
+    def lookup_failed(self) -> None:
+        self.anchors = [
+            AnchorSampleCheck(code, "error", self.raw_counts.get(code), None, "lookup_failed")
+            for code in self.anchor_codes
+        ]
+
+    @property
+    def has_error(self) -> bool:
+        return any(item.status == "error" for item in self.anchors)
+
+    def check_anchors(self, local_ctx, df, pool_codes: tuple[str, ...]) -> None:
+        level = local_ctx.admin_level
+        local_counts = region_counts_from_frame(local_ctx.df, admin_level=level)
+        pool_counts = region_counts_from_frame(df, admin_level=level)
+        self.anchors = []
+        for code in dict.fromkeys((*self.anchor_codes, *local_counts)):
+            raw = self.raw_counts.get(code, 0)
+            n = pool_counts.get(code, 0)
+            reason = None
+            if code not in pool_codes:
+                status, reason = "error", "missing_from_query"
+            elif not n and local_counts.get(code, 0):
+                status, reason = "error", "local_rows_missing"
+            elif n >= MIN_REGION_N:
+                status = "ok"
+            elif n:
+                status = "thin"
+            elif raw:
+                status = "empty_by_filter"
+            else:
+                status, reason = "error", "not_found_in_ledger"
+            self.anchors.append(AnchorSampleCheck(code, status, raw, n, reason))
 
 
 def accepted_twin_region_codes(
@@ -150,12 +201,15 @@ def research_full_twin_pool(
     local_fit: BlockFitResult | None = None,
     force_region_leaf: bool = False,
     forced_region_col: str | None = None,
+    gate_anchor_region_codes: tuple[str, ...] | None = None,
 ) -> PoolingCandidateMetrics | None:
     """통과한 선택 지역을 모두 합쳐 Stage1과 같은 예측형 풀로 식을 다시 고른다."""
     _gates, passed = filter_twins_by_hard_gates(
         conn,
         req=req,
-        anchor_region_codes=anchor_region_codes,
+        anchor_region_codes=(
+            anchor_region_codes if gate_anchor_region_codes is None else gate_anchor_region_codes
+        ),
         twin_region_codes=twin_region_codes,
         admin_level=admin_level,
     )
@@ -501,6 +555,7 @@ def _fit_pool_variant(
     local_fit: BlockFitResult | None = None,
     local_region_col: str | None = None,
     source_rows: pd.DataFrame | None = None,
+    sample_audit: PoolSampleAudit | None = None,
 ) -> PoolingCandidateMetrics | None:
     pool_codes = tuple(dict.fromkeys((*anchor_region_codes, *twin_codes)))
     subset_codes = pool_codes if source_rows is not None else None
@@ -510,6 +565,10 @@ def _fit_pool_variant(
         source_rows, req=req, local_ctx=local_ctx, region_codes=subset_codes,
         blocks=blocks, region_col=region_col, scope_label=variant_id,
     )
+    if sample_audit is not None:
+        sample_audit.check_anchors(local_ctx, pooled_ctx.df, pool_codes)
+        if sample_audit.has_error:
+            return None
     if pooled_ctx.df.empty or pooled_ctx.selection_n < local_ctx.selection_n:
         # pool은 anchor를 포함하므로 정상적으로는 Local 표본 이상이어야 한다.
         return None
@@ -805,6 +864,8 @@ def evaluate_pooling_candidates(
     twin_region_col: str | None = None,
     pool_mode: str = "prefix",
     source_rows: pd.DataFrame | None = None,
+    gate_anchor_region_codes: tuple[str, ...] | None = None,
+    sample_audit: PoolSampleAudit | None = None,
 ) -> PoolingEvaluation:
     """Local과 Twin 접두 표본을 실측 비교한다.
 
@@ -834,7 +895,9 @@ def evaluate_pooling_candidates(
     gates, gate_passed_codes = filter_twins_by_hard_gates(
         conn,
         req=req,
-        anchor_region_codes=anchor_region_codes,
+        anchor_region_codes=(
+            anchor_region_codes if gate_anchor_region_codes is None else gate_anchor_region_codes
+        ),
         twin_region_codes=twin_region_codes,
         admin_level=admin_level,
     )
@@ -894,6 +957,7 @@ def evaluate_pooling_candidates(
                 local_fit=local_fit,
                 local_region_col=region_col,
                 **({"source_rows": source_rows} if source_rows is not None else {}),
+                **({"sample_audit": sample_audit} if sample_audit is not None else {}),
             )
         if metrics is not None:
             all_candidates.append(metrics)

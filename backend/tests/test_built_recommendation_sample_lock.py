@@ -147,7 +147,7 @@ def test_twin_fetch_binds_enriched_zone_filter():
     )
 
 
-@pytest.mark.parametrize("cause", ["land_area", "partial", "zone", "direct"])
+@pytest.mark.parametrize("cause", ["land_area", "partial", "zone", "direct", "thin_base"])
 def test_twin_eligibility_counts_actual_pool_rows(cause):
     from types import SimpleNamespace
 
@@ -166,8 +166,10 @@ def test_twin_eligibility_counts_actual_pool_rows(cause):
              price=float(100 + i), gross_area=20.0, land_area=10.0)
         for k, code in enumerate((anchor, first, second)) for i in range(5)
     ]
-    if cause == "land_area":
+    if cause in ("land_area", "thin_base"):
         rows[5]["land_area"] = None
+    if cause == "thin_base":
+        rows[0]["land_area"] = None
 
     class Conn:
         selects = 0
@@ -209,7 +211,7 @@ def test_twin_eligibility_counts_actual_pool_rows(cause):
         result.source_rows, req=req, local_ctx=ctx, region_codes=(anchor, second),
         blocks=["gross_area", "land_area"], region_col=None,
     )
-    assert pool.selection_n == 10
+    assert pool.selection_n == (9 if cause == "thin_base" else 10)
     assert set(pool.df["eupmyeondong_code"]) == {anchor, second}
 
 

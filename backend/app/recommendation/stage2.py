@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.built.regression.region_features import (
     is_region_block,
@@ -12,6 +15,7 @@ from app.built.regression.engine import _region_col_for_scatter
 from app.built.regression.selection.blocks import BlockId, spec_from_blocks
 from app.built.regression.selection.context import SelectionContext
 from app.built.regression.selection.pooling import (
+    PoolSampleAudit,
     evaluate_pooling_candidates,
     research_full_twin_pool,
 )
@@ -28,8 +32,12 @@ from app.recommendation.twin_structure import decide_twin_prefix, key_coefficien
 from app.recommendation.twin_validation import (
     build_twin_validation_verdict,
     hard_gate_summary,
+    pool_anchor_codes,
     validate_recommend_twin_neighbors,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -133,30 +141,11 @@ def run_stage2_twin(conn, inp: Stage2Input) -> RecommendationStage2:
     twin1_region_col = _twin1_region_col(inp.ctx, twin1_blocks, inp.region_col)
     region_candidates = [b for b in twin1_blocks if is_region_block(str(b))]
     local_cv = inp.primary_raw.fit.cv_mape
-    anchor_codes = _gate_anchor_codes(inp.analysis_scope, inp.req)
+    gate_codes = _gate_anchor_codes(inp.analysis_scope, inp.req)
+    anchor_codes = pool_anchor_codes(inp.req, inp.ctx.admin_level, inp.ctx.df)
+    audit = PoolSampleAudit(anchor_codes, {})
 
-    validated = validate_recommend_twin_neighbors(
-        conn,
-        req=inp.req,
-        admin_level=inp.ctx.admin_level,
-        search_pool=list(inp.blocks),
-        anchor_df=inp.ctx.df,
-        local_ctx=inp.ctx,
-        fixed_blocks=twin1_blocks,
-        region_col=twin1_region_col,
-    )
-    chosen = [str(code).strip() for code in (inp.req.selected_twin_codes or []) if str(code).strip()]
-    if chosen:
-        chosen_set = set(chosen)
-        twin_codes = tuple(code for code in validated.twin_codes if code in chosen_set)
-        pool_mode = "selected"
-    else:
-        twin_codes = tuple(validated.twin_codes[:1])
-        pool_mode = "prefix"
-    req_for_pool = inp.req.model_copy(update={"profile_twin_neighbors": validated.neighbors})
-
-    if not twin_codes:
-        reason = validated.gate_summary or "Profile Twin 후보가 없습니다."
+    def skipped(reason: str) -> RecommendationStage2:
         return RecommendationStage2(
             ran=False,
             skipped_reason=reason,
@@ -176,23 +165,62 @@ def run_stage2_twin(conn, inp: Stage2Input) -> RecommendationStage2:
             ),
         )
 
-    pooling = evaluate_pooling_candidates(
-        conn,
-        local_ctx=inp.ctx,
-        req=req_for_pool,
-        blocks=primary_blocks,
-        local_fit=inp.primary_raw.fit,
-        anchor_region_codes=anchor_codes,
-        twin_region_codes=twin_codes,
-        admin_level=inp.ctx.admin_level,
-        region_col=inp.region_col,
-        twin_blocks=twin1_blocks,
-        twin_region_col=twin1_region_col,
-        fixed_response_scale=scale,
-        mode="diagnose",
-        pool_mode=pool_mode,
-        source_rows=validated.source_rows,
-    )
+    try:
+        validated = validate_recommend_twin_neighbors(
+            conn,
+            req=inp.req,
+            admin_level=inp.ctx.admin_level,
+            search_pool=list(inp.blocks),
+            anchor_df=inp.ctx.df,
+            local_ctx=inp.ctx,
+            fixed_blocks=twin1_blocks,
+            region_col=twin1_region_col,
+        )
+    except SQLAlchemyError:
+        logger.warning("Stage2 candidate sample lookup failed", exc_info=False)
+        audit.lookup_failed()
+        return skipped("본 지역 표본 조회 오류로 통합회귀를 중단했습니다.")
+
+    audit.raw_counts = validated.raw_counts or {}
+    chosen = [str(code).strip() for code in (inp.req.selected_twin_codes or []) if str(code).strip()]
+    if chosen:
+        chosen_set = set(chosen)
+        twin_codes = tuple(code for code in validated.twin_codes if code in chosen_set)
+        pool_mode = "selected"
+    else:
+        twin_codes = tuple(validated.twin_codes[:1])
+        pool_mode = "prefix"
+    req_for_pool = inp.req.model_copy(update={"profile_twin_neighbors": validated.neighbors})
+
+    if not twin_codes:
+        return skipped(validated.gate_summary or "Profile Twin 후보가 없습니다.")
+
+    try:
+        pooling = evaluate_pooling_candidates(
+            conn,
+            local_ctx=inp.ctx,
+            req=req_for_pool,
+            blocks=primary_blocks,
+            local_fit=inp.primary_raw.fit,
+            anchor_region_codes=anchor_codes,
+            twin_region_codes=twin_codes,
+            admin_level=inp.ctx.admin_level,
+            region_col=inp.region_col,
+            twin_blocks=twin1_blocks,
+            twin_region_col=twin1_region_col,
+            fixed_response_scale=scale,
+            mode="diagnose",
+            pool_mode=pool_mode,
+            source_rows=validated.source_rows,
+            sample_audit=audit,
+            gate_anchor_region_codes=gate_codes,
+        )
+    except SQLAlchemyError:
+        logger.warning("Stage2 pool lookup failed", exc_info=False)
+        audit.lookup_failed()
+        return skipped("본 지역 표본 조회 오류로 통합회귀를 중단했습니다.")
+    if audit.has_error:
+        return skipped("본 지역이 통합회귀 표본에서 누락되어 Local을 유지합니다.")
 
     gate_note = hard_gate_summary(list(pooling.twin_gates))
     skipped_parts = [p for p in (validated.gate_summary, gate_note) if p]
@@ -293,6 +321,7 @@ def run_stage2_twin(conn, inp: Stage2Input) -> RecommendationStage2:
             # T-3: 제품 Twin2는 일반 사용자에게 보이므로 Twin1과 같이 지역 더미를 붙인다.
             force_region_leaf=True,
             forced_region_col=twin1_region_col,
+            gate_anchor_region_codes=gate_codes,
         )
         if research_metrics is None:
             research_skipped_reason = "선택한 지역 표본에서 식을 다시 고를 수 없습니다."

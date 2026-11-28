@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Protocol
 
+MIN_REGION_N = 5
+
 
 @dataclass(frozen=True)
 class CandidateContext:
@@ -59,7 +61,7 @@ def validate_candidate(
     *,
     context: CandidateContext,
     region_counts: dict[str, int],
-    min_region_n: int = 5,
+    min_region_n: int = MIN_REGION_N,
 ) -> CandidateValidation:
     """후보를 Pooling 전에 검증한다.
 
@@ -100,7 +102,7 @@ def validate_candidate(
     if counts and any(count <= 0 for count in counts):
         checks["region_coverage"] = False
         reasons.append("후보 지역이 built 원장에 없거나 거래가 없습니다.")
-    if counts and min(counts) < min_region_n:
+    if any(count < min_region_n for count in counts):
         checks["minimum_region_n"] = False
         warnings.append(f"개별 지역 거래수가 최소 기준({min_region_n})보다 작습니다.")
     else:

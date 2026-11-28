@@ -8,6 +8,7 @@ import pandas as pd
 
 from app.built.asset_scope import apply_asset_type_filter
 from app.built.regression.candidates.base import (
+    MIN_REGION_N,
     CandidateContext,
     CandidateProvider,
     CandidateSpec,
@@ -303,7 +304,7 @@ def generate_candidates(
     *,
     context: CandidateContext,
     region_counts: dict[str, int],
-    min_region_n: int = 5,
+    min_region_n: int = MIN_REGION_N,
 ) -> CandidateFactoryResult:
     """Provider 후보를 생성하고 검증 결과를 함께 반환한다.
 

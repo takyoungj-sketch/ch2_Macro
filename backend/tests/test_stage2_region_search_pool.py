@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pandas as pd
+import pytest
+
 from app.built.regression.region_features import region_blocks_for_asset
 from app.built.schemas import PoolingCandidateMetrics, RegressionSelectionRequest
 from app.recommendation.stage2 import Stage2Input, run_stage2_twin
@@ -70,6 +73,7 @@ def _patch_validate(monkeypatch, captured: dict | None = None):
             ]
             gate_summary = None
             source_rows = None
+            raw_counts = None
 
         return V()
 
@@ -270,3 +274,73 @@ def test_research_uses_all_passed_selected_twins(monkeypatch):
     assert "선택 지역" in captured["label"]
     assert out is not None
     assert out.prefix_k == 3
+
+
+@pytest.mark.parametrize("selected,expected", [
+    (["11110251"], ("11110251",)),
+    (["11110252"], ("11110252",)),
+    ([], ("11110251",)),
+])
+def test_stage2_sends_all_base_codes_and_only_selected_twins(monkeypatch, selected, expected):
+    anchors = [f"111103{i:02d}" for i in range(7)]
+    inp = _stage2_input(region_codes=anchors, selected_twin_codes=selected)
+    _patch_validate(monkeypatch)
+
+    def evaluate(_conn, **kwargs):
+        assert kwargs["anchor_region_codes"] == tuple(anchors)
+        assert kwargs["gate_anchor_region_codes"] == ("11110250",)
+        assert kwargs["twin_region_codes"] == expected
+        from app.built.schemas import PoolingEvaluation
+        return PoolingEvaluation(candidates=[], decision="local", decision_reason="test")
+
+    monkeypatch.setattr("app.recommendation.stage2.evaluate_pooling_candidates", evaluate)
+    run_stage2_twin(None, inp)
+
+
+def test_anchor_audit_distinguishes_thin_empty_and_partial_omissions():
+    from app.built.regression.selection.context import SelectionContext
+    from app.built.regression.selection.pooling import PoolSampleAudit
+
+    ok, thin, filtered, omitted, missing = (f"1111025{i}" for i in range(5))
+    local = pd.DataFrame({"eupmyeondong_code": [ok, thin, omitted, missing]})
+    ctx = SelectionContext(local, "Local", "eupmyeondong", False, "two_way", False)
+    pool = pd.DataFrame({"eupmyeondong_code": [ok] * 5 + [thin] * 3})
+    codes = (ok, thin, filtered, omitted, missing)
+    audit = PoolSampleAudit(codes, dict.fromkeys(codes, 7))
+    audit.check_anchors(ctx, pool, (ok, thin, filtered, missing))
+    assert [(a.status, a.reason, a.effective_count) for a in audit.anchors] == [
+        ("ok", None, 5), ("thin", None, 3), ("empty_by_filter", None, 0),
+        ("error", "missing_from_query", 0), ("error", "local_rows_missing", 0),
+    ]
+    assert audit.has_error
+
+
+def test_stage2_lookup_error_keeps_local(monkeypatch):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    def fail(*args, **kwargs):
+        raise SQLAlchemyError("test lookup failure")
+
+    monkeypatch.setattr("app.recommendation.stage2.validate_recommend_twin_neighbors", fail)
+    result = run_stage2_twin(None, _stage2_input(region_codes=["11110250", "11110253"]))
+    assert not result.ran
+    assert result.primary is None
+    assert "표본 조회 오류" in result.skipped_reason
+
+
+def test_stage2_omitted_anchor_prevents_pool_result(monkeypatch):
+    from app.built.regression.selection.pooling import AnchorSampleCheck
+    from app.built.schemas import PoolingEvaluation
+
+    _patch_validate(monkeypatch)
+
+    def evaluate(_conn, **kwargs):
+        audit = kwargs["sample_audit"]
+        audit.anchors = [AnchorSampleCheck("11110253", "error", 6, 0, "missing_from_query")]
+        return PoolingEvaluation(candidates=[], decision="local", decision_reason="test")
+
+    monkeypatch.setattr("app.recommendation.stage2.evaluate_pooling_candidates", evaluate)
+    result = run_stage2_twin(None, _stage2_input(region_codes=["11110250", "11110253"]))
+    assert not result.ran
+    assert result.inspect_pool is None
+    assert "본 지역이 통합회귀 표본에서 누락" in result.skipped_reason

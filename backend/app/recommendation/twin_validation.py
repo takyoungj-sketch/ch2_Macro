@@ -19,6 +19,7 @@ from app.built.regression.candidates import (
 )
 from app.built.regression.candidates.profile_adapter import normalize_profile_twin_neighbors
 from app.built.regression.candidates.profile_twin import distinct_twin_regions
+from app.built.regression.candidates.base import MIN_REGION_N
 from app.built.regression.candidates.factory import region_counts_from_frame
 from app.built.regression.selection.blocks import BlockId
 from app.built.regression.selection.context import SelectionContext
@@ -62,19 +63,11 @@ class ValidatedTwinNeighbors:
     raw_counts: dict[str, int] | None = None
 
 
-def _anchor_codes(req: RegressionSelectionRequest, admin_level: str, df) -> tuple[str, ...]:
-    codes = tuple(c for c in (req.region_codes or []) if str(c).strip())
-    if codes:
+def pool_anchor_codes(req: RegressionSelectionRequest, admin_level: str, df) -> tuple[str, ...]:
+    codes = tuple(dict.fromkeys(str(c).strip() for c in (req.region_codes or []) if str(c).strip()))
+    if codes or df is None:
         return codes
-    code_column = {
-        "sigungu": "sigungu_code",
-        "gu": "sigungu_code",
-        "eupmyeondong": "eupmyeondong_code",
-        "beopjungri": "beopjungri_code",
-    }.get(admin_level)
-    if code_column and code_column in df.columns:
-        return tuple(str(c).strip() for c in df[code_column].dropna().unique() if str(c).strip())
-    return ()
+    return tuple(region_counts_from_frame(df, admin_level=admin_level))
 
 
 def build_twin_validation_verdict(
@@ -239,7 +232,7 @@ def validate_recommend_twin_neighbors(
             gate_summary="Profile Twin(algo 21) 형식이 아니어서 제외되었습니다.",
         )
 
-    anchor_codes = _anchor_codes(req, admin_level, anchor_df)
+    anchor_codes = pool_anchor_codes(req, admin_level, anchor_df)
     context = CandidateContext(
         admin_level=admin_level,
         anchor_region_codes=anchor_codes,
@@ -306,7 +299,7 @@ def validate_recommend_twin_neighbors(
                 effective = region_counts_from_frame(frame.df, admin_level=admin_level).get(code, 0)
                 if raw_count == 0:
                     reason = "not_found_in_ledger"
-                elif effective < 5:
+                elif effective < MIN_REGION_N:
                     reason = "min_effective_n"
                 else:
                     accepted_twin_codes.add(code)
