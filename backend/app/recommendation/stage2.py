@@ -24,6 +24,7 @@ from app.built.regression.selection.pooling import (
 from app.built.regression.selection.best_subset import CompareCandidate
 from app.built.schemas import (
     PoolingCandidateMetrics,
+    PoolRefit,
     RecommendationPoolCandidate,
     RecommendationStage2,
     RegressionSelectionRequest,
@@ -105,6 +106,7 @@ def _pool_candidate(
     m: PoolingCandidateMetrics,
     *,
     local_cv: float | None,
+    refit: PoolRefit | None = None,
 ) -> RecommendationPoolCandidate:
     delta = None
     if local_cv is not None and m.cv_mape is not None:
@@ -134,6 +136,7 @@ def _pool_candidate(
         paired_local_confirm_eval_n=m.paired_local_confirm_eval_n,
         scored_on=m.scored_on,
         region_dummy_note=m.region_dummy_note,
+        pool_refit=refit,
     )
 
 
@@ -388,9 +391,9 @@ def run_stage2_twin(conn, inp: Stage2Input) -> RecommendationStage2:
         prefixes=prefix_rows,
     )
 
-    twin_pools = [_pool_candidate(c, local_cv=local_search) for c in rank1_candidates]
+    twin_pools = [_pool_candidate(c, local_cv=local_search, refit=audit.refit) for c in rank1_candidates]
     inspect_src = rank1_candidates[0] if rank1_candidates else None
-    inspect_pool = _pool_candidate(inspect_src, local_cv=local_search) if inspect_src else None
+    inspect_pool = _pool_candidate(inspect_src, local_cv=local_search, refit=audit.refit) if inspect_src else None
 
     primary_pool: RecommendationPoolCandidate | None = None
     recommended_blocks = primary_blocks
@@ -398,7 +401,7 @@ def run_stage2_twin(conn, inp: Stage2Input) -> RecommendationStage2:
     if prefix_decision.decision != "local":
         for c in rank1_candidates:
             if c.candidate_id == prefix_decision.decision:
-                primary_pool = _pool_candidate(c, local_cv=local_search)
+                primary_pool = _pool_candidate(c, local_cv=local_search, refit=audit.refit)
                 if c.blocks:
                     recommended_blocks = list(c.blocks)
                 if c.response_scale:
@@ -456,7 +459,7 @@ def run_stage2_twin(conn, inp: Stage2Input) -> RecommendationStage2:
         elif research_metrics is None:
             research_skipped_reason = "선택한 지역 표본에서 식을 다시 고를 수 없습니다."
         else:
-            research = _pool_candidate(research_metrics, local_cv=local_search)
+            research = _pool_candidate(research_metrics, local_cv=local_search, refit=research_audit.refit)
             if research_audit.below_minimum():
                 research_below_criteria = True
 

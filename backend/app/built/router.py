@@ -1033,6 +1033,10 @@ def lookup_region_code(
 def regression_run(body: RegressionRunRequest, db: Session = Depends(get_built_db)):
     try:
         return run_regression(db.connection(), body)
+    except ValueError as e:
+        if body.pool_refit is None:
+            raise
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except ImportError as e:
         raise HTTPException(status_code=500, detail=f"statsmodels 필요: {e}") from e
 

@@ -44,6 +44,7 @@ from app.built.regression.selection.best_subset import run_group_best_subset
 from app.built.schemas import (
     DecisionConfidence,
     PoolingCandidateMetrics,
+    PoolRefit,
     PoolingEvaluation,
     RegressionSelectionRequest,
     ResponseScale,
@@ -73,12 +74,14 @@ class PoolSampleAudit:
     anchors: list[AnchorSampleCheck] = field(default_factory=list)
     fitted_twins: tuple[str, ...] = ()
     fitted_counts: dict[str, int] = field(default_factory=dict)
+    refit: PoolRefit | None = None
 
-    def record_fit(self, local_ctx, pool_ctx, pool_codes, twin_codes, fit) -> None:
+    def record_fit(self, local_ctx, pool_ctx, pool_codes, twin_codes, fit, req, region_col) -> None:
         fitted_rows = pool_ctx.df.loc[fit.x_const.index]
         self.check_anchors(local_ctx, fitted_rows, pool_codes)
         self.fitted_twins = twin_codes
         self.fitted_counts = region_counts_from_frame(fitted_rows, admin_level=pool_ctx.admin_level)
+        self.refit = _pool_refit_contract(pool_ctx, fit, req, region_col)
 
     def below_minimum(self) -> dict[str, int]:
         return {
@@ -558,6 +561,34 @@ def build_pool_frame(
     return with_complete_case(ctx, list(blocks), region_col=region_col), blocks
 
 
+def _pool_refit_contract(
+    pool_ctx: SelectionContext, fit: BlockFitResult, req: RegressionSelectionRequest, region_col: str | None
+) -> PoolRefit | None:
+    if pool_ctx.admin_level not in ("eupmyeondong", "beopjungri"):
+        return None
+    from app.built.regression.price_index import deflate_prices
+    from app.regression_contracts import build_analysis_context
+
+    rows = pool_ctx.df
+    if pool_ctx.time_adjuster is not None:
+        rows = deflate_prices(rows, pool_ctx.time_adjuster.full())
+    analysis = build_analysis_context(
+        request={}, rows=rows.loc[fit.x_const.index],
+        coefficients=[dict(name=str(name), estimate=float(value)) for name, value in fit.model.params.items()],
+        observation_unit="transaction", target="price", target_unit="만원",
+        response_scale=fit.response_scale, fit_n=fit.n,
+    )
+    return PoolRefit(
+        admin_level=pool_ctx.admin_level,
+        region_column=region_col if fit.variables.region_leaf_dummy else None,
+        model_signature=analysis.model_signature,
+        profile_version=req.profile_version,
+        profile_window_years=req.profile_window_years,
+        include_region_features=req.include_region_features,
+        region_feature_tier=req.region_feature_tier,
+    )
+
+
 def _fit_pool_variant(
     conn,
     *,
@@ -616,7 +647,7 @@ def _fit_pool_variant(
     if pooled_fit is None:
         return None
     if sample_audit is not None:
-        sample_audit.record_fit(local_ctx, pooled_ctx, pool_codes, twin_codes, pooled_fit)
+        sample_audit.record_fit(local_ctx, pooled_ctx, pool_codes, twin_codes, pooled_fit, req, region_col)
         if sample_audit.has_error:
             return None
     metrics = _metrics_from_fit(
@@ -709,7 +740,7 @@ def _research_pool_variant(
             fallback_region_col=region_col,
         )
     if sample_audit is not None:
-        sample_audit.record_fit(local_ctx, pooled_ctx, pool_codes, twin_codes, chosen_fit)
+        sample_audit.record_fit(local_ctx, pooled_ctx, pool_codes, twin_codes, chosen_fit, req, fit_region_col)
         if sample_audit.has_error:
             return None
     metrics = _metrics_from_fit(
