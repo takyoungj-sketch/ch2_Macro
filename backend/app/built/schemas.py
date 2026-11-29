@@ -683,6 +683,8 @@ class RegressionRecommendResponse(BaseModel):
 
 class RegressionPredictRequest(RegressionRunRequest):
     expected_model_signature: Optional[str] = None
+    # 비어 있으면 0.95. 기존 호출의 구간 폭을 유지한다. 화면은 80을 명시해서 보낸다.
+    interval_level: Optional[float] = None
     admin_level: AdminLevel
     gross_area: Optional[float] = None
     land_area: Optional[float] = None
@@ -695,6 +697,16 @@ class RegressionPredictRequest(RegressionRunRequest):
     assessed_land_price: Optional[float] = None
     predict_asset_type: Optional[str] = None
     region_leaf: Optional[str] = None
+
+    @field_validator("interval_level")
+    @classmethod
+    def _check_interval_level(cls, value: Optional[float]) -> Optional[float]:
+        if value is None:
+            return None
+        for allowed in (0.70, 0.80, 0.95):
+            if math.isclose(float(value), allowed, rel_tol=0, abs_tol=1e-9):
+                return allowed
+        raise ValueError("interval_level은 0.70, 0.80, 0.95 중 하나여야 합니다.")
 
 
 class ContinuousExtrapolation(BaseModel):
@@ -716,6 +728,8 @@ class RegressionPredictResponse(BaseModel):
     pi_upper: float
     ci_lower: float
     ci_upper: float
+    # 이번 응답에 쓴 예측구간 수준. 요청이 비어 있으면 0.95.
+    interval_level: float = 0.95
     # log 계열에서 점추정·평균CI에 곱한 Duan smearing 계수 (D-074). 선형이면 None.
     duan_factor: Optional[float] = None
     # 추정값의 기준시점 (D-075). 시점 보정을 못 했으면 None — 창 기간의 명목 평균 수준.
