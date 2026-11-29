@@ -19,6 +19,7 @@ import type {
   ScopeSampleFilterResponse,
 } from "../types";
 import { attachApiScreenHeader } from "@ch2/macro-shell/apiScreen";
+import { conflictDetail } from "../utils/regressionConflict";
 
 const _API_TOKEN = (import.meta.env.VITE_API_TOKEN ?? "").trim();
 const api = axios.create({
@@ -26,6 +27,11 @@ const api = axios.create({
   headers: _API_TOKEN ? { "X-Api-Token": _API_TOKEN } : undefined,
 });
 attachApiScreenHeader(api, "built", "main");
+api.interceptors.response.use(undefined, (error: unknown) => {
+  const detail = conflictDetail(error);
+  if (detail && error instanceof Error) error.message = detail;
+  return Promise.reject(error);
+});
 // Regional Profile은 복합(built)과 별도 도메인 API — /api/built가 아니라 /api 루트.
 const profileApi = axios.create({
   baseURL: "/api",
