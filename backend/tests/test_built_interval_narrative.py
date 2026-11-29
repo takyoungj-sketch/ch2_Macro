@@ -1,7 +1,12 @@
 """예측 해석은 응답의 구간 수준만 말한다. 필드가 없으면 숫자 수준을 만들지 않는다."""
 
 from app.ai.built_explain import built_prediction_explain
-from app.ai.knowledge.product import REGRESSION_LOGIC
+from app.ai.knowledge.product import (
+    PREDICTION_INTERVAL_LEVEL,
+    REGRESSION_LOGIC,
+    product_knowledge_excerpt,
+    product_knowledge_pack,
+)
 from app.ai.prediction_narrative import (
     build_prediction_narrative,
     prediction_diagnostics_from_facts,
@@ -96,10 +101,32 @@ def test_explain_and_knowledge_follow_the_selected_level():
     for token in ("70", "80", "95"):
         assert token not in silent
     assert "숫자 수준은 말하지 않습니다" in silent
-    assert "모형의 가정이 맞다면" in REGRESSION_LOGIC
-    assert "10건 중 약 2건" in REGRESSION_LOGIC
-    assert "범위 밖일 수 있다" in REGRESSION_LOGIC
-    assert "없는 값을 95로 채우지 않는다" in REGRESSION_LOGIC
-    assert "폭과 실제 적중률을 함께 본다" in REGRESSION_LOGIC
-    assert "충분히 반영하지 못할 수 있습니다" in REGRESSION_LOGIC
-    assert "가능성이 높다" not in REGRESSION_LOGIC
+    assert "모형의 가정이 맞다면" in PREDICTION_INTERVAL_LEVEL
+    assert "10건 중 약 2건" in PREDICTION_INTERVAL_LEVEL
+    assert "범위 밖일 수 있다" in PREDICTION_INTERVAL_LEVEL
+    assert "없는 값을 95로 채우지 않는다" in PREDICTION_INTERVAL_LEVEL
+    assert "폭과 실제 적중률을 함께 본다" in PREDICTION_INTERVAL_LEVEL
+    assert "충분히 반영하지 못할 수 있습니다" in PREDICTION_INTERVAL_LEVEL
+    assert "가능성이 높다" not in PREDICTION_INTERVAL_LEVEL
+    assert "interval_level" not in REGRESSION_LOGIC
+
+
+def test_interval_guidance_stays_on_the_prediction_panel():
+    marker = "없는 값을 95로 채우지 않는다"
+    assert marker in product_knowledge_pack(app="built", panel="PredictionCard")
+    assert marker in product_knowledge_excerpt(
+        app="built", panel="PredictionCard", message="안녕하세요",
+    )
+    for panel in ("", "RegressionCard", "RecommendationCard", "ModelSelectionCard"):
+        pack = product_knowledge_pack(app="built", panel=panel)
+        assert marker not in pack
+        assert "Duan smearing" in pack
+    assert marker not in product_knowledge_excerpt(
+        app="built", panel="RegressionCard", message="안녕하세요",
+    )
+    land = product_knowledge_pack(app="land", panel="PaidMatrixCell")
+    collective = product_knowledge_pack(app="collective", panel="BuildingRegressionPanel")
+    assert marker not in land
+    assert marker not in collective
+    assert "용도지역" in land
+    assert "단지/코호트" in collective
