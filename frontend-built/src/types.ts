@@ -234,6 +234,16 @@ export interface RecommendationStage1 {
   ranking_cv_years?: number[];
 }
 
+export interface PoolRefit {
+  admin_level: "eupmyeondong" | "beopjungri";
+  region_column?: "addr3" | "addr4" | "addr5" | null;
+  model_signature: string;
+  profile_version?: string | null;
+  profile_window_years?: number | null;
+  include_region_features?: boolean;
+  region_feature_tier?: "price" | "full";
+}
+
 export interface RecommendationPoolCandidate {
   candidate_id: string;
   label: string;
@@ -251,6 +261,7 @@ export interface RecommendationPoolCandidate {
   key_coefficients?: Record<string, number>;
   structure_score?: number | null;
   sample_lock_blocks?: string[];
+  pool_refit?: PoolRefit | null;
   /** T-2: 같은 내 지역 검증거래로 채점 */
   search_eval_n?: number | null;
   confirm_eval_n?: number | null;
@@ -501,6 +512,7 @@ export interface RegressionRunRequest {
   categorical_missing?: "keep_unknown" | "drop";
   /** 추천 추정. 탐색이 숫자 결측을 뺀 블록. 있으면 범주 빈칸은 미상으로 둔다. */
   sample_lock_blocks?: string[];
+  pool_refit?: PoolRefit | null;
   outlier_iqr_multiplier?: number;
   include_partial?: boolean;
   /** B-05: 분석 표본에서 직거래 제외 (기본 OFF). 거래목록은 전체 유지. */
