@@ -106,6 +106,7 @@ RUN_DIR=""
 RUN_CREATED=0
 LOCK_PID=""
 WATCHDOG_PID=""
+WATCHDOG_SLEEP=""
 CHILD_PID=""
 CHILD_PGID=""
 CHILDREN_REAPED=1
@@ -150,15 +151,43 @@ group_state() {
   esac
 }
 
+stop_pid() {
+  local pid="$1" i=0
+  [ -n "$pid" ] || return 0
+  kill "$pid" 2>/dev/null || true
+  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 5 ]; do
+    sleep 0.2
+    i=$((i + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  else
+    wait "$pid" 2>/dev/null || true
+  fi
+  if kill -0 "$pid" 2>/dev/null; then
+    return 1
+  fi
+  return 0
+}
+
 release_runtime() {
   if [ -n "$WATCHDOG_PID" ]; then
-    kill "$WATCHDOG_PID" 2>/dev/null || true
-    wait "$WATCHDOG_PID" 2>/dev/null || true
+    if [ -r "/proc/${WATCHDOG_PID}/status" ]; then
+      local kid
+      for kid in /proc/[0-9]*; do
+        if [ "$(awk '/^PPid:/ { print $2 }' "$kid/status" 2>/dev/null || true)" = "$WATCHDOG_PID" ]; then
+          kill "${kid#/proc/}" 2>/dev/null || true
+        fi
+      done
+    fi
+    kill -TERM -- "-$WATCHDOG_PID" 2>/dev/null || true
+    stop_pid "$WATCHDOG_PID" || true
     WATCHDOG_PID=""
+    WATCHDOG_SLEEP=""
   fi
   if [ -n "$LOCK_PID" ]; then
-    kill "$LOCK_PID" 2>/dev/null || true
-    wait "$LOCK_PID" 2>/dev/null || true
+    stop_pid "$LOCK_PID" || true
     LOCK_PID=""
   fi
 }
@@ -361,6 +390,12 @@ on_term() {
 }
 trap on_term TERM
 
+on_int() {
+  trap - INT
+  exit 130
+}
+trap on_int INT
+
 run_group() {
   local ec=0 had_e=0 own state i=0
   case $- in
@@ -374,9 +409,9 @@ run_group() {
     exit 1
   fi
   if [ "${PAY003_SAME_GROUP:-}" = 1 ]; then
-    "$@" &
+    bash -c 'eval "exec 9>&-" 2>/dev/null || true; exec "$@"' _ "$@" &
   else
-    setsid "$@" &
+    bash -c 'eval "exec 9>&-" 2>/dev/null || true; exec setsid "$@"' _ "$@" &
   fi
   CHILD_PID=$!
   own=$(query_pgid $$ || true)
@@ -460,11 +495,16 @@ hang_stage() {
 }
 
 start_watchdog() {
-  (
-    sleep "$TIMEOUT_SEC"
-    kill -TERM $$ 2>/dev/null || true
-  ) &
+  local parent=$$
+  # 제한 시간 감시자다. sleep은 이 프로세스 그룹 안에서만 돌고, 잠금 fd 9는 닫는다.
+  set -m
+  bash -c 'eval "exec 9>&-" 2>/dev/null || true; trap "exit 0" TERM INT; sleep "$1" || exit 0; kill -TERM "$2" 2>/dev/null || true' _ "$TIMEOUT_SEC" "$parent" &
   WATCHDOG_PID=$!
+  set +m
+  WATCHDOG_SLEEP=$WATCHDOG_PID
+  umask 077
+  printf '%s\n' "$WATCHDOG_PID" > "${LOCK_FILE}.watch"
+  chmod 600 "${LOCK_FILE}.watch"
 }
 
 sink_is_local() {
@@ -756,6 +796,9 @@ ensure_key() {
 
 encrypt_to() {
   local src="$1" dest="$2"
+  if [ "${PAY003_ENCRYPT_FAIL:-}" = 1 ]; then
+    return 1
+  fi
   if [ "${PAY003_HANG:-}" = gpg ]; then
     hang_stage gpg
     return $?
@@ -1122,25 +1165,26 @@ s3_call_miss() {
 }
 
 set_id_taken() {
-  local id="$1" ec=0
+  local id="$1" ec=0 count=""
   [ -e "${SERVER_SET_ROOT}/${id}" ] && return 0
   if sink_is_local; then
     [ -e "$SINK_DIR/$S3_PREFIX/$id" ] && return 0
     return 1
   fi
   set +e
-  run_group aws s3 ls "s3://${BUCKET}/${S3_PREFIX}/${id}/" --region "$REGION" > "$RUN_DIR/s3.ls" 2>"$RUN_DIR/s3.err"
+  run_group aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "${S3_PREFIX}/${id}/" --region "$REGION" > "$RUN_DIR/s3.ls" 2>"$RUN_DIR/s3.err"
   ec=$?
-  if [ -s "$RUN_DIR/s3.ls" ]; then
+  if [ "$ec" -ne 0 ]; then
+    return 2
+  fi
+  if grep -q '"Key"' "$RUN_DIR/s3.ls"; then
     return 0
   fi
-  if [ "$ec" -eq 0 ]; then
-    return 1
+  count=$(sed -n 's/.*"KeyCount"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$RUN_DIR/s3.ls" | head -n 1)
+  if [ -n "${count:-}" ] && [ "$count" -gt 0 ]; then
+    return 0
   fi
-  if s3_call_miss ListObjectsV2 "$RUN_DIR/s3.err" "$RUN_DIR/s3.ls"; then
-    return 1
-  fi
-  return 2
+  return 1
 }
 
 choose_set_id() {
