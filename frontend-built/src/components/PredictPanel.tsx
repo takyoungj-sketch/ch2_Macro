@@ -17,6 +17,7 @@ import AnalysisHelpPanel from "./AnalysisHelpPanel";
 import { buildBuiltPredictionContext } from "../api/aiClient";
 import { PublishAiContext } from "@ch2/ai-assistant/ActiveAiView";
 import { predictRegression } from "../api/client";
+import { conflictDetail, RERUN_REGRESSION_HINT } from "../utils/regressionConflict";
 import { isOnlyDetached } from "../utils/assetTypes";
 import { BUILT_PREDICTION_HELP } from "../utils/builtAnalysisHelp";
 import {
@@ -497,8 +498,10 @@ export default function PredictPanel({
 
       {predictM.isError && (
         <p className="text-sm text-red-600" role="alert">{
-          (predictM.error as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-            ?? (predictM.error as Error).message ?? "추정값을 계산하지 못했습니다."
+          conflictDetail(predictM.error)
+            ? `${conflictDetail(predictM.error)} ${RERUN_REGRESSION_HINT}`
+            : (predictM.error as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+              ?? (predictM.error as Error).message ?? "추정값을 계산하지 못했습니다."
         }</p>
       )}
 
