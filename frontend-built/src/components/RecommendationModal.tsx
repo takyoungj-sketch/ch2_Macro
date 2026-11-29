@@ -14,6 +14,7 @@ import { fetchProfileTwinNeighbors, runRegression, twinProfileForBuiltAsset } fr
 import { buildBuiltRecommendContext } from "../api/aiClient";
 import { BUILT_RECOMMEND_HELP } from "../utils/builtAnalysisHelp";
 import { recommendationRefitBody, type PredictTarget } from "../utils/recommendationRefit";
+import { conflictDetail, RERUN_REGRESSION_HINT } from "../utils/regressionConflict";
 import type { ProfileLinkTarget } from "../utils/profileLink";
 import { mapProfileTwinNeighbors, resolveTwinAnchorFromRequest, profileTwinFullName } from "../utils/profileLink";
 import { PublishAiContext } from "@ch2/ai-assistant/ActiveAiView";
@@ -514,8 +515,10 @@ export default function RecommendationModal({
                   <p className="text-sm text-slate-400 text-center py-2">추정용 모형 적합 중…</p>
                 )}
                 {predictFitM.isError && (
-                  <p className="text-sm text-red-600">
-                    {(predictFitM.error as Error).message ?? "추정용 모형 적합 실패"}
+                  <p className="text-sm text-red-600" role="alert">
+                    {conflictDetail(predictFitM.error)
+                      ? `${conflictDetail(predictFitM.error)} ${RERUN_REGRESSION_HINT}`
+                      : (predictFitM.error as Error).message ?? "추정용 모형 적합 실패"}
                   </p>
                 )}
                 {!predictFitM.isPending && !predictFitM.isError && predictFitM.data && predictRegBody && predictTarget && (
@@ -540,8 +543,10 @@ export default function RecommendationModal({
                   <p className="text-sm text-slate-400 text-center py-2">추정용 모형 적합 중…</p>
                 )}
                 {twin1FitM.isError && (
-                  <p className="text-sm text-red-600">
-                    {(twin1FitM.error as Error).message ?? "추정용 모형 적합 실패"}
+                  <p className="text-sm text-red-600" role="alert">
+                    {conflictDetail(twin1FitM.error)
+                      ? `${conflictDetail(twin1FitM.error)} ${RERUN_REGRESSION_HINT}`
+                      : (twin1FitM.error as Error).message ?? "추정용 모형 적합 실패"}
                   </p>
                 )}
                 {!twinSelectionChanged && !twin1FitM.isPending && !twin1FitM.isError && twin1FitM.data && twin1RegBody && twin1Target && (
@@ -568,8 +573,10 @@ export default function RecommendationModal({
                   <p className="text-sm text-slate-400 text-center py-2">추정용 모형 적합 중…</p>
                 )}
                 {researchFitM.isError && (
-                  <p className="text-sm text-red-600">
-                    {(researchFitM.error as Error).message ?? "추정용 모형 적합 실패"}
+                  <p className="text-sm text-red-600" role="alert">
+                    {conflictDetail(researchFitM.error)
+                      ? `${conflictDetail(researchFitM.error)} ${RERUN_REGRESSION_HINT}`
+                      : (researchFitM.error as Error).message ?? "추정용 모형 적합 실패"}
                   </p>
                 )}
                 {!twinSelectionChanged && !researchFitM.isPending && !researchFitM.isError && researchFitM.data && researchRegBody && researchTarget && (
