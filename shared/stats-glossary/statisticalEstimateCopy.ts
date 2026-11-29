@@ -24,9 +24,10 @@ export function intervalPercent(level: number = 0.95): 70 | 80 | 95 {
 
 export function outsideIntervalPhrase(level: number = 0.95): string {
   const percent = intervalPercent(level);
-  if (percent === 70) return "비슷한 거래 10건 중 약 3건은 이 범위 밖입니다";
-  if (percent === 80) return "비슷한 거래 10건 중 약 2건은 이 범위 밖입니다";
-  return "비슷한 거래 20건 중 약 1건은 이 범위 밖입니다";
+  const assumption = `모형의 가정이 맞다면, 비슷한 거래를 반복해서 예측할 때 약 ${percent}%는 이 범위 안에 들어옵니다`;
+  if (percent === 70) return `${assumption}(10건 중 약 3건은 범위 밖일 수 있습니다)`;
+  if (percent === 80) return `${assumption}(10건 중 약 2건은 범위 밖일 수 있습니다)`;
+  return `${assumption}(20건 중 약 1건은 범위 밖일 수 있습니다)`;
 }
 
 export function meanRangeLabel(level: number = 0.95): string {
@@ -43,8 +44,13 @@ export function individualRangeLabel(subject: EstimateRangeSubject = "거래", l
   return `${percent}% 개별 ${subject} 예측범위`;
 }
 
+export function individualPredictLabel(level: number = 0.95): string {
+  return `${intervalPercent(level)}% 개별 예측범위`;
+}
+
 export function individualRangeExplain(subject: EstimateRangeSubject = "거래", level: number = 0.95): string {
-  return `${individualRangeLabel(subject, level)} — ${outsideIntervalPhrase(level)}`;
+  const title = subject === "거래" ? individualPredictLabel(level) : individualRangeLabel(subject, level);
+  return `${title} — ${outsideIntervalPhrase(level)}`;
 }
 
 export function individualRangeHint(subject: EstimateRangeSubject = "거래"): string {
@@ -56,18 +62,16 @@ export function individualRangeHint(subject: EstimateRangeSubject = "거래"): s
 export function intervalLevelSummary(level: number = 0.95): string | null {
   const percent = intervalPercent(level);
   if (percent === 95) return null;
-  if (percent === 80) {
-    return "80% 범위는 95%보다 좁아 보이지만, 비슷한 거래 10건 중 약 2건은 이 범위 밖입니다.";
-  }
-  return "70% 범위는 더 좁아 보이지만, 비슷한 거래 10건 중 약 3건은 이 범위 밖입니다.";
+  return `${outsideIntervalPhrase(level)}. 수준을 낮추면 범위는 좁아 보이지만, 이 수준은 실제 적중률을 보증하지 않습니다.`;
 }
 
 export const LINEAR_INTERVAL_WARNING =
-  "선형 모형은 금액이 높은 물건에서 범위가 부족해 실제 거래가 범위 밖에 나올 가능성이 높습니다(예측금액 상위 구간 적중률 저하 사례 확인). 로그 모형을 함께 보세요.";
+  "선형 모형은 금액이 높은 물건에서 예측범위가 실제 가격 변동성을 충분히 반영하지 못할 수 있습니다. 로그 모형도 함께 확인하세요.";
 
 export const INTERVAL_READING = [
   "범위는 모형이 맞고 오차가 일정하다고 가정한 통계 범위이며 거래가를 보증하지 않는다. 감정평가가 아니다.",
-  "수준이 낮을수록 범위는 좁아 보이지만 범위 밖 거래가 늘어난다(80%=10건 중 약 2건, 70%=약 3건). 보수적으로 보려면 95%.",
+  "수준은 모형의 이론적 포함 비율이며 실제 적중률을 보증하지 않는다.",
+  "수준이 낮을수록 범위는 좁아 보이지만, 모형의 가정이 맞다면 범위 밖일 수 있는 거래가 늘어난다. 보수적으로 보려면 95%.",
   "평균 범위는 평균 시세의 불확실성, 개별 범위는 거래 한 건의 가격대. 개별 범위가 훨씬 넓은 것이 정상이다.",
   "표본이 작거나(예: 20건 안팎) 입력이 학습 범위 밖이면(외삽) 범위의 신뢰도가 떨어진다.",
   "log 모형은 추정값이 범위의 가운데가 아닐 수 있다(평균 보정 때문).",

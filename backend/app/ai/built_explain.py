@@ -65,13 +65,17 @@ def built_prediction_explain(*, scope_label: str, interval_level: float | None =
     from app.ai.prediction_narrative import interval_percent
 
     percent = interval_percent(interval_level)
+    if percent is None:
+        ranges = "개별 예측범위(PI)와 평균 추정범위(CI). 응답에 수준이 없으면 숫자 수준은 말하지 않습니다."
+    else:
+        ranges = f"{percent}% 개별 예측범위(PI)와 {percent}% 평균 추정범위(CI)"
     return AnalysisExplain(
         spec_id="built_prediction_v1",
         spec_version="1",
         title="복합부동산 회귀 예측",
         summary=(
             f"**{scope_label}** scope OLS 모형으로 입력 조건의 **통계적 추정값**과 "
-            f"{percent}% 개별 거래 예측범위(PI)·평균 추정범위(CI)를 산출합니다. AVM·감정평가액이 아닙니다."
+            f"{ranges}를 산출합니다. AVM·감정평가액이 아닙니다."
         ),
         formula="ŷ = Xβ (동일 scope 회귀 계수) · PI = 개별 거래 변동 · CI = 평균 가격수준",
         interpretation=[
