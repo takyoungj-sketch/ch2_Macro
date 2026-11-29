@@ -2313,7 +2313,9 @@ def predict_regression(conn, req: RegressionPredictRequest) -> RegressionPredict
 
     x_new = _input_to_x_row(meta, req.variables, req)
     x_new_const = sm.add_constant(x_new, has_constant="add")
-    frame = model.get_prediction(x_new_const).summary_frame(alpha=0.05)
+    # 수준은 구간 폭만 바꾼다. 모형 서명·점추정·Duan에는 넣지 않는다.
+    interval_level = 0.95 if req.interval_level is None else float(req.interval_level)
+    frame = model.get_prediction(x_new_const).summary_frame(alpha=1.0 - interval_level)
 
     inputs = {col: getattr(req, col, None) for col in meta.continuous_ranges}
     extrap_level, assessments, warnings = assess_prediction(
@@ -2385,6 +2387,7 @@ def predict_regression(conn, req: RegressionPredictRequest) -> RegressionPredict
         pi_upper=_back_transform(float(row["obs_ci_upper"]), scale),
         ci_lower=ci_lower,
         ci_upper=_back_transform(float(row["mean_ci_upper"]), scale) * smear,
+        interval_level=interval_level,
         duan_factor=duan,
         price_base_year=year_index.base_year if year_index is not None else None,
         response_scale=scale,
