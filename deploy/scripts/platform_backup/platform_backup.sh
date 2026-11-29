@@ -869,7 +869,7 @@ put_object() {
   fi
   local head_ec=0
   set +e
-  run_group aws s3api head-object --bucket "$BUCKET" --key "$key" --region "$REGION" >"$RUN_DIR/head.out" 2>"$RUN_DIR/head.err"
+  run_group aws s3api head-object --bucket "$BUCKET" --key "$key" --region "$REGION" --output json >"$RUN_DIR/head.out" 2>"$RUN_DIR/head.err"
   head_ec=$?
   if [ "$head_ec" -eq 0 ]; then
     return 1
@@ -895,7 +895,7 @@ complete_read_blocked() {
 }
 
 remote_sha() {
-  local key="$1" line ec1 ec2 size
+  local key="$1" line ec=0 ec1 ec2 size
   if [ "${PAY003_TRANSFER_FAIL:-}" = 1 ] || complete_read_blocked "$key"; then
     return 1
   fi
@@ -912,7 +912,12 @@ remote_sha() {
     sha_file "$SINK_DIR/$key"
     return 0
   fi
-  size=$(run_group aws s3api head-object --bucket "$BUCKET" --key "$key" --region "$REGION" --query ContentLength --output text) || return 1
+  set +e
+  run_group aws s3api head-object --bucket "$BUCKET" --key "$key" --region "$REGION" --output json >"$RUN_DIR/head.len" 2>"$RUN_DIR/head.len.err"
+  ec=$?
+  set -e
+  [ "$ec" -eq 0 ] || return 1
+  size=$(json_content_length "$RUN_DIR/head.len") || return 1
   if [ "$size" -gt "$PLAINTEXT_CAP_BYTES" ]; then
     return 1
   fi
@@ -1164,27 +1169,72 @@ s3_call_miss() {
   return 1
 }
 
+json_tool() {
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' python3
+  elif command -v python >/dev/null 2>&1; then
+    printf '%s\n' python
+  fi
+}
+
+json_list_state() {
+  local py
+  py=$(json_tool)
+  if [ -z "$py" ]; then
+    printf '%s\n' fail
+    return 0
+  fi
+  "$py" -c 'import json,sys
+try:
+    data=json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    print("fail")
+    raise SystemExit(0)
+contents=data.get("Contents") if isinstance(data, dict) else None
+count=data.get("KeyCount") if isinstance(data, dict) else None
+if not isinstance(data, dict) or not isinstance(count, int):
+    print("fail")
+elif count == 0 and not contents:
+    print("absent")
+elif count > 0 or contents:
+    print("taken")
+else:
+    print("fail")
+' "$1"
+}
+
+json_content_length() {
+  local py
+  py=$(json_tool)
+  [ -n "$py" ] || return 1
+  "$py" -c 'import json,sys
+data=json.load(open(sys.argv[1], encoding="utf-8"))
+size=data.get("ContentLength")
+if not isinstance(size, int) or size < 0:
+    raise SystemExit(1)
+print(size)
+' "$1"
+}
+
 set_id_taken() {
-  local id="$1" ec=0 count=""
+  local id="$1" ec=0 state=""
   [ -e "${SERVER_SET_ROOT}/${id}" ] && return 0
   if sink_is_local; then
     [ -e "$SINK_DIR/$S3_PREFIX/$id" ] && return 0
     return 1
   fi
   set +e
-  run_group aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "${S3_PREFIX}/${id}/" --region "$REGION" > "$RUN_DIR/s3.ls" 2>"$RUN_DIR/s3.err"
+  run_group aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "${S3_PREFIX}/${id}/" --region "$REGION" --output json > "$RUN_DIR/s3.ls" 2>"$RUN_DIR/s3.err"
   ec=$?
   if [ "$ec" -ne 0 ]; then
     return 2
   fi
-  if grep -q '"Key"' "$RUN_DIR/s3.ls"; then
-    return 0
-  fi
-  count=$(sed -n 's/.*"KeyCount"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$RUN_DIR/s3.ls" | head -n 1)
-  if [ -n "${count:-}" ] && [ "$count" -gt 0 ]; then
-    return 0
-  fi
-  return 1
+  state=$(json_list_state "$RUN_DIR/s3.ls")
+  case "$state" in
+    taken) return 0 ;;
+    absent) return 1 ;;
+    *) return 2 ;;
+  esac
 }
 
 choose_set_id() {
