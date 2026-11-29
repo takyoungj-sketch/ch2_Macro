@@ -538,6 +538,9 @@ def build_pool_frame(
     if region_codes is not None:
         rows = select_candidate_regions(rows, admin_level=admin_level, region_codes=region_codes)
     rows = postprocess_candidate_rows(rows, enrich=req.enrich, req=req)
+    if "transaction_id" in rows.columns:
+        # The same pool may be returned in a different SQL order on a later request.
+        rows = rows.sort_values("transaction_id", kind="stable")
     if req.include_region_features or any(is_region_block(str(b)) for b in blocks):
         pv = (req.profile_version or "v2.1-national").strip() or "v2.1-national"
         wy = int(req.profile_window_years or req.window_years or 3)
