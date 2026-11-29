@@ -312,6 +312,27 @@ export interface TwinExperimentStep {
   local_confirm_eval_n?: number | null;
 }
 
+export interface TwinSampleDetail {
+  region_code: string;
+  rank?: number | null;
+  role: "twin" | "anchor";
+  status: "eligible" | "ineligible" | "below_criteria" | "ok" | "thin" | "empty_by_filter" | "error";
+  raw_count?: number | null;
+  effective_count?: number | null;
+  min_required: number;
+  count_basis: "twin1_candidate" | "twin1_final" | "twin2_final";
+  reason_code?: string | null;
+  reason_text?: string | null;
+  final_effective_count?: number | null;
+  refit_excluded?: boolean | null;
+  local_count?: number | null;
+}
+
+interface TwinModelEligibility {
+  status: "eligible" | "ineligible" | "below_criteria";
+  reason?: string | null;
+}
+
 export interface RecommendationStage2 {
   ran: boolean;
   skipped_reason?: string | null;
@@ -333,6 +354,12 @@ export interface RecommendationStage2 {
   research?: RecommendationPoolCandidate | null;
   research_ran?: boolean;
   research_skipped_reason?: string | null;
+  twin_search_region_code?: string | null;
+  twin_gate_region_codes?: string[] | null;
+  pool_region_codes?: string[] | null;
+  twin_validation_details?: TwinSampleDetail[] | null;
+  anchor_status?: TwinSampleDetail[] | null;
+  model_eligibility?: Partial<Record<"twin1" | "twin2", TwinModelEligibility>> | null;
 }
 
 export type RecommendationVerdict =
@@ -849,6 +876,7 @@ export interface RegressionSelectionRequest extends RegressionRunRequest {
   profile_twin_neighbors?: ProfileTwinCandidateNeighbor[];
   /** 사용자가 고른 쌍둥이. 있으면 그 지역만 한 표본으로 합친다. */
   selected_twin_codes?: string[];
+  twin_search_region_code?: string;
   /** R3.5 — true일 때만 Twin 2단계 실행 (기본 false, 사용자 opt-in) */
   run_stage2?: boolean;
   /** Twin 실험2 — Local + Twin 1위 표본에서 예측형 식 재탐색 (확인용) */

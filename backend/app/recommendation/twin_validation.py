@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import pandas as pd
+
 from app.built.regression.candidates import (
     CandidateContext,
     LocalCandidateProvider,
@@ -16,7 +18,12 @@ from app.built.regression.candidates import (
     region_counts_from_db,
 )
 from app.built.regression.candidates.profile_adapter import normalize_profile_twin_neighbors
+from app.built.regression.candidates.profile_twin import distinct_twin_regions
+from app.built.regression.candidates.base import MIN_REGION_N
+from app.built.regression.candidates.factory import region_counts_from_frame
 from app.built.regression.selection.blocks import BlockId
+from app.built.regression.selection.context import SelectionContext
+from app.built.regression.selection.pooling import build_pool_frame, fetch_pool_source_rows
 from app.built.schemas import (
     RecommendationPoolCandidate,
     RegressionSelectionRequest,
@@ -37,26 +44,30 @@ _LABEL_KO = {
 
 
 @dataclass(frozen=True)
+class TwinSampleCheck:
+    rank: int
+    code: str
+    raw_count: int | None = None
+    effective_count: int | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
 class ValidatedTwinNeighbors:
     neighbors: list[dict[str, object]]
     twin_codes: tuple[str, ...]
     rejected_n: int
     gate_summary: str | None = None
+    sample_checks: tuple[TwinSampleCheck, ...] = ()
+    source_rows: pd.DataFrame | None = None
+    raw_counts: dict[str, int] | None = None
 
 
-def _anchor_codes(req: RegressionSelectionRequest, admin_level: str, df) -> tuple[str, ...]:
-    codes = tuple(c for c in (req.region_codes or []) if str(c).strip())
-    if codes:
+def pool_anchor_codes(req: RegressionSelectionRequest, admin_level: str, df) -> tuple[str, ...]:
+    codes = tuple(dict.fromkeys(str(c).strip() for c in (req.region_codes or []) if str(c).strip()))
+    if codes or df is None:
         return codes
-    code_column = {
-        "sigungu": "sigungu_code",
-        "gu": "sigungu_code",
-        "eupmyeondong": "eupmyeondong_code",
-        "beopjungri": "beopjungri_code",
-    }.get(admin_level)
-    if code_column and code_column in df.columns:
-        return tuple(str(c).strip() for c in df[code_column].dropna().unique() if str(c).strip())
-    return ()
+    return tuple(region_counts_from_frame(df, admin_level=admin_level))
 
 
 def build_twin_validation_verdict(
@@ -191,6 +202,9 @@ def validate_recommend_twin_neighbors(
     admin_level: str,
     search_pool: list[BlockId],
     anchor_df,
+    local_ctx: SelectionContext | None = None,
+    fixed_blocks: list[BlockId] | None = None,
+    region_col: str | None = None,
 ) -> ValidatedTwinNeighbors:
     """Profile Twin neighbors를 normalize + Candidate validation으로 필터한다."""
     raw = req.profile_twin_neighbors or []
@@ -218,7 +232,7 @@ def validate_recommend_twin_neighbors(
             gate_summary="Profile Twin(algo 21) 형식이 아니어서 제외되었습니다.",
         )
 
-    anchor_codes = _anchor_codes(req, admin_level, anchor_df)
+    anchor_codes = pool_anchor_codes(req, admin_level, anchor_df)
     context = CandidateContext(
         admin_level=admin_level,
         anchor_region_codes=anchor_codes,
@@ -245,28 +259,58 @@ def validate_recommend_twin_neighbors(
         as_of_month=req.as_of_month,
         window_years=req.window_years,
     )
-    result = generate_candidates(providers, context=context, region_counts=region_counts)
+    source_rows = None
     accepted_twin_codes: set[str] = set()
-    for spec in result.accepted:
-        if spec.provider_id == "profile_twin":
-            accepted_twin_codes.update(spec.region_codes)
-    accepted_twin_codes.difference_update(anchor_codes)
+    if local_ctx is None:
+        # Lab uses its existing raw-count contract.
+        result = generate_candidates(providers, context=context, region_counts=region_counts)
+        for spec in result.accepted:
+            if spec.provider_id == "profile_twin":
+                accepted_twin_codes.update(spec.region_codes)
+        accepted_twin_codes.difference_update(anchor_codes)
+    elif req.profile_version:
+        source_rows = fetch_pool_source_rows(conn, req, admin_level, tuple(all_region_codes))
 
     filtered: list[dict[str, object]] = []
-    for row in normalized:
-        code = str(row.get("region_code") or row.get("twin_region_code") or "").strip()
-        if code in accepted_twin_codes:
-            filtered.append(row)
+    checks: list[TwinSampleCheck] = []
+    for rank, row, code, reason in distinct_twin_regions(normalized, anchor_codes):
+        raw_count = region_counts.get(code, 0)
+        effective = None
+        if reason is None and local_ctx is not None:
+            if not req.profile_version or any(
+                key in row and row[key] is not None and row[key] != expected
+                for key, expected in (
+                    ("profile_version", req.profile_version),
+                    ("profile_as_of_month", req.profile_as_of_month),
+                    ("profile_window_years", req.profile_window_years),
+                    ("algorithm_version", 21),
+                )
+                if expected is not None
+            ):
+                reason = "profile_snapshot_mismatch"
+            elif not code.isdigit() or len(code) != {"eupmyeondong": 8, "beopjungri": 10}.get(admin_level, 5):
+                reason = "level_mismatch"
+            else:
+                assert source_rows is not None
+                frame, _ = build_pool_frame(
+                    source_rows, req=req, local_ctx=local_ctx, region_codes=(*anchor_codes, code),
+                    blocks=fixed_blocks or [], region_col=region_col,
+                )
+                effective = region_counts_from_frame(frame.df, admin_level=admin_level).get(code, 0)
+                if raw_count == 0:
+                    reason = "not_found_in_ledger"
+                elif effective < MIN_REGION_N:
+                    reason = "min_effective_n"
+                else:
+                    accepted_twin_codes.add(code)
+        checks.append(TwinSampleCheck(rank, code, raw_count, effective, reason))
+        if reason is None and code in accepted_twin_codes:
+            filtered.append({**row, "region_code": code})
 
     rejected = max(0, len(normalized) - len(filtered))
     summary = None
     if rejected:
         summary = f"Twin 후보 {len(normalized)}개 중 {rejected}개는 표본·계약 검증에서 제외"
-    twin_codes = tuple(
-        str(row.get("region_code") or row.get("twin_region_code") or "").strip()
-        for row in filtered
-        if str(row.get("region_code") or row.get("twin_region_code") or "").strip()
-    )
     from app.recommendation.twin_structure import rank_neighbors_by_structure
 
     ranked = rank_neighbors_by_structure(filtered, top_k=5)
@@ -280,6 +324,9 @@ def validate_recommend_twin_neighbors(
         twin_codes=ranked_codes,
         rejected_n=rejected,
         gate_summary=summary,
+        sample_checks=tuple(checks),
+        source_rows=source_rows,
+        raw_counts=region_counts,
     )
 
 

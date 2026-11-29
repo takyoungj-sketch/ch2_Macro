@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from app.built.regression.engine import (
     _lock_recommendation_sample,
@@ -126,6 +127,92 @@ def test_twin_fetch_keeps_the_analysis_filters():
     assert "gross_area >= :gross_area_min" in sql
     assert "building_age <= :building_age_max" in sql
     assert captured["params"]["road_width_labels"] == ["narrow"]
+
+
+def test_twin_fetch_binds_enriched_zone_filter():
+    from types import SimpleNamespace
+
+    from app.built.regression.candidates.factory import fetch_candidate_rows
+
+    class Conn:
+        def execute(self, sql, params):
+            assert "WHERE c.canon = ANY(:zone_types)" in str(sql)
+            assert sql.compile().construct_params(params)["zone_types"] == ["상업지역"]
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: []))
+
+    req = RegressionRunRequest(asset_type="commercial", enrich=True, zone_types=["상업지역"])
+    fetch_candidate_rows(
+        Conn(), admin_level="eupmyeondong", region_codes=("30140101",),
+        asset_type=req.asset_type, req=req,
+    )
+
+
+@pytest.mark.parametrize("cause", ["land_area", "partial", "zone", "direct", "thin_base"])
+def test_twin_eligibility_counts_actual_pool_rows(cause):
+    from types import SimpleNamespace
+
+    from app.built.regression.selection.context import SelectionContext
+    from app.built.regression.selection.pooling import build_pool_frame
+    from app.recommendation.twin_validation import validate_recommend_twin_neighbors
+
+    anchor, first, second = "30140101", "44131101", "43111101"
+    checked_sql = {
+        "partial": "is_partial_ownership",
+        "zone": "zone_type = ANY",
+        "direct": "deal_type",
+    }
+    rows = [
+        dict(eupmyeondong_code=code, transaction_id=100 * k + i,
+             price=float(100 + i), gross_area=20.0, land_area=10.0)
+        for k, code in enumerate((anchor, first, second)) for i in range(5)
+    ]
+    if cause in ("land_area", "thin_base"):
+        rows[5]["land_area"] = None
+    if cause == "thin_base":
+        rows[0]["land_area"] = None
+
+    class Conn:
+        selects = 0
+
+        def execute(self, sql, params):
+            assert set(params["codes"]) == {anchor, first, second}
+            if "COUNT(*)" in str(sql):
+                assert all(fragment not in str(sql) for fragment in checked_sql.values())
+                result = [dict(code=code, n=5) for code in params["codes"]]
+            else:
+                self.selects += 1
+                if cause in checked_sql:
+                    assert checked_sql[cause] in str(sql)
+                    result = [row for row in rows if row["transaction_id"] != 100]
+                else:
+                    result = rows
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: result))
+
+    from app.built.schemas import RegressionSelectionRequest
+
+    req = RegressionSelectionRequest(
+        asset_type="commercial", region_codes=[anchor], profile_version="v2.1-national",
+        include_partial=cause != "partial", zone_types=["상업지역"] if cause == "zone" else [],
+        exclude_direct_trades=cause == "direct",
+        profile_twin_neighbors=[{"region_code": code} for code in (first, second)],
+    )
+    ctx = SelectionContext(pd.DataFrame(rows[:5]), "Local", "eupmyeondong", False, "two_way", False)
+    conn = Conn()
+    result = validate_recommend_twin_neighbors(
+        conn, req=req, admin_level=ctx.admin_level, search_pool=["gross_area", "land_area"],
+        anchor_df=ctx.df, local_ctx=ctx, fixed_blocks=["gross_area", "land_area"],
+    )
+    assert conn.selects == 1
+    assert result.twin_codes == (second,)
+    assert [(c.raw_count, c.effective_count, c.reason) for c in result.sample_checks] == [
+        (5, 4, "min_effective_n"), (5, 5, None),
+    ]
+    pool, _ = build_pool_frame(
+        result.source_rows, req=req, local_ctx=ctx, region_codes=(anchor, second),
+        blocks=["gross_area", "land_area"], region_col=None,
+    )
+    assert pool.selection_n == (9 if cause == "thin_base" else 10)
+    assert set(pool.df["eupmyeondong_code"]) == {anchor, second}
 
 
 def test_prediction_uses_the_recommendation_sample_lock(monkeypatch):

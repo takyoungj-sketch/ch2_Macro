@@ -6,9 +6,28 @@ Profile 계층이 조회·버전 고정한 이웃 결과를 받아 후보만 만
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 
 from app.built.regression.candidates.base import CandidateContext, CandidateSpec
+
+
+def distinct_twin_regions(
+    neighbors: Iterable[Mapping[str, object]], anchor_codes: tuple[str, ...]
+) -> Iterator[tuple[int, Mapping[str, object], str, str | None]]:
+    """Return original rank, row, code and duplicate reason for each coded neighbor."""
+    anchors = set(anchor_codes)
+    seen = set()
+    for rank, row in enumerate(neighbors, start=1):
+        code = str(row.get("region_code") or row.get("twin_region_code") or "").strip()
+        if not code:
+            continue
+        reason = None
+        if code in anchors:
+            reason = "duplicate_of_anchor"
+        elif code in seen:
+            reason = "duplicate_neighbor"
+        seen.add(code)
+        yield rank, row, code, reason
 
 
 class ProfileTwinCandidateProvider:
@@ -28,19 +47,12 @@ class ProfileTwinCandidateProvider:
     def generate(self, context: CandidateContext) -> list[CandidateSpec]:
         if not context.profile_version:
             return []
-        neighbor_codes = tuple(
-            str(row.get("region_code") or row.get("twin_region_code") or "").strip()
-            for row in self._neighbors
-        )
-        neighbor_codes = tuple(code for code in neighbor_codes if code)
-        if not neighbor_codes:
-            return []
-        region_codes = tuple(dict.fromkeys((*context.anchor_region_codes, *neighbor_codes)))
+        anchors = tuple(dict.fromkeys(context.anchor_region_codes))
         return [
             CandidateSpec(
-                candidate_id=f"profile-twin-{i + 1}",
+                candidate_id=f"profile-twin-{rank}",
                 provider_id=self.provider_id,
-                region_codes=region_codes[: i + 2],
+                region_codes=(*anchors, code),
                 variables=self._variables,
                 metadata={
                     "admin_level": context.admin_level,
@@ -49,9 +61,11 @@ class ProfileTwinCandidateProvider:
                     "profile_as_of_month": context.profile_as_of_month,
                     "profile_window_years": context.profile_window_years,
                     "similarity_score": row.get("similarity_score"),
+                    "twin_region_code": code,
                     "pooling": False,
                     "validated": False,
                 },
             )
-            for i, row in enumerate(self._neighbors)
+            for rank, row, code, reason in distinct_twin_regions(self._neighbors, anchors)
+            if reason is None
         ]

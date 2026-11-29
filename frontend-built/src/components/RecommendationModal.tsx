@@ -176,8 +176,9 @@ export default function RecommendationModal({
       profile_window_years: twin.window_years,
       profile_twin_neighbors: twinNeighbors,
       selected_twin_codes: checkedTwinCodes,
+      twin_search_region_code: twinAnchor?.code,
     };
-  }, [regBody, twinQ.data, twinNeighbors, checkedTwinCodes, runStage2, runTwinResearch]);
+  }, [regBody, twinQ.data, twinNeighbors, checkedTwinCodes, runStage2, runTwinResearch, twinAnchor?.code]);
 
   useEffect(() => {
     if (!open) {
@@ -497,6 +498,7 @@ export default function RecommendationModal({
             researchPredictIdentity={researchTarget ? contentSignature({ vars: researchTarget.vars, scale: researchTarget.scale, fitN: researchTarget.fitN, regionCodes: researchTarget.regionCodes }) : null}
             researchPredictActiveLabel={researchTarget?.label ?? null}
             regionNameByCode={regionNameByCode}
+            twinSearchRegionCode={twinAnchor?.code}
             onRunTwin={
               twinCandidateStatus === "ready" && !recommendM.isPending
                 ? () => {

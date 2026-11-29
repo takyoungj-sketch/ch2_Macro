@@ -11,11 +11,10 @@ function candidateLabel(id: string): string {
 /** "후보는 제안하고, Validation이 선택한다" — 검증 통과와 실제 사용을 명시적으로 구분한다. */
 function usageSummary(
   poolingEvaluation: PoolingEvaluation | null | undefined,
-  acceptedCount: number,
 ): string {
   if (!poolingEvaluation) return "판단 보류 (Twin 데이터 없음)";
   if (poolingEvaluation.decision === "local") {
-    return "Local 모델이 더 우수하여 Pooling 미적용";
+    return "Local 모형 유지";
   }
   if (poolingEvaluation.decision === "insufficient_data") {
     return "지표 부족으로 Local만 사용";
@@ -23,8 +22,7 @@ function usageSummary(
   const winner = poolingEvaluation.candidates.find(
     (c) => c.candidate_id === poolingEvaluation.decision,
   );
-  const usedRegions = winner?.region_codes.length ?? acceptedCount + 1;
-  return `${winner?.label ?? "Pooling"} 적용 (${usedRegions}개 지역 사용)`;
+  return winner ? `${winner.label} 적용 (${winner.region_codes.length}개 지역 사용)` : "적용 지역 미제공";
 }
 
 /**
@@ -55,7 +53,7 @@ export function CandidateValidationList({
         </span>
         <span className="text-slate-400">→</span>
         <span className="rounded bg-violet-100 text-violet-800 dark:bg-violet-900/40 dark:text-violet-200 px-1.5 py-0.5 font-medium">
-          실제 사용: {usageSummary(poolingEvaluation, acceptedCount)}
+          실제 사용: {usageSummary(poolingEvaluation)}
         </span>
       </div>
 

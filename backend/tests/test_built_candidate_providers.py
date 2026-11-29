@@ -1,3 +1,5 @@
+import pytest
+
 from app.built.regression.candidates import (
     CandidateContext,
     CandidateSpec,
@@ -89,10 +91,33 @@ def test_profile_twin_provider_builds_candidates_without_pooling():
     candidates = provider.generate(context)
     assert [c.region_codes for c in candidates] == [
         ("4311132026", "4311132033"),
-        ("4311132026", "4311132033", "4311132044"),
+        ("4311132026", "4311132044"),
     ]
     assert all(c.metadata["pooling"] is False for c in candidates)
     assert all(c.metadata["validated"] is False for c in candidates)
+
+
+@pytest.mark.parametrize("anchor_count", [1, 5, 6, 7])
+def test_independent_candidates_include_all_base_regions(anchor_count):
+    anchors = tuple(f"30140{i:03d}" for i in range(anchor_count))
+    twins = [f"44131{i:03d}" for i in range(5)]
+    context = CandidateContext("eupmyeondong", (*anchors, anchors[0]), "v2.1-national")
+    provider = ProfileTwinCandidateProvider(
+        [{"region_code": code} for code in [*twins, anchors[0], twins[0]]]
+    )
+    specs = provider.generate(context)
+    assert [spec.region_codes for spec in specs] == [(*anchors, code) for code in twins]
+    assert [spec.candidate_id for spec in specs] == [f"profile-twin-{i}" for i in range(1, 6)]
+
+
+def test_first_twin_sample_shortage_does_not_reject_second_twin():
+    anchor, first, second = "30140101", "44131101", "43111101"
+    context = CandidateContext("eupmyeondong", (anchor,), "v2.1-national")
+    provider = ProfileTwinCandidateProvider([{"region_code": code} for code in (first, second)])
+    validated = generate_candidates(
+        [provider], context=context, region_counts={anchor: 10, first: 4, second: 7}
+    )
+    assert [spec.region_codes for spec in validated.accepted] == [(anchor, second)]
 
 
 def test_candidate_factory_keeps_rejected_candidates_out_of_accepted_list():
