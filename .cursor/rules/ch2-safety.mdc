@@ -51,6 +51,6 @@ alwaysApply: true
 
 ## 6. 테스트 기준선(새 실패 0 판정)
 
-- backend: `cd backend && python -m pytest --continue-on-collection-errors` → 기준선 12 실패 + 1 오류(목록은 `docs/ops/HANDOFF_CURSOR_20261116.md`).
+- backend: `cd backend && python -m pytest --continue-on-collection-errors` → 기준선 12 실패 + 1 오류(목록은 `docs/ops/HANDOFF_CURSOR_20261116.md`). 2026-11-29부터 임대 수익률 시험은 통과로 빠지고, 부천 춘의동 건수 시험이 로컬 DB 데이터 증가로 들어간다.
 - pipeline: 저장소 루트에서 `python -m pytest pipeline/tests --ignore=pipeline/tests/test_beopjungri_mapping_report.py --ignore=pipeline/tests/test_purge_built_contract_window.py`, 제외한 두 파일은 따로(이유는 인계 문서).
 - 집합 화면: `frontend-collective` 에서 `node scripts/component-tests.mjs`(14/14) · `tsc --noEmit -p .`(0).

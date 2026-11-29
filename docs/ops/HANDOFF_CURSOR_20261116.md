@@ -60,12 +60,12 @@ cd frontend-collective && node scripts/component-tests.mjs && node node_modules/
 ```
 
 - Python 은 `D:\ch2\ch2_Macro\backend\.venv\Scripts\python.exe`, `PYTHONUTF8=1`. Node 는 `D:\tools\node-v24.21.0-win-x64\node.exe`.
-- **backend 기준선 실패 12 + 오류 1**(P2 와 무관, main 에서도 같음):
+- **backend 기준선 실패 12 + 오류 1**(P2 와 무관, main 에서도 같음). 2026-11-29에 목록을 고쳤다. `test_apartment_december_matches_table`는 통과로 빠졌다. `test_db_bucheon_chunui_matches_phase0_b`는 로컬 DB 데이터 증가로 건수 단언이 실패한다(기대 166, 804, 실제 198, 864). 코드와 무관하며 IMP-001 변경 파일에 이 시험은 없다.
   - `tests/test_built_recommend_deprecated.py::test_suggest_compare_deprecation_headers`
   - `tests/test_built_region_all_asset.py::test_gyeongbuk_addr2_with_all` · `::test_gyeongbuk_pohang_structure_with_all` · `::test_gyeongbuk_leaf_with_all`
   - `tests/test_insight_06.py::test_insight_06_bundle_not_01` · `test_insight_07.py::test_insight_07_bundle_not_01` · `test_insight_08.py::test_insight_08_bundle_not_01` · `test_insight_10.py::test_insight_10_bundle_not_08` · `test_insight_11.py::test_insight_11_bundle_not_01` · `test_insight_12.py::test_insight_12_bundle_not_11`
   - `tests/test_region_sido.py::test_retired_sido_addr2_returns_empty`
-  - `tests/test_yield_compare.py::test_apartment_december_matches_table`
+  - `tests/test_collective_p1_region_scope.py::test_db_bucheon_chunui_matches_phase0_b`
   - 오류: `tests/test_profile_national_rank.py`(수집 오류)
   - 전체 로그: `logs/collective_p2/backend_tests_20261116_r4.log`(로컬, gitignore)
 - **pipeline 제외 2파일과 이유**(저장소 루트에서 모아 돌릴 때만 로딩 실패):
