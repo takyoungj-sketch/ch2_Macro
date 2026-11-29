@@ -921,10 +921,11 @@ collect_tables() {
 }
 
 dump_database() {
+  local out="$RUN_DIR/plain.dump"
   if [ -n "$PG_SUDO_USER" ]; then
-    run_child sudo -n -u "$PG_SUDO_USER" -- "$PG_DUMP" -Fc --no-owner --no-acl -f "$RUN_DIR/plain.dump" -d "$DATABASE"
+    run_child bash -c 'set -o pipefail; sudo -n -u "$1" -- "$2" -Fc --no-owner --no-acl -d "$3" > "$4"' _ "$PG_SUDO_USER" "$PG_DUMP" "$DATABASE" "$out"
   else
-    run_child "$PG_DUMP" -Fc --no-owner --no-acl -f "$RUN_DIR/plain.dump" -d "$DATABASE"
+    run_child bash -c 'set -o pipefail; "$1" -Fc --no-owner --no-acl -d "$2" > "$3"' _ "$PG_DUMP" "$DATABASE" "$out"
   fi
 }
 
@@ -1072,6 +1073,8 @@ fi
 write_crontab_text
 dump_database || fail dump
 dump_bytes=$(wc -c < "$RUN_DIR/plain.dump" | tr -d ' ')
+[ "$dump_bytes" -gt 0 ] || fail dump
+chmod 600 "$RUN_DIR/plain.dump" || fail dump
 if [ "$dump_bytes" -gt "$PLAINTEXT_CAP_BYTES" ]; then
   fail too-large
 fi
