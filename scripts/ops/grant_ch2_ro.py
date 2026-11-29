@@ -19,8 +19,6 @@ ROLE = "ch2_ro"
 EXCLUDED = {"ch2_platform", "postgres"}
 PREFIXES = ("land_", "built_", "collective_", "rent_", "parcel_master", "prodonly_")
 FORBIDDEN_PARTS = ("platform", "member", "user", "account", "auth", "pay", "billing", "toss")
-SELFTEST_PREFIX = "ch2_ro_selftest_"
-SELFTEST_COMMENT = "ch2_ro_selftest_owned"
 CANONICAL_ENV = Path(r"D:\ch2\ch2_Macro\backend\.env")
 
 
@@ -175,8 +173,7 @@ def write_pgpass(password: str) -> str:
 
 def grant_database(parts: dict[str, str], dbname: str) -> list[str]:
     reason = rejection_reason(dbname)
-    allowed_selftest = dbname.startswith(SELFTEST_PREFIX) and reason == "not-allowlisted"
-    if reason and not allowed_selftest:
+    if reason:
         raise SystemExit(f"부여 금지: {dbname} ({reason})")
     admin = connect(parts, "postgres")
     admin.autocommit = True
@@ -248,82 +245,10 @@ def target_names(parts: dict[str, str], extra: list[str]) -> list[str]:
     return chosen
 
 
-def selftest_name() -> str:
-    return SELFTEST_PREFIX + secrets.token_hex(6)
-
-
-def database_comment(cur, dbname: str) -> str | None:
-    cur.execute(
-        "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = %s",
-        (dbname,),
-    )
-    row = cur.fetchone()
-    if row is None or row[0] is None:
-        return None
-    return str(row[0])
-
-
-def drop_owned_selftest(parts: dict[str, str], dbname: str, marker: str) -> None:
-    admin = connect(parts, "postgres")
-    admin.autocommit = True
-    with admin.cursor() as cur:
-        comment = database_comment(cur, dbname)
-        if comment != marker:
-            admin.close()
-            raise SystemExit("selftest 표식이 없어 삭제하지 않음")
-        cur.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(dbname)))
-    admin.close()
-    print("selftest dropped")
-
-
-def selftest(parts: dict[str, str]) -> None:
-    dbname = selftest_name()
-    marker = f"{SELFTEST_COMMENT}:{dbname}"
-    if rejection_reason(dbname) != "not-allowlisted":
-        raise SystemExit("selftest 이름이 허용 규칙과 겹쳐 중단")
-    created = False
-    admin = connect(parts, "postgres")
-    admin.autocommit = True
-    with admin.cursor() as cur:
-        cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (dbname,))
-        if cur.fetchone():
-            admin.close()
-            raise SystemExit("selftest DB가 이미 있어 중단")
-        cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(dbname)))
-        cur.execute(
-            sql.SQL("COMMENT ON DATABASE {} IS {}").format(sql.Identifier(dbname), sql.Literal(marker))
-        )
-        if database_comment(cur, dbname) != marker:
-            admin.close()
-            raise SystemExit("selftest 표식을 확인하지 못해 중단")
-        created = True
-    admin.close()
-    try:
-        grant_database(parts, dbname)
-        owner = connect(parts, dbname)
-        owner.autocommit = True
-        with owner.cursor() as cur:
-            cur.execute("CREATE TABLE public.ch2_ro_probe (id integer)")
-            cur.execute("INSERT INTO public.ch2_ro_probe (id) VALUES (1)")
-        owner.close()
-        reader = psycopg2.connect(f"service={ROLE} dbname={dbname}", connect_timeout=8)
-        with reader.cursor() as cur:
-            cur.execute("SELECT id FROM public.ch2_ro_probe")
-            row = cur.fetchone()
-        reader.close()
-        if row != (1,):
-            raise SystemExit("selftest select 결과 불일치")
-        print("selftest select=ok")
-    finally:
-        if created:
-            drop_owned_selftest(parts, dbname, marker)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ensure-role", action="store_true")
     parser.add_argument("--revoke-platform-public", action="store_true")
-    parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--also", action="append", default=[])
     args = parser.parse_args()
@@ -336,9 +261,6 @@ def main() -> None:
         names = target_names(parts, args.also)
         print("dry-run=1")
         print("targets=" + ",".join(names))
-        return
-    if args.selftest and not args.ensure_role and not args.revoke_platform_public:
-        selftest(parts)
         return
     admin = connect(parts, "postgres")
     admin.autocommit = True
@@ -365,8 +287,6 @@ def main() -> None:
     for name in names:
         schemas = grant_database(parts, name)
         print(f"granted {name} schemas={len(schemas)}")
-    if args.selftest:
-        selftest(parts)
 
 
 if __name__ == "__main__":
