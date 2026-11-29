@@ -110,7 +110,7 @@ export default function MacroTwinResults(props: RecommendStagePanelProps & { onO
   const sameEvalN = paired && evalNs.length >= 2 && evalNs.every(n => n === evalNs[0]);
   const verdictKind = stage2?.twin_validation?.verdict;
   const poolVars = (pool: RecommendationPoolCandidate) => ({ vars: pool.variables ?? local.variables, scale: pool.response_scale ?? stage2?.fixed_response_scale ?? local.response_scale });
-  const poolIdentity = (pool: RecommendationPoolCandidate) => { const { vars, scale } = poolVars(pool); return contentSignature({ vars, scale, fitN: pool.n, regionCodes: pool.region_codes }); };
+  const poolIdentity = (pool: RecommendationPoolCandidate) => { const { vars, scale } = poolVars(pool); return contentSignature({ vars, scale, fitN: pool.n, regionCodes: pool.region_codes, poolRefit: pool.pool_refit ?? null }); };
   const canRun = twinCandidateStatus === "ready" && checkedTwinCodes.length > 0 && Boolean(onRunTwin) && !busy;
   const canResearch = Boolean(stage2?.ran && onRunTwinResearch) && !busy;
   const steps = stage2?.twin_experiments ?? [];
@@ -118,7 +118,7 @@ export default function MacroTwinResults(props: RecommendStagePanelProps & { onO
     return <details key={`${slot}:${contentSignature(pool)}`} className="rounded-lg border border-slate-200 p-3 dark:border-slate-700" onToggle={e => {
       if ((e.target as HTMLDetailsElement).open && !active && onPredict && !twinSelectionChanged && !busy) {
         const { vars, scale } = poolVars(pool);
-        onPredict(vars, scale, slot === "twin1" ? "Twin 재적합 · Twin1" : "Twin 실험2 · Twin2", { regionCodes: pool.region_codes, fitN: pool.n, slot });
+        onPredict(vars, scale, slot === "twin1" ? "Twin 재적합 · Twin1" : "Twin 실험2 · Twin2", { pool, fitN: pool.n, slot });
       }
     }}>
       <summary className="cursor-pointer text-sm font-semibold">{slot === "twin1" ? "Twin1" : "Twin2"} 모형 상세·조건별 추정</summary>

@@ -37,6 +37,7 @@ from app.built.schemas import (
     RegressionPredictRequest,
     RegressionPredictResponse,
     RegressionRunRequest,
+    PoolRefit,
     RegressionRunResponse,
     RegressionVariableSpec,
     ResponseScale,
@@ -1534,6 +1535,7 @@ def _fit_ols(
     with_residuals: bool = False,
     with_cv: bool = False,
     categorical_missing: str = "keep_unknown",
+    pool_refit: PoolRefit | None = None,
 ) -> RegressionLevelResult:
     import statsmodels.api as sm
 
@@ -1561,11 +1563,9 @@ def _fit_ols(
             ),
         )
 
-    region_col = None
-    region_col = _region_dummy_column(
-        vars_spec,
-        level,
-        addr4_city=addr4_city,
+    region_col = (
+        pool_refit.region_column if pool_refit is not None
+        else _region_dummy_column(vars_spec, level, addr4_city=addr4_city)
     )
 
     y, X, meta = _build_design_matrix(
@@ -1602,7 +1602,7 @@ def _fit_ols(
     vif_entries = _compute_vif(X)
     vif_warn = _vif_warning(vif_entries)
 
-    X = sm.add_constant(X)
+    X = sm.add_constant(X, has_constant="add" if pool_refit is not None else "skip")
     model = sm.OLS(y, X).fit()
     from app.regression_sample_judge import identification_note, judge_exog, provision_note, sample_notes
 
@@ -2050,7 +2050,62 @@ def _with_recommendation_missing_policy(req: RegressionRunRequest) -> Regression
     return req.model_copy(update={"categorical_missing": "keep_unknown"})
 
 
+def _prepare_pool_refit(conn, req: RegressionRunRequest, refit: PoolRefit):
+    from app.built.regression.price_index import TimeAdjuster, last_complete_year
+    from app.built.regression.selection.context import SelectionContext
+    from app.built.regression.selection.pooling import build_pool_frame, fetch_pool_source_rows
+    from app.built.schemas import RegressionSelectionRequest
+
+    code_length = 8 if refit.admin_level == "eupmyeondong" else 10
+    codes = tuple(dict.fromkeys(req.region_codes))
+    if (
+        not codes or not req.sample_lock_blocks
+        or any(not code.isascii() or not code.isdigit() or len(code) != code_length for code in codes)
+    ):
+        raise ValueError("통합회귀 지역 코드와 표본 블록이 필요합니다. 모형 탐색을 다시 실행하세요.")
+    pool_req = RegressionSelectionRequest.model_validate({
+        **req.model_dump(),
+        "profile_version": refit.profile_version,
+        "profile_window_years": refit.profile_window_years,
+        "include_region_features": refit.include_region_features,
+        "region_feature_tier": refit.region_feature_tier,
+    })
+    rows = fetch_pool_source_rows(conn, pool_req, refit.admin_level, codes)
+    seed = SelectionContext(
+        df=rows, scope_label="통합회귀 표본", admin_level=refit.admin_level,
+        addr4_city=refit.region_column == "addr4",
+        mode="three_way" if refit.admin_level == "beopjungri" else "two_way",
+        unified=is_unified(req.asset_type),
+        time_adjuster=TimeAdjuster(rows, max_complete_year=last_complete_year(req.as_of_month))
+        if req.time_adjust and not rows.empty else None,
+    )
+    pool, _ = build_pool_frame(
+        rows, req=pool_req, local_ctx=seed, region_codes=None,
+        blocks=req.sample_lock_blocks, region_col=refit.region_column, scope_label=seed.scope_label,
+    )
+    return pool, pool.time_adjuster.full() if pool.time_adjuster is not None else None
+
+
+def _run_pool_refit(conn, req: RegressionRunRequest, refit: PoolRefit) -> RegressionRunResponse:
+    from app.regression_contracts import require_model_signature
+
+    pool, year_index = _prepare_pool_refit(conn, req, refit)
+    primary = _fit_ols(
+        pool.df, req.variables, pool.admin_level, pool.scope_label,
+        unified=pool.unified, response_scale=req.response_scale, addr4_city=pool.addr4_city,
+        year_index=year_index, pool_refit=refit,
+    )
+    require_model_signature(refit.model_signature, primary.analysis.model_signature if primary.analysis else None)
+    return RegressionRunResponse(
+        primary=primary, focus_admin_level=pool.admin_level, focus_scope_label=pool.scope_label,
+        include_partial=req.include_partial,
+    )
+
+
 def run_regression(conn, req: RegressionRunRequest) -> RegressionRunResponse:
+    if req.pool_refit is not None:
+        return _run_pool_refit(conn, req, req.pool_refit)
+
     from app.recommendation.scope import built_analysis_scope_from_prepared
 
     wide_df, req, addr4_city, mode, partial_tx_count = _prepare_regression_scope(conn, req)
@@ -2175,31 +2230,39 @@ def predict_regression(conn, req: RegressionPredictRequest) -> RegressionPredict
     from app.built.schemas import ContinuousExtrapolation
 
     scale = req.response_scale
-    wide_df, req, addr4_city, mode, _partial_tx_count = _prepare_regression_scope(conn, req)
-    req = _with_recommendation_missing_policy(req)
-    focus = _focus_admin_level(req, addr4_city)
-    eup_scope = _eup_scope_for_level(req.admin_level, focus, req)
-    df = _scope_for_level(
-        wide_df, req, req.admin_level, addr4_city, mode, eup_scope=eup_scope, conn=conn
-    )
-    df = _lock_recommendation_sample(
-        df, req, admin_level=req.admin_level, addr4_city=addr4_city, mode=mode,
-        unified=is_unified(req.asset_type),
-    )
+    refit = req.pool_refit
+    if refit is not None:
+        if req.admin_level != refit.admin_level:
+            raise ValueError("통합회귀 모형과 추정 요청의 행정단위가 다릅니다.")
+        pool, year_index = _prepare_pool_refit(conn, req, refit)
+        df, scope_label, region_col = pool.df, pool.scope_label, refit.region_column
+        req = _with_recommendation_missing_policy(req)
+    else:
+        wide_df, req, addr4_city, mode, _partial_tx_count = _prepare_regression_scope(conn, req)
+        req = _with_recommendation_missing_policy(req)
+        focus = _focus_admin_level(req, addr4_city)
+        eup_scope = _eup_scope_for_level(req.admin_level, focus, req)
+        df = _scope_for_level(
+            wide_df, req, req.admin_level, addr4_city, mode, eup_scope=eup_scope, conn=conn
+        )
+        df = _lock_recommendation_sample(
+            df, req, admin_level=req.admin_level, addr4_city=addr4_city, mode=mode,
+            unified=is_unified(req.asset_type),
+        )
 
-    scope_label = _label_for_level(
-        req, wide_df, req.admin_level, addr4_city, eup_scope=eup_scope
-    )
+        scope_label = _label_for_level(
+            req, wide_df, req.admin_level, addr4_city, eup_scope=eup_scope
+        )
 
-    region_col = _region_dummy_column(
-        req.variables,
-        req.admin_level,
-        addr4_city=addr4_city,
-    )
+        region_col = _region_dummy_column(
+            req.variables,
+            req.admin_level,
+            addr4_city=addr4_city,
+        )
 
-    # 예상값을 기준시점(창의 마지막 연도) 수준으로 내놓는다 (D-075). 보정 전에는 창 5년치
-    # 명목가에 함께 맞춘 계수여서, 상승장에서는 예상값이 과거 수준으로 낮게 나왔다.
-    year_index = _window_year_index(wide_df, req)
+        # 예상값을 기준시점(창의 마지막 연도) 수준으로 내놓는다 (D-075). 보정 전에는 창 5년치
+        # 명목가에 함께 맞춘 계수여서, 상승장에서는 예상값이 과거 수준으로 낮게 나왔다.
+        year_index = _window_year_index(wide_df, req)
     if year_index is not None:
         from app.built.regression.price_index import deflate_prices
 
@@ -2217,15 +2280,17 @@ def predict_regression(conn, req: RegressionPredictRequest) -> RegressionPredict
     if n < 10 or X.empty or meta is None:
         raise ValueError(f"예측 불가 — scope n={n} (최소 10건 필요)")
 
-    X_const = sm.add_constant(X)
+    X_const = sm.add_constant(X, has_constant="add" if refit is not None else "skip")
     model = sm.OLS(y, X_const).fit()
     from app.regression_sample_judge import identification_note, judge_exog, provision_note
-    if getattr(req, "expected_model_signature", None) is not None:
+    if refit is not None or req.expected_model_signature is not None:
         from app.regression_contracts import build_analysis_context, require_model_signature
         context = build_analysis_context(request={}, rows=df.loc[y.index],
             coefficients=[dict(name=str(name), estimate=float(value)) for name, value in model.params.items()],
             observation_unit="transaction", target="price", target_unit="만원",
             response_scale=scale, fit_n=int(model.nobs))
+        if refit is not None:
+            require_model_signature(refit.model_signature, context.model_signature)
         require_model_signature(req.expected_model_signature, context.model_signature)
 
     verdict = judge_exog(model.model.exog)

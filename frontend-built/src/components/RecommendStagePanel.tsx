@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import clsx from "clsx";
-import type { AssetType, RegressionLevelResult, RegressionRecommendResponse, RegressionVariableSpec, ResponseScale, PredictOptions } from "../types";
+import type { AssetType, RecommendationPoolCandidate, RegressionLevelResult, RegressionRecommendResponse, RegressionVariableSpec, ResponseScale, PredictOptions } from "../types";
 import MacroLocalResults from "./MacroLocalResults";
 import MacroTwinResults from "./MacroTwinResults";
 
@@ -20,7 +20,7 @@ export type RecommendStagePanelProps = {
     vars: RegressionVariableSpec,
     scale: ResponseScale,
     label: string,
-    opts?: { regionCodes?: string[]; fitN?: number; slot?: "twin1" | "twin2" },
+    opts?: { pool?: RecommendationPoolCandidate; fitN?: number; slot?: "twin1" | "twin2" },
   ) => void;
   predictActiveLabel?: string | null;
   twin1PredictActiveLabel?: string | null;

@@ -178,6 +178,17 @@ class RegressionVariableSpec(BaseModel):
     region_comm_n: bool = False
 
 
+class PoolRefit(BaseModel):
+    """Stage2 조건 추정에서 재현할 풀 적합 계약."""
+    admin_level: Literal["eupmyeondong", "beopjungri"]
+    region_column: Literal["addr3", "addr4", "addr5"] | None = None
+    model_signature: str
+    profile_version: str | None = None
+    profile_window_years: int | None = None
+    include_region_features: bool = False
+    region_feature_tier: Literal["price", "full"] = "full"
+
+
 class RegressionRunRequest(BaseModel):
     asset_type: AssetType = "commercial"
     addr1: Optional[str] = None
@@ -226,6 +237,7 @@ class RegressionRunRequest(BaseModel):
     # 추천 추정. 이 블록 전체로 숫자 결측을 한 번 뺀 뒤, variables만 적합한다.
     # 비어 있지 않으면 범주 빈칸은 미상으로 둔다.
     sample_lock_blocks: list[str] = Field(default_factory=list)
+    pool_refit: PoolRefit | None = None
     # R0 analysis_scope — 프론트 analysisUnits 미러 (필터 로직에는 미사용)
     anchor_region_code: Optional[str] = None
     region_unit_hints: list[AnalysisRegionUnitHint] = Field(default_factory=list)
@@ -573,6 +585,7 @@ class RecommendationPoolCandidate(BaseModel):
     scored_on: Optional[str] = None  # "anchor_common" = 두 표본 공통 내 지역 거래
     # T-3: Twin2 지역 더미 적용 결과
     region_dummy_note: Optional[str] = None
+    pool_refit: PoolRefit | None = None
 
 
 class TwinValidationVerdict(BaseModel):
