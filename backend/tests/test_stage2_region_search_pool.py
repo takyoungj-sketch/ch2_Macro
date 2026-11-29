@@ -393,6 +393,11 @@ def test_twin1_retries_once_and_only_with_remaining_twins(monkeypatch, after_ret
 def test_combined_iqr_uses_same_rows_for_validation_and_one_twin1_retry(monkeypatch):
     from types import SimpleNamespace
 
+    from fastapi import HTTPException
+
+    from app.built.regression.engine import predict_regression, run_regression
+    from app.built.schemas import RegressionPredictRequest, RegressionRunRequest
+
     from app.built.regression.selection import pooling
     from app.built.regression.selection.context import SelectionContext
     from app.built.regression.selection.fit import fit_block_subset
@@ -413,6 +418,7 @@ def test_combined_iqr_uses_same_rows_for_validation_and_one_twin1_retry(monkeypa
 
     class Conn:
         source_queries = 0
+        last_source_codes = None
 
         def execute(self, sql, params):
             codes = params["codes"]
@@ -422,7 +428,10 @@ def test_combined_iqr_uses_same_rows_for_validation_and_one_twin1_retry(monkeypa
                 result = [dict(code=code, n=len(rows[code])) for code in codes]
             else:
                 self.source_queries += 1
+                self.last_source_codes = tuple(codes)
                 result = [row for code in codes for row in rows[code]]
+                if self.source_queries % 2 == 0:
+                    result.reverse()
             return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: result))
 
     local = pd.DataFrame(rows[anchor])
@@ -462,6 +471,38 @@ def test_combined_iqr_uses_same_rows_for_validation_and_one_twin1_retry(monkeypa
     assert first_check.refit_excluded and first_check.reason_code == "final_sample_below_min"
     assert second_check.final_effective_count == len(rows[second])
 
+
+    candidate = result.inspect_pool
+    assert candidate.pool_refit is not None
+    # The candidate with a post-IQR shortfall must stay out of both condition-panel requests.
+    # An address fallback outside the exact pool must not participate either.
+    body = RegressionRunRequest.model_validate({
+        **req.model_dump(),
+        "region_codes": candidate.region_codes,
+        "region_addrs": ["Test|Legacy|Excluded"],
+        "variables": candidate.variables,
+        "response_scale": candidate.response_scale,
+        "sample_lock_blocks": candidate.sample_lock_blocks,
+        "pool_refit": candidate.pool_refit,
+    })
+    preview = run_regression(conn, body).primary
+    assert conn.last_source_codes == (anchor, second)
+    assert preview.n == candidate.n
+    assert preview.analysis.model_signature == candidate.pool_refit.model_signature
+    prediction = RegressionPredictRequest(
+        **body.model_dump(), admin_level=preview.admin_level,
+        gross_area=35.0, region_leaf=preview.predict_options.region_reference,
+        expected_model_signature=preview.analysis.model_signature,
+    )
+    assert predict_regression(conn, prediction).n == candidate.n
+    assert conn.last_source_codes == (anchor, second)
+
+    # A price change with the same observation count must fail both replay requests.
+    rows[anchor][0]["price"] = 100.5
+    for call, request in ((run_regression, body), (predict_regression, prediction)):
+        with pytest.raises(HTTPException) as rejected:
+            call(conn, request)
+        assert rejected.value.status_code == 409
 
 def test_twin2_warns_about_final_thin_twin_without_retry(monkeypatch):
     from app.built.schemas import PoolingEvaluation
