@@ -7,6 +7,27 @@ from typing import Any, Literal, Optional
 from app.ai.built_narrative import NarrativeResult, _dedupe, _section
 
 
+def interval_percent(level: Any) -> int:
+    """구간 수준. 없거나 알 수 없으면 구버전과 같이 95."""
+    if isinstance(level, (int, float)) and not isinstance(level, bool):
+        value = float(level)
+        if abs(value - 0.70) < 1e-6:
+            return 70
+        if abs(value - 0.80) < 1e-6:
+            return 80
+        if abs(value - 0.95) < 1e-6:
+            return 95
+    return 95
+
+
+def _outside_phrase(percent: int) -> str:
+    if percent == 70:
+        return "비슷한 거래 10건 중 약 3건은 범위 밖입니다."
+    if percent == 80:
+        return "비슷한 거래 10건 중 약 2건은 범위 밖입니다."
+    return "비슷한 거래 20건 중 약 1건은 범위 밖입니다."
+
+
 def _fmt_won(v: Optional[float]) -> str:
     if v is None:
         return "—"
@@ -55,11 +76,16 @@ def build_prediction_narrative(
             f"({scope_label}). 개별 물건의 가격으로 읽지 마세요."
         )
 
+    percent = interval_percent(diagnostics.get("interval_level"))
     insight: list[str] = []
+    insight.append(
+        f"- 이번 개별 거래 예측범위는 **{percent}%** 입니다. {_outside_phrase(percent)} "
+        "수준을 낮추면 범위가 좁아 보이지만 범위 밖 거래가 늘어나며, 그 변경은 안전 장치가 아닙니다."
+    )
     if rel_width is not None:
         if rel_width >= 80:
             insight.append(
-                f"- **95% 개별 거래 예측범위(PI)** 가 넓습니다(약 ±{rel_width/2:.0f}%). "
+                f"- **{percent}% 개별 거래 예측범위(PI)** 가 넓습니다(약 ±{rel_width/2:.0f}%). "
                 "표본·변수 불확실성이 크거나 입력값이 scope 밖일 수 있습니다."
             )
         elif rel_width >= 40:
@@ -99,6 +125,17 @@ def build_prediction_narrative(
     ]
     for w in warnings[:3]:
         reasons.append(f"⚠ {w}")
+    # 앞 3줄 경고에 밀려 빠지지 않게, 외삽·선형 한계·평균 보정은 따로 붙인다.
+    extrap = diagnostics.get("extrapolation_level")
+    if isinstance(extrap, (int, float)) and not isinstance(extrap, bool) and float(extrap) >= 2:
+        reasons.append("입력이 학습 범위를 벗어난 외삽입니다. 이 경우 범위의 신뢰도가 떨어집니다.")
+    if diagnostics.get("response_scale") == "linear":
+        reasons.append(
+            "선형 모형은 금액이 높은 물건에서 범위가 부족해 실제 거래가 범위 밖에 나올 가능성이 높습니다. "
+            "로그 모형을 함께 보세요."
+        )
+    if diagnostics.get("duan_factor") is not None:
+        reasons.append("log 모형은 평균 보정 때문에 추정값이 예측범위의 가운데가 아닐 수 있습니다.")
 
     if "신뢰" in message or "pi" in message.lower() or "구간" in message or "범위" in message:
         reasons.insert(
@@ -158,6 +195,10 @@ def prediction_diagnostics_from_facts(facts: dict[str, Any], *, scope_label: str
         "ci_lower": facts.get("ci_lower"),
         "ci_upper": facts.get("ci_upper"),
         "warnings": facts.get("warnings") or [],
+        "interval_level": facts.get("interval_level"),
+        "response_scale": facts.get("response_scale"),
+        "extrapolation_level": facts.get("extrapolation_level"),
+        "duan_factor": facts.get("duan_factor"),
         "scope_label": scope_label,
         "admin_level": facts.get("admin_level"),
     }

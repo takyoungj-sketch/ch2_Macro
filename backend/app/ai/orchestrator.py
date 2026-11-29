@@ -518,10 +518,12 @@ def _effective_explain(context: AiContext) -> AnalysisExplain | None:
     facts = context.facts or {}
     if context.app == "built" and facts:
         if facts.get("y_hat") is not None:
+            raw_level = facts.get("interval_level")
             return built_prediction_explain(
                 scope_label=str(
                     facts.get("scope_label") or context.scope.region_label or "선택 scope"
                 ),
+                interval_level=float(raw_level) if isinstance(raw_level, (int, float)) and not isinstance(raw_level, bool) else None,
             )
         return built_regression_explain_from_facts(facts)
     if context.app == "land" and facts:
