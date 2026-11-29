@@ -17,8 +17,10 @@ from psycopg2 import sql
 
 ROLE = "ch2_ro"
 EXCLUDED = {"ch2_platform", "postgres"}
-PREFIXES = ("land_", "built_", "collective_", "rent_", "parcel_", "prodonly_")
-SELFTEST_DB = "ch2_ro_selftest"
+PREFIXES = ("land_", "built_", "collective_", "rent_", "parcel_master", "prodonly_")
+FORBIDDEN_PARTS = ("platform", "member", "user", "account", "auth", "pay", "billing", "toss")
+SELFTEST_PREFIX = "ch2_ro_selftest_"
+SELFTEST_COMMENT = "ch2_ro_selftest_owned"
 CANONICAL_ENV = Path(r"D:\ch2\ch2_Macro\backend\.env")
 
 
@@ -71,12 +73,25 @@ def connect(parts: dict[str, str], dbname: str):
     )
 
 
+def rejection_reason(name: str) -> str | None:
+    lowered = name.lower()
+    if lowered in EXCLUDED or lowered.startswith("template"):
+        return "excluded"
+    if any(part in lowered for part in FORBIDDEN_PARTS):
+        return "forbidden"
+    if any(lowered.startswith(prefix) for prefix in PREFIXES):
+        return None
+    return "not-allowlisted"
+
+
 def is_target(name: str) -> bool:
-    if name in EXCLUDED or name.startswith("template"):
-        return False
-    if any(name.startswith(prefix) for prefix in PREFIXES):
-        return True
-    return "_p2r" in name
+    return rejection_reason(name) is None
+
+
+def require_target(name: str) -> None:
+    reason = rejection_reason(name)
+    if reason:
+        raise SystemExit(f"대상 아님: {name} ({reason})")
 
 
 def login_roles(conn) -> list[str]:
@@ -103,6 +118,12 @@ def ensure_role(conn, password: str) -> str:
                 ).format(sql.Identifier(ROLE), sql.Literal(password))
             )
         cur.execute(
+            sql.SQL(
+                "ALTER ROLE {} WITH NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                "NOREPLICATION NOBYPASSRLS"
+            ).format(sql.Identifier(ROLE))
+        )
+        cur.execute(
             sql.SQL("ALTER ROLE {} SET default_transaction_read_only = on").format(sql.Identifier(ROLE))
         )
     conn.commit()
@@ -114,29 +135,49 @@ def service_file() -> Path:
     return Path(os.environ["APPDATA"]) / "postgresql" / ".pg_service.conf"
 
 
-def ensure_service_file() -> None:
+def ensure_service_file() -> str:
     service = service_file()
     service.parent.mkdir(parents=True, exist_ok=True)
     block = f"[{ROLE}]\nhost=localhost\nport=5432\nuser={ROLE}\ndbname=land_stats\n"
     text = service.read_text(encoding="utf-8") if service.is_file() else ""
-    if f"[{ROLE}]" not in text:
-        if text and not text.endswith("\n"):
-            text += "\n"
-        service.write_text(text + block, encoding="utf-8")
+    if f"[{ROLE}]" in text:
+        return "present"
+    if text and not text.endswith("\n"):
+        text += "\n"
+    service.write_text(text + block, encoding="utf-8")
+    return "added"
 
 
-def write_pgpass(password: str) -> None:
-    folder = Path(os.environ["APPDATA"]) / "postgresql"
+def pgpass_path() -> Path:
+    return Path(os.environ["APPDATA"]) / "postgresql" / "pgpass.conf"
+
+
+def pgpass_has_role() -> bool:
+    pgpass = pgpass_path()
+    if not pgpass.is_file():
+        return False
+    return any(f":{ROLE}:" in row for row in pgpass.read_text(encoding="utf-8").splitlines())
+
+
+def write_pgpass(password: str) -> str:
+    if pgpass_has_role():
+        return "present"
+    folder = pgpass_path().parent
     folder.mkdir(parents=True, exist_ok=True)
-    pgpass = folder / "pgpass.conf"
+    pgpass = pgpass_path()
     line = f"localhost:5432:*:{ROLE}:{password}"
     existing = pgpass.read_text(encoding="utf-8") if pgpass.is_file() else ""
-    kept = [row for row in existing.splitlines() if f":{ROLE}:" not in row]
-    kept.append(line)
-    pgpass.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    if existing and not existing.endswith("\n"):
+        existing += "\n"
+    pgpass.write_text(existing + line + "\n", encoding="utf-8")
+    return "added"
 
 
 def grant_database(parts: dict[str, str], dbname: str) -> list[str]:
+    reason = rejection_reason(dbname)
+    allowed_selftest = dbname.startswith(SELFTEST_PREFIX) and reason == "not-allowlisted"
+    if reason and not allowed_selftest:
+        raise SystemExit(f"부여 금지: {dbname} ({reason})")
     admin = connect(parts, "postgres")
     admin.autocommit = True
     with admin.cursor() as cur:
@@ -201,33 +242,71 @@ def target_names(parts: dict[str, str], extra: list[str]) -> list[str]:
     conn.close()
     chosen = [name for name in names if is_target(name)]
     for name in extra:
+        require_target(name)
         if name not in chosen:
             chosen.append(name)
     return chosen
 
 
-def selftest(parts: dict[str, str]) -> None:
+def selftest_name() -> str:
+    return SELFTEST_PREFIX + secrets.token_hex(6)
+
+
+def database_comment(cur, dbname: str) -> str | None:
+    cur.execute(
+        "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = %s",
+        (dbname,),
+    )
+    row = cur.fetchone()
+    if row is None or row[0] is None:
+        return None
+    return str(row[0])
+
+
+def drop_owned_selftest(parts: dict[str, str], dbname: str, marker: str) -> None:
     admin = connect(parts, "postgres")
     admin.autocommit = True
     with admin.cursor() as cur:
-        cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (SELFTEST_DB,))
+        comment = database_comment(cur, dbname)
+        if comment != marker:
+            admin.close()
+            raise SystemExit("selftest 표식이 없어 삭제하지 않음")
+        cur.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(dbname)))
+    admin.close()
+    print("selftest dropped")
+
+
+def selftest(parts: dict[str, str]) -> None:
+    dbname = selftest_name()
+    marker = f"{SELFTEST_COMMENT}:{dbname}"
+    if rejection_reason(dbname) != "not-allowlisted":
+        raise SystemExit("selftest 이름이 허용 규칙과 겹쳐 중단")
+    created = False
+    admin = connect(parts, "postgres")
+    admin.autocommit = True
+    with admin.cursor() as cur:
+        cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (dbname,))
         if cur.fetchone():
-            cur.execute(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
-                (SELFTEST_DB,),
-            )
-            cur.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(SELFTEST_DB)))
-        cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(SELFTEST_DB)))
+            admin.close()
+            raise SystemExit("selftest DB가 이미 있어 중단")
+        cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(dbname)))
+        cur.execute(
+            sql.SQL("COMMENT ON DATABASE {} IS {}").format(sql.Identifier(dbname), sql.Literal(marker))
+        )
+        if database_comment(cur, dbname) != marker:
+            admin.close()
+            raise SystemExit("selftest 표식을 확인하지 못해 중단")
+        created = True
     admin.close()
     try:
-        grant_database(parts, SELFTEST_DB)
-        owner = connect(parts, SELFTEST_DB)
+        grant_database(parts, dbname)
+        owner = connect(parts, dbname)
         owner.autocommit = True
         with owner.cursor() as cur:
             cur.execute("CREATE TABLE public.ch2_ro_probe (id integer)")
             cur.execute("INSERT INTO public.ch2_ro_probe (id) VALUES (1)")
         owner.close()
-        reader = psycopg2.connect(f"service={ROLE} dbname={SELFTEST_DB}", connect_timeout=8)
+        reader = psycopg2.connect(f"service={ROLE} dbname={dbname}", connect_timeout=8)
         with reader.cursor() as cur:
             cur.execute("SELECT id FROM public.ch2_ro_probe")
             row = cur.fetchone()
@@ -236,16 +315,8 @@ def selftest(parts: dict[str, str]) -> None:
             raise SystemExit("selftest select 결과 불일치")
         print("selftest select=ok")
     finally:
-        admin = connect(parts, "postgres")
-        admin.autocommit = True
-        with admin.cursor() as cur:
-            cur.execute(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
-                (SELFTEST_DB,),
-            )
-            cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(SELFTEST_DB)))
-        admin.close()
-        print("selftest dropped")
+        if created:
+            drop_owned_selftest(parts, dbname, marker)
 
 
 def main() -> None:
@@ -253,11 +324,22 @@ def main() -> None:
     parser.add_argument("--ensure-role", action="store_true")
     parser.add_argument("--revoke-platform-public", action="store_true")
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--also", action="append", default=[])
     args = parser.parse_args()
+    for name in args.also:
+        require_target(name)
     parts = postgres_parts()
     if parts["user"] != "postgres":
         raise SystemExit("부여는 postgres 계정으로만")
+    if args.dry_run:
+        names = target_names(parts, args.also)
+        print("dry-run=1")
+        print("targets=" + ",".join(names))
+        return
+    if args.selftest and not args.ensure_role and not args.revoke_platform_public:
+        selftest(parts)
+        return
     admin = connect(parts, "postgres")
     admin.autocommit = True
     if args.revoke_platform_public:
@@ -268,12 +350,13 @@ def main() -> None:
     password = secrets.token_urlsafe(24)
     state = ensure_role(admin, password)
     admin.close()
-    ensure_service_file()
+    service_state = ensure_service_file()
     if state == "created":
-        write_pgpass(password)
-        print("role=created client_files=written")
+        pgpass_state = write_pgpass(password)
+        print(f"role=created service={service_state} pgpass={pgpass_state}")
     else:
-        print("role=exists service_file=ensured")
+        pgpass_state = "present" if pgpass_has_role() else "missing"
+        print(f"role=exists service={service_state} pgpass={pgpass_state}")
     if args.revoke_platform_public:
         revoke_platform_public(parts)
         print("platform_public_connect=revoked")
