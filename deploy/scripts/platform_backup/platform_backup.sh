@@ -110,8 +110,7 @@ CHILD_PID=""
 CHILD_PGID=""
 CHILDREN_REAPED=1
 CHILDREN_LIVE=0
-KEEP_LOCK=0
-OWN_GROUP=0
+STUCK_DONE=0
 TIMED_OUT=0
 
 log_line() {
@@ -151,76 +150,163 @@ group_state() {
   esac
 }
 
-hold_lock() {
-  while true; do
-    sleep 30
-  done
-}
-
-reap_children() {
-  local i=0 pgid own leader state
-  if [ "$CHILDREN_REAPED" = 1 ] || [ -z "$CHILD_PGID" ]; then
-    CHILDREN_REAPED=1
-    return 0
-  fi
-  pgid=$CHILD_PGID
-  own=$(query_pgid $$ || true)
-  leader=$(query_pgid "$pgid" || true)
-  if [ -z "$own" ] || [ "$pgid" = "$own" ] || { [ -n "$leader" ] && [ "$leader" = "$own" ]; }; then
-    OWN_GROUP=1
-    CHILDREN_REAPED=1
-    CHILD_PID=""
-    CHILD_PGID=""
-    return 0
-  fi
-  if [ -n "$leader" ] && [ "$leader" != "$pgid" ]; then
-    KEEP_LOCK=1
-    CHILDREN_LIVE=1
-    return 0
-  fi
-  kill -TERM -- -"$pgid" 2>/dev/null || true
-  while [ "$(group_state "$pgid")" = alive ] && [ "$i" -lt 20 ]; do
-    sleep 1
-    i=$((i + 1))
-  done
-  state=$(group_state "$pgid")
-  if [ "$state" = alive ]; then
-    kill -KILL -- -"$pgid" 2>/dev/null || true
-    wait "$pgid" 2>/dev/null || true
-    state=$(group_state "$pgid")
-  else
-    wait "$pgid" 2>/dev/null || true
-    state=$(group_state "$pgid")
-  fi
-  if [ "$state" != dead ]; then
-    KEEP_LOCK=1
-    CHILDREN_LIVE=1
-    return 0
-  fi
-  CHILD_PID=""
-  CHILD_PGID=""
-  CHILDREN_REAPED=1
-}
-
-on_exit() {
-  local ec=$?
-  reap_children
-  if [ "$KEEP_LOCK" = 1 ]; then
-    log_line BACKUP_FAIL "reason=children-alive"
-    hold_lock
-  fi
+release_runtime() {
   if [ -n "$WATCHDOG_PID" ]; then
     kill "$WATCHDOG_PID" 2>/dev/null || true
     wait "$WATCHDOG_PID" 2>/dev/null || true
     WATCHDOG_PID=""
   fi
-  if [ "$CHILDREN_LIVE" != 1 ] && [ "$RUN_CREATED" = 1 ]; then
-    safe_rm_run_dir "$RUN_DIR" || true
-  fi
   if [ -n "$LOCK_PID" ]; then
     kill "$LOCK_PID" 2>/dev/null || true
     wait "$LOCK_PID" 2>/dev/null || true
     LOCK_PID=""
+  fi
+}
+
+stuck_marker_path() {
+  printf '%s\n' "$(dirname -- "$LOCK_FILE")/STUCK"
+}
+
+write_stuck() {
+  local pgid="$1" dir="$2" marker
+  marker=$(stuck_marker_path)
+  mkdir -p "$(dirname -- "$marker")"
+  printf 'pgid=%s\nrun_dir=%s\ntime=%s\n' "$pgid" "$dir" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$marker"
+  chmod 600 "$marker"
+}
+
+send_fail_ping() {
+  local perm url dest tmp out code
+  if [ ! -f "${HEARTBEAT:-}" ]; then
+    log_line PING_SKIPPED "reason=no-file"
+    return 0
+  fi
+  perm=$(stat -c %a -- "$HEARTBEAT" 2>/dev/null || true)
+  if [ "$perm" != 600 ]; then
+    log_line PING_FAIL "reason=mode"
+    return 1
+  fi
+  url=$(awk '$1=="url" { line=$0; sub(/^[^=]*=/, "", line); gsub(/^[ \t"]+|[ \t"]+$/, "", line); print line; exit }' "$HEARTBEAT")
+  case "$url" in
+    http://*|https://*) ;;
+    *) log_line PING_FAIL "reason=url"; return 1 ;;
+  esac
+  case "$url" in
+    */) dest="${url}fail" ;;
+    *) dest="${url}/fail" ;;
+  esac
+  tmp="$(dirname -- "$LOCK_FILE")/failping.curl"
+  out="$(dirname -- "$LOCK_FILE")/failping.out"
+  umask 077
+  printf 'silent\nurl = "%s"\n' "$dest" > "$tmp"
+  : > "$out"
+  chmod 600 "$tmp" "$out"
+  set +e
+  curl --config "$tmp" --silent --max-time 20 >"$out" 2>&1
+  code=$?
+  set -e
+  rm -f -- "$tmp" "$out"
+  if [ "$code" -ne 0 ]; then
+    log_line PING_FAIL "reason=curl code=${code}"
+    return 1
+  fi
+  log_line PING_FAIL "reason=sent"
+  return 0
+}
+
+stuck_exit() {
+  trap - EXIT TERM
+  [ "$STUCK_DONE" = 1 ] && exit 1
+  STUCK_DONE=1
+  CHILDREN_LIVE=1
+  write_stuck "${CHILD_PGID:-unknown}" "${RUN_DIR:-}"
+  send_fail_ping || true
+  log_line BACKUP_FAIL "reason=stuck"
+  release_runtime
+  exit 1
+}
+
+signal_group() {
+  local sig="$1" pgid="$2"
+  if [ "$sig" = KILL ] && [ "${PAY003_TEST_BLOCK_KILL:-}" = 1 ]; then
+    return 0
+  fi
+  kill -"$sig" -- -"$pgid" 2>/dev/null || true
+}
+
+finish_group() {
+  local pgid="$CHILD_PGID" own state start now
+  [ -n "$pgid" ] || stuck_exit
+  own=$(query_pgid $$ || true)
+  if [ -z "$own" ] || [ "$pgid" = "$own" ]; then
+    refuse_own_group
+    return 0
+  fi
+  start=$(date +%s)
+  signal_group TERM "$pgid"
+  state=$(group_state "$pgid")
+  while [ "$state" = alive ]; do
+    now=$(date +%s)
+    [ $((now - start)) -ge 60 ] && break
+    sleep 1
+    state=$(group_state "$pgid")
+  done
+  if [ "$state" != dead ]; then
+    signal_group KILL "$pgid"
+    state=$(group_state "$pgid")
+    while [ "$state" = alive ]; do
+      now=$(date +%s)
+      [ $((now - start)) -ge 60 ] && break
+      sleep 1
+      state=$(group_state "$pgid")
+    done
+  fi
+  wait "${CHILD_PID:-}" 2>/dev/null || true
+  state=$(group_state "$pgid")
+  if [ "$state" != dead ]; then
+    stuck_exit
+  fi
+  CHILD_PID=""
+  CHILD_PGID=""
+  CHILDREN_REAPED=1
+  CHILDREN_LIVE=0
+}
+
+refuse_own_group() {
+  local pid="$CHILD_PID" i=0
+  if [ -n "$pid" ]; then
+    kill -TERM "$pid" 2>/dev/null || true
+    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 5 ]; do
+      sleep 1
+      i=$((i + 1))
+    done
+    if [ "${PAY003_TEST_BLOCK_KILL:-}" != 1 ]; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+  fi
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    stuck_exit
+  fi
+  CHILD_PID=""
+  CHILD_PGID=""
+  CHILDREN_REAPED=1
+  log_line BACKUP_FAIL "reason=pgid"
+  send_fail_ping || true
+  release_runtime
+  trap - EXIT TERM
+  exit 1
+}
+
+on_exit() {
+  local ec=$?
+  trap - EXIT
+  if [ "$STUCK_DONE" != 1 ] && [ "$CHILDREN_REAPED" != 1 ] && [ -n "$CHILD_PGID" ]; then
+    finish_group
+  fi
+  release_runtime
+  if [ "$CHILDREN_LIVE" != 1 ] && [ "$STUCK_DONE" != 1 ] && [ "$RUN_CREATED" = 1 ]; then
+    safe_rm_run_dir "$RUN_DIR" || true
   fi
   exit "$ec"
 }
@@ -228,14 +314,12 @@ trap on_exit EXIT
 
 on_term() {
   TIMED_OUT=1
-  reap_children
-  if [ "$OWN_GROUP" = 1 ]; then
-    log_line BACKUP_FAIL "reason=own-group"
+  trap - TERM
+  if [ "$STUCK_DONE" = 1 ]; then
     exit 1
   fi
-  if [ "$KEEP_LOCK" = 1 ]; then
-    log_line BACKUP_FAIL "reason=children-alive"
-    hold_lock
+  if [ "$CHILDREN_REAPED" != 1 ] && [ -n "$CHILD_PGID" ]; then
+    finish_group
   fi
   log_line BACKUP_FAIL "reason=timeout"
   exit 124
@@ -243,33 +327,72 @@ on_term() {
 trap on_term TERM
 
 run_group() {
-  local ec=0 had_e=0
+  local ec=0 had_e=0 own state i=0
   case $- in
     *e*) had_e=1 ;;
   esac
+  if ! command -v setsid >/dev/null 2>&1; then
+    log_line BACKUP_FAIL "reason=setsid"
+    send_fail_ping || true
+    release_runtime
+    trap - EXIT TERM
+    exit 1
+  fi
   if [ "${PAY003_SAME_GROUP:-}" = 1 ]; then
     "$@" &
-  elif command -v setsid >/dev/null 2>&1; then
-    setsid "$@" &
   else
-    set -m
-    "$@" &
+    setsid "$@" &
   fi
   CHILD_PID=$!
-  if [ "${PAY003_SAME_GROUP:-}" = 1 ]; then
+  own=$(query_pgid $$ || true)
+  CHILD_PGID=$(query_pgid "$CHILD_PID" || true)
+  i=0
+  while [ "$i" -lt 20 ]; do
+    if [ -n "$CHILD_PGID" ] && [ -n "$own" ] && [ "$CHILD_PGID" != "$own" ]; then
+      break
+    fi
+    if ! kill -0 "$CHILD_PID" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
     CHILD_PGID=$(query_pgid "$CHILD_PID" || true)
-  else
-    CHILD_PGID=$CHILD_PID
+    i=$((i + 1))
+  done
+  if [ "${PAY003_SAME_GROUP:-}" = 1 ]; then
+    CHILD_PGID=$own
   fi
   CHILDREN_REAPED=0
+  if [ -z "$CHILD_PGID" ]; then
+    if ! kill -0 "$CHILD_PID" 2>/dev/null; then
+      set +e
+      wait "$CHILD_PID"
+      ec=$?
+      if [ "$had_e" -eq 1 ]; then
+        set -e
+      fi
+      CHILD_PID=""
+      CHILD_PGID=""
+      CHILDREN_REAPED=1
+      return "$ec"
+    fi
+    refuse_own_group
+  fi
+  if [ -z "$own" ] || [ "$CHILD_PGID" = "$own" ]; then
+    refuse_own_group
+  fi
   set +e
   wait "$CHILD_PID"
   ec=$?
-  CHILD_PID=""
-  CHILD_PGID=""
-  CHILDREN_REAPED=1
   if [ "$had_e" -eq 1 ]; then
     set -e
+  fi
+  state=$(group_state "$CHILD_PGID")
+  if [ "$state" != dead ]; then
+    finish_group
+  else
+    CHILD_PID=""
+    CHILD_PGID=""
+    CHILDREN_REAPED=1
   fi
   return "$ec"
 }
@@ -393,6 +516,49 @@ validate_work_parent() {
   physical=$(phys_dir "$ALLOWED_WORK_PARENT") || fail work-parent
   [ "$physical" = "$ALLOWED_WORK_PARENT" ] || fail work-parent
   WORK_PARENT=$physical
+}
+
+handle_stuck_marker() {
+  local marker state line key val
+  marker=$(stuck_marker_path)
+  [ -f "$marker" ] || return 0
+  STUCK_PGID=""
+  STUCK_RUN=""
+  while IFS= read -r line; do
+    key=${line%%=*}
+    val=${line#*=}
+    case "$key" in
+      pgid) STUCK_PGID=$val ;;
+      run_dir) STUCK_RUN=$val ;;
+    esac
+  done < "$marker"
+  if [ -z "$STUCK_PGID" ]; then
+    send_fail_ping || true
+    log_line BACKUP_FAIL "reason=stuck-unclear"
+    release_runtime
+    trap - EXIT TERM
+    exit 1
+  fi
+  state=$(group_state "$STUCK_PGID")
+  if [ "$state" = alive ]; then
+    send_fail_ping || true
+    log_line BACKUP_FAIL "reason=stuck-alive"
+    release_runtime
+    trap - EXIT TERM
+    exit 1
+  fi
+  if [ "$state" != dead ]; then
+    send_fail_ping || true
+    log_line BACKUP_FAIL "reason=stuck-unclear"
+    release_runtime
+    trap - EXIT TERM
+    exit 1
+  fi
+  if [ -n "$STUCK_RUN" ]; then
+    safe_rm_run_dir "$STUCK_RUN" || true
+  fi
+  rm -f -- "$marker"
+  log_line RECOVERED "reason=recovered-stuck"
 }
 
 remove_dead_run_dirs() {
@@ -587,7 +753,7 @@ put_object() {
   if [ "$head_ec" -eq 0 ]; then
     return 1
   fi
-  if ! grep -Eiq 'NoSuchKey|Not Found|404' "$RUN_DIR/head.err" "$RUN_DIR/head.out"; then
+  if ! s3_call_miss HeadObject "$RUN_DIR/head.err" "$RUN_DIR/head.out"; then
     return 2
   fi
   set -e
@@ -782,10 +948,19 @@ esac
 
 validate_work_parent
 
+if ! command -v setsid >/dev/null 2>&1; then
+  log_line BACKUP_FAIL "reason=setsid"
+  send_fail_ping || true
+  exit 1
+fi
+
 if ! acquire_lock; then
   log_line OVERLAP "mode=$MODE"
-  exit 0
+  send_fail_ping || true
+  exit 1
 fi
+
+handle_stuck_marker
 
 check_memory
 remove_dead_run_dirs
@@ -850,8 +1025,17 @@ make_set_id() {
   printf '%s_%s\n' "$created" "$rand"
 }
 
-s3_explicit_miss() {
-  grep -Eiq 'NoSuchKey|Not Found|404' "$@"
+s3_call_miss() {
+  local op="$1" file
+  shift
+  for file in "$@"; do
+    [ -f "$file" ] || continue
+    if grep -Eiq "when calling the ${op} operation" "$file" \
+      && grep -Eiq '\(404\)|\(NoSuchKey\)' "$file"; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 set_id_taken() {
@@ -870,7 +1054,7 @@ set_id_taken() {
   if [ "$ec" -eq 0 ]; then
     return 1
   fi
-  if s3_explicit_miss "$RUN_DIR/s3.err" "$RUN_DIR/s3.ls"; then
+  if s3_call_miss ListObjectsV2 "$RUN_DIR/s3.err" "$RUN_DIR/s3.ls"; then
     return 1
   fi
   return 2
