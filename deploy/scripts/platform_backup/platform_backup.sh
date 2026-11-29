@@ -168,10 +168,17 @@ stuck_marker_path() {
 }
 
 write_stuck() {
-  local pgid="$1" dir="$2" marker
+  local pgid="$1" leader="$2" marker tmp pid hex
   marker=$(stuck_marker_path)
+  tmp="${marker}.tmp.$$"
+  pid=${RUN_TAG%%_*}
+  hex=${RUN_TAG#*_}
   mkdir -p "$(dirname -- "$marker")"
-  printf 'pgid=%s\nrun_dir=%s\ntime=%s\n' "$pgid" "$dir" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$marker"
+  umask 077
+  printf 'run_pid=%s\nrun_hex=%s\npgid=%s\nleader_pid=%s\ntime=%s\n' \
+    "$pid" "$hex" "$pgid" "$leader" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp"
+  chmod 600 "$tmp"
+  mv -f -- "$tmp" "$marker"
   chmod 600 "$marker"
 }
 
@@ -215,11 +222,16 @@ send_fail_ping() {
 }
 
 stuck_exit() {
+  local pgid="${CHILD_PGID:-unknown}" own
   trap - EXIT TERM
   [ "$STUCK_DONE" = 1 ] && exit 1
   STUCK_DONE=1
   CHILDREN_LIVE=1
-  write_stuck "${CHILD_PGID:-unknown}" "${RUN_DIR:-}"
+  own=$(query_pgid $$ || true)
+  if [ -z "$pgid" ] || [ "$pgid" = unknown ] || { [ -n "$own" ] && [ "$pgid" = "$own" ]; }; then
+    pgid=unknown
+  fi
+  write_stuck "$pgid" "${CHILD_PID:-0}"
   send_fail_ping || true
   log_line BACKUP_FAIL "reason=stuck"
   release_runtime
@@ -273,29 +285,52 @@ finish_group() {
 }
 
 refuse_own_group() {
-  local pid="$CHILD_PID" i=0
-  if [ -n "$pid" ]; then
-    kill -TERM "$pid" 2>/dev/null || true
-    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 5 ]; do
-      sleep 1
-      i=$((i + 1))
-    done
-    if [ "${PAY003_TEST_BLOCK_KILL:-}" != 1 ]; then
-      kill -KILL "$pid" 2>/dev/null || true
+  CHILD_PGID=unknown
+  stuck_exit
+}
+
+pgid_preflight() {
+  local pid="" pgid="" own="" i=0 state
+  setsid sleep 5 >/dev/null 2>&1 &
+  pid=$!
+  own=$(query_pgid $$ || true)
+  pgid=$(query_pgid "$pid" || true)
+  while [ "$i" -lt 20 ]; do
+    if [ -n "$pgid" ] && [ -n "$own" ] && [ "$pgid" != "$own" ]; then
+      break
     fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+    pgid=$(query_pgid "$pid" || true)
+    i=$((i + 1))
+  done
+  if [ "${PAY003_PREFLIGHT_FAIL:-}" = 1 ]; then
+    pgid=$own
+  fi
+  if [ -z "$pgid" ] || [ -z "$own" ] || [ "$pgid" = "$own" ]; then
+    kill -TERM "$pid" 2>/dev/null || true
+    kill -KILL "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
+    log_line BACKUP_FAIL "reason=pgid-preflight"
+    send_fail_ping || true
+    release_runtime
+    trap - EXIT TERM
+    exit 1
   fi
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    stuck_exit
+  signal_group TERM "$pgid"
+  sleep 0.2
+  signal_group KILL "$pgid"
+  wait "$pid" 2>/dev/null || true
+  state=$(group_state "$pgid")
+  if [ "$state" != dead ]; then
+    log_line BACKUP_FAIL "reason=pgid-preflight"
+    send_fail_ping || true
+    release_runtime
+    trap - EXIT TERM
+    exit 1
   fi
-  CHILD_PID=""
-  CHILD_PGID=""
-  CHILDREN_REAPED=1
-  log_line BACKUP_FAIL "reason=pgid"
-  send_fail_ping || true
-  release_runtime
-  trap - EXIT TERM
-  exit 1
 }
 
 on_exit() {
@@ -380,6 +415,10 @@ run_group() {
   if [ -z "$own" ] || [ "$CHILD_PGID" = "$own" ]; then
     refuse_own_group
   fi
+  if [ "${PAY003_WORK_PGID_FAIL:-}" = 1 ]; then
+    CHILD_PGID=unknown
+    refuse_own_group
+  fi
   set +e
   wait "$CHILD_PID"
   ec=$?
@@ -449,17 +488,20 @@ acquire_lock() {
     log_line BACKUP_FAIL "reason=flock-missing"
     exit 1
   fi
-  local reply
-  coproc LOCKPROC {
-    perl -e 'use Fcntl qw(:flock); open my $fh, ">>", $ARGV[0] or exit 2; if (!flock($fh, LOCK_EX|LOCK_NB)) { print "BUSY\n"; exit 1; } print "GOT\n"; STDOUT->autoflush(1); sleep 86400 while 1;' "$LOCK_FILE"
-  }
-  IFS= read -r reply <&"${LOCKPROC[0]}" || reply=BUSY
+  local reply fifo
+  fifo="$(dirname -- "$LOCK_FILE")/lock.fifo"
+  rm -f -- "$fifo"
+  mkfifo -- "$fifo" || return 1
+  perl -e 'use Fcntl qw(:flock); my $ppid = getppid(); open my $fh, ">>", $ARGV[0] or exit 2; if (!flock($fh, LOCK_EX|LOCK_NB)) { print "BUSY\n"; exit 1; } print "GOT\n"; STDOUT->autoflush(1); while (1) { exit 0 if getppid() != $ppid; sleep 1; }' "$LOCK_FILE" >"$fifo" &
+  LOCK_PID=$!
+  IFS= read -r reply <"$fifo" || reply=BUSY
+  rm -f -- "$fifo"
   if [ "$reply" != GOT ]; then
-    kill "$LOCKPROC_PID" 2>/dev/null || true
-    wait "$LOCKPROC_PID" 2>/dev/null || true
+    kill "$LOCK_PID" 2>/dev/null || true
+    wait "$LOCK_PID" 2>/dev/null || true
+    LOCK_PID=""
     return 1
   fi
-  LOCK_PID=$LOCKPROC_PID
   return 0
 }
 
@@ -518,44 +560,80 @@ validate_work_parent() {
   WORK_PARENT=$physical
 }
 
+stuck_hold() {
+  send_fail_ping || true
+  log_line BACKUP_FAIL "reason=$1"
+  release_runtime
+  trap - EXIT TERM
+  exit 1
+}
+
 handle_stuck_marker() {
-  local marker state line key val
+  local marker state line key val target name
+  local run_pid="" run_hex="" pgid="" leader="" stamp="" seen=0
   marker=$(stuck_marker_path)
   [ -f "$marker" ] || return 0
-  STUCK_PGID=""
-  STUCK_RUN=""
-  while IFS= read -r line; do
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ''|*' '*|*'	'*) stuck_hold stuck-bad ;;
+    esac
     key=${line%%=*}
     val=${line#*=}
+    [ "$key" = "$line" ] && stuck_hold stuck-bad
     case "$key" in
-      pgid) STUCK_PGID=$val ;;
-      run_dir) STUCK_RUN=$val ;;
+      run_pid)
+        [ -n "$run_pid" ] && stuck_hold stuck-bad
+        run_pid=$val
+        ;;
+      run_hex)
+        [ -n "$run_hex" ] && stuck_hold stuck-bad
+        run_hex=$val
+        ;;
+      pgid)
+        [ -n "$pgid" ] && stuck_hold stuck-bad
+        pgid=$val
+        ;;
+      leader_pid)
+        [ -n "$leader" ] && stuck_hold stuck-bad
+        leader=$val
+        ;;
+      time)
+        [ -n "$stamp" ] && stuck_hold stuck-bad
+        stamp=$val
+        ;;
+      *) stuck_hold stuck-bad ;;
     esac
+    seen=$((seen + 1))
   done < "$marker"
-  if [ -z "$STUCK_PGID" ]; then
-    send_fail_ping || true
-    log_line BACKUP_FAIL "reason=stuck-unclear"
-    release_runtime
-    trap - EXIT TERM
-    exit 1
+  [ "$seen" -eq 5 ] || stuck_hold stuck-bad
+  printf '%s' "$run_pid" | grep -Eq '^[0-9]+$' || stuck_hold stuck-bad
+  printf '%s' "$run_hex" | grep -Eq '^[0-9a-fA-F]+$' || stuck_hold stuck-bad
+  printf '%s' "$leader" | grep -Eq '^[0-9]+$' || stuck_hold stuck-bad
+  printf '%s' "$stamp" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' || stuck_hold stuck-bad
+  case "$pgid" in
+    unknown|[0-9]*) ;;
+    *) stuck_hold stuck-bad ;;
+  esac
+  printf '%s' "$pgid" | grep -Eq '^(unknown|[0-9]+)$' || stuck_hold stuck-bad
+  name="run_${run_pid}_${run_hex}"
+  run_name_ok "$name" || stuck_hold stuck-bad
+  target="${WORK_PARENT}/${name}"
+  if [ "$pgid" = unknown ]; then
+    stuck_hold stuck-unknown
   fi
-  state=$(group_state "$STUCK_PGID")
+  state=$(group_state "$pgid")
   if [ "$state" = alive ]; then
-    send_fail_ping || true
-    log_line BACKUP_FAIL "reason=stuck-alive"
-    release_runtime
-    trap - EXIT TERM
-    exit 1
+    stuck_hold stuck-alive
   fi
   if [ "$state" != dead ]; then
-    send_fail_ping || true
-    log_line BACKUP_FAIL "reason=stuck-unclear"
-    release_runtime
-    trap - EXIT TERM
-    exit 1
+    stuck_hold stuck-unclear
   fi
-  if [ -n "$STUCK_RUN" ]; then
-    safe_rm_run_dir "$STUCK_RUN" || true
+  if [ ! -e "$target" ] || [ -L "$target" ] || [ ! -d "$target" ]; then
+    stuck_hold stuck-bad
+  fi
+  safe_rm_run_dir "$target" || stuck_hold stuck-bad
+  if [ -e "$target" ]; then
+    stuck_hold stuck-bad
   fi
   rm -f -- "$marker"
   log_line RECOVERED "reason=recovered-stuck"
@@ -961,6 +1039,8 @@ if ! acquire_lock; then
 fi
 
 handle_stuck_marker
+
+pgid_preflight
 
 check_memory
 remove_dead_run_dirs

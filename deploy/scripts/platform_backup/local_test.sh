@@ -221,6 +221,8 @@ _run_backup_body() {
     PAY003_AWS_STUB="${CASE_AWS_STUB:-}" \
     PAY003_SAME_GROUP="${CASE_SAME_GROUP:-}" \
     PAY003_TEST_BLOCK_KILL="${CASE_BLOCK_KILL:-}" \
+    PAY003_PREFLIGHT_FAIL="${CASE_PREFLIGHT_FAIL:-}" \
+    PAY003_WORK_PGID_FAIL="${CASE_WORK_PGID_FAIL:-}" \
     PATH="$ROOT/bin:${PATH}" \
     GNUPGHOME="$GNUPGHOME" \
     bash "$SCRIPT_DIR/platform_backup.sh" ${CASE_ARG:-} >"${CASE_DIR}/stdout" 2>"${CASE_DIR}/stderr"
@@ -253,6 +255,8 @@ run_backup() {
 new_case() {
   local name="$1"
   CASE_NAME=$name
+  CASE_PREFLIGHT_FAIL=
+  CASE_WORK_PGID_FAIL=
   CASE_OUTER_TIMEOUT=
   CASE_DIR=$ROOT/cases/$name
   CASE_WORK=$CASE_DIR/work
@@ -922,33 +926,96 @@ else
   PASS=$((PASS + 1))
 fi
 
-new_case pgid-refuse
-CASE_TIMEOUT=30
-CASE_HANG=same
-CASE_SAME_GROUP=1
-CASE_HANG_PID=$CASE_DIR/hang.pid
+new_case pgid-preflight
+arm_heart
+CASE_PREFLIGHT_FAIL=1
 set +e
 run_backup
-own_ec=$?
+pre_ec=$?
 set -e
-unset CASE_HANG CASE_HANG_PID CASE_SAME_GROUP
-CASE_TIMEOUT=
+CASE_PREFLIGHT_FAIL=
 if [ "${CASE_OUTER_TIMEOUT:-}" = 1 ]; then
   CASE_OUTER_TIMEOUT=
-elif [ "$own_ec" -eq 0 ] || ! grep -q "BACKUP_FAIL reason=pgid" "$CASE_LOG"; then
-  note "FAIL pgid-refuse exit=$own_ec"
+elif [ "$pre_ec" -eq 0 ] || ! grep -q "BACKUP_FAIL reason=pgid-preflight" "$CASE_LOG"; then
+  note "FAIL pgid-preflight exit=$pre_ec"
   sed -n '1,20p' "$CASE_LOG" >&2 || true
   FAILS=$((FAILS + 1))
-elif [ -n "$(find "$CASE_SINK" -name COMPLETE -print 2>/dev/null)" ]; then
-  note "FAIL pgid-refuse complete"
+elif [ -n "$(find "$CASE_WORK" -type d -name 'run_*' -print)" ]; then
+  note "FAIL pgid-preflight plaintext"
+  FAILS=$((FAILS + 1))
+elif [ -f "$CASE_DIR/STUCK" ]; then
+  note "FAIL pgid-preflight marker"
+  FAILS=$((FAILS + 1))
+elif ! grep -q "PING_FAIL reason=sent" "$CASE_LOG"; then
+  note "FAIL pgid-preflight ping"
   FAILS=$((FAILS + 1))
 else
-  note "PASS pgid-refuse"
+  note "PASS pgid-preflight"
   PASS=$((PASS + 1))
 fi
-if [ -s "$CASE_DIR/hang.pid" ]; then
-  kill -KILL "$(cat "$CASE_DIR/hang.pid")" 2>/dev/null || true
+
+new_case work-pgid
+arm_heart
+CASE_HANG=group
+CASE_WORK_PGID_FAIL=1
+CASE_HANG_PID=$CASE_DIR/hang.pid
+CASE_HANG_CHILD=$CASE_DIR/child.pid
+set +e
+run_backup
+work_ec=$?
+set -e
+work_child=""
+if [ -s "$CASE_DIR/child.pid" ]; then
+  work_child=$(cat "$CASE_DIR/child.pid")
 fi
+CASE_WORK_PGID_FAIL=
+unset CASE_HANG CASE_HANG_PID CASE_HANG_CHILD
+if [ "${CASE_OUTER_TIMEOUT:-}" = 1 ]; then
+  CASE_OUTER_TIMEOUT=
+elif [ "$work_ec" -eq 0 ] || ! grep -q "BACKUP_FAIL reason=stuck" "$CASE_LOG"; then
+  note "FAIL work-pgid exit=$work_ec"
+  sed -n '1,20p' "$CASE_LOG" >&2 || true
+  FAILS=$((FAILS + 1))
+elif ! grep -q '^pgid=unknown$' "$CASE_DIR/STUCK" || ! grep -q '^run_pid=' "$CASE_DIR/STUCK" || grep -q '^run_dir=' "$CASE_DIR/STUCK" || grep -q '/' "$CASE_DIR/STUCK"; then
+  note "FAIL work-pgid marker"
+  FAILS=$((FAILS + 1))
+elif [ -z "$(find "$CASE_WORK" -type d -name 'run_*' -print)" ]; then
+  note "FAIL work-pgid dir"
+  FAILS=$((FAILS + 1))
+elif [ -z "$work_child" ] || ! kill -0 "$work_child" 2>/dev/null; then
+  note "FAIL work-pgid child"
+  FAILS=$((FAILS + 1))
+elif ! grep -q "PING_FAIL reason=sent" "$CASE_LOG"; then
+  note "FAIL work-pgid ping"
+  FAILS=$((FAILS + 1))
+else
+  : > "$CASE_LOG"
+  : > "$CASE_DIR/curl.trace.urls"
+  set +e
+  run_backup
+  hold_ec=$?
+  set -e
+  if [ "$hold_ec" -eq 0 ] || ! grep -q "BACKUP_FAIL reason=stuck-unknown" "$CASE_LOG"; then
+    note "FAIL work-pgid hold exit=$hold_ec"
+    FAILS=$((FAILS + 1))
+  elif [ -z "$(find "$CASE_WORK" -type d -name 'run_*' -print)" ] || [ ! -f "$CASE_DIR/STUCK" ]; then
+    note "FAIL work-pgid hold removed"
+    FAILS=$((FAILS + 1))
+  elif ! kill -0 "$work_child" 2>/dev/null; then
+    note "FAIL work-pgid hold child"
+    FAILS=$((FAILS + 1))
+  elif ! grep -q "PING_FAIL reason=sent" "$CASE_LOG"; then
+    note "FAIL work-pgid hold ping"
+    FAILS=$((FAILS + 1))
+  elif [ -n "$(find "$CASE_SINK" -name COMPLETE -print 2>/dev/null)" ]; then
+    note "FAIL work-pgid complete"
+    FAILS=$((FAILS + 1))
+  else
+    note "PASS work-pgid"
+    PASS=$((PASS + 1))
+  fi
+fi
+[ -n "$work_child" ] && kill -KILL "$work_child" 2>/dev/null || true
 
 new_case stuck-remain
 arm_heart
@@ -976,7 +1043,7 @@ elif [ "$stuck_ec" -eq 0 ] || ! grep -q "BACKUP_FAIL reason=stuck" "$CASE_LOG"; 
 elif [ ! -f "$CASE_DIR/STUCK" ]; then
   note "FAIL stuck-remain marker"
   FAILS=$((FAILS + 1))
-elif ! grep -q '^pgid=' "$CASE_DIR/STUCK" || ! grep -q '^run_dir=' "$CASE_DIR/STUCK"; then
+elif ! grep -q '^pgid=' "$CASE_DIR/STUCK" || ! grep -q '^run_pid=' "$CASE_DIR/STUCK" || ! grep -q '^run_hex=' "$CASE_DIR/STUCK" || grep -q '^run_dir=' "$CASE_DIR/STUCK" || grep -q '/' "$CASE_DIR/STUCK"; then
   note "FAIL stuck-remain fields"
   FAILS=$((FAILS + 1))
 elif [ -z "$(find "$CASE_WORK" -type d -name 'run_*' -print)" ]; then
@@ -1000,7 +1067,7 @@ fi
 new_case stuck-recover
 mkdir -p "$CASE_WORK/run_999999_deadbeef"
 printf 'x\n' > "$CASE_WORK/run_999999_deadbeef/plain.dump"
-printf '%s\n' 'pgid=999999' "run_dir=$CASE_WORK/run_999999_deadbeef" 'time=2026-11-29T00:00:00Z' > "$CASE_DIR/STUCK"
+printf '%s\n' 'run_pid=999999' 'run_hex=deadbeef' 'pgid=999999' 'leader_pid=999999' 'time=2026-11-29T00:00:00Z' > "$CASE_DIR/STUCK"
 chmod 600 "$CASE_DIR/STUCK"
 set +e
 run_backup
@@ -1029,7 +1096,7 @@ arm_heart
 live_pgid=$!
 mkdir -p "$CASE_WORK/run_424242_abcdef"
 printf 'x\n' > "$CASE_WORK/run_424242_abcdef/plain.dump"
-printf '%s\n' "pgid=$live_pgid" "run_dir=$CASE_WORK/run_424242_abcdef" 'time=2026-11-29T00:00:00Z' > "$CASE_DIR/STUCK"
+printf '%s\n' 'run_pid=424242' 'run_hex=abcdef' "pgid=$live_pgid" "leader_pid=$live_pgid" 'time=2026-11-29T00:00:00Z' > "$CASE_DIR/STUCK"
 chmod 600 "$CASE_DIR/STUCK"
 set +e
 run_backup
@@ -1059,6 +1126,66 @@ else
   PASS=$((PASS + 1))
 fi
 kill -KILL "$live_pgid" 2>/dev/null || true
+
+new_case stuck-tamper
+arm_heart
+mkdir -p "$CASE_WORK/run_111111_aaaa" "$CASE_WORK/run_222222_bbbb" "$CASE_DIR/link-target"
+printf 'keep\n' > "$CASE_WORK/run_111111_aaaa/plain.dump"
+printf 'keep\n' > "$CASE_WORK/run_222222_bbbb/plain.dump"
+printf 'keep\n' > "$CASE_DIR/outside-keep"
+printf 'keep\n' > "$CASE_DIR/link-target/plain.dump"
+ln -s "$CASE_DIR/link-target" "$CASE_WORK/run_333333_cccc" 2>/dev/null || true
+tamper_ok=1
+tamper_one() {
+  local label="$1" body="$2"
+  printf '%s\n' "$body" > "$CASE_DIR/STUCK"
+  chmod 600 "$CASE_DIR/STUCK"
+  : > "$CASE_LOG"
+  : > "$CASE_DIR/curl.trace.urls"
+  set +e
+  run_backup
+  local ec=$?
+  set -e
+  if [ "$ec" -eq 0 ] || ! grep -q "BACKUP_FAIL reason=stuck-bad" "$CASE_LOG"; then
+    note "FAIL stuck-tamper $label exit=$ec"
+    tamper_ok=0
+    return
+  fi
+  if [ "$(cat "$CASE_WORK/run_111111_aaaa/plain.dump")" != keep ] || [ "$(cat "$CASE_WORK/run_222222_bbbb/plain.dump")" != keep ] || [ "$(cat "$CASE_DIR/outside-keep")" != keep ]; then
+    note "FAIL stuck-tamper $label deleted"
+    tamper_ok=0
+    return
+  fi
+  if [ ! -f "$CASE_DIR/STUCK" ]; then
+    note "FAIL stuck-tamper $label marker"
+    tamper_ok=0
+    return
+  fi
+  if ! grep -q "PING_FAIL reason=sent" "$CASE_LOG"; then
+    note "FAIL stuck-tamper $label ping"
+    tamper_ok=0
+  fi
+}
+tamper_one sibling "$(printf '%s\n' 'run_pid=111111' 'run_hex=aaaa' 'pgid=999999' 'leader_pid=1' 'time=2026-11-29T00:00:00Z' "run_dir=$CASE_WORK/run_222222_bbbb")"
+tamper_one outside "$(printf '%s\n' 'run_pid=111111' 'run_hex=aaaa' 'pgid=999999' 'leader_pid=1' 'time=2026-11-29T00:00:00Z' "run_dir=$CASE_DIR/outside-keep")"
+tamper_one broken 'pgid=1'
+if [ -L "$CASE_WORK/run_333333_cccc" ]; then
+  tamper_one symlink "$(printf '%s\n' 'run_pid=333333' 'run_hex=cccc' 'pgid=999999' 'leader_pid=1' 'time=2026-11-29T00:00:00Z')"
+  if [ -L "$CASE_WORK/run_333333_cccc" ] && [ "$(cat "$CASE_DIR/link-target/plain.dump")" = keep ]; then
+    :
+  else
+    note "FAIL stuck-tamper symlink target"
+    tamper_ok=0
+  fi
+else
+  note "SKIP stuck-tamper symlink no-privilege"
+fi
+if [ "$tamper_ok" -eq 1 ]; then
+  note "PASS stuck-tamper"
+  PASS=$((PASS + 1))
+else
+  FAILS=$((FAILS + 1))
+fi
 
 new_case bad-set-id
 printf 'keep\n' > "$CASE_DIR/keep-outside"
