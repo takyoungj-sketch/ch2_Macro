@@ -36,7 +36,7 @@ export default function BasicPredictionResult({ result, hidden, badge, guidance,
     </div>}
     <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-200">이 결과는 AVM에 의한 가격평가가 아닌, 회귀모형의 통계적 참고값입니다.</p>
     {!hidden && <div className="text-sm">
-      <p className="flex items-center gap-1 font-medium">{individualRangeExplain("거래", intervalLevel)} <StatsGlossaryHelp termId="prediction_interval" size="xs" /></p>
+      <p className="flex items-center gap-1 font-medium">{individualRangeExplain("거래", intervalLevel)} <StatsGlossaryHelp termId="prediction_interval" level={intervalLevel} size="xs" /></p>
       <p className="mt-1 tabular-nums">{amount(result.pi_lower)} ~ {amount(result.pi_upper)}</p>
     </div>}
     <PredictionIntervalGuide level={intervalLevel} responseScale={result.response_scale} />
