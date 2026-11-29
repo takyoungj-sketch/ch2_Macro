@@ -196,9 +196,10 @@ _run_backup_body() {
     PAY003_ALLOW_NONTMPFS=1 \
     PAY003_ASSUME_NO_SWAP=1 \
     PAY003_LOCK_FALLBACK="${CASE_LOCK_FALLBACK-perl}" \
-    PAY003_PG_DUMP="$PG_DUMP" \
+    PAY003_PG_DUMP="${CASE_PG_DUMP:-$PG_DUMP}" \
     PAY003_PG_RESTORE="$PG_RESTORE" \
     PAY003_PG_SUDO_USER= \
+    PAY003_ENCRYPT_FAIL="${CASE_ENCRYPT_FAIL:-}" \
     PAY003_DATABASE="$DB_NAME" \
     PAY003_ENV_FILE="$ROOT/backend/.env" \
     PAY003_CRONTAB_FILE="$ROOT/crontab.txt" \
@@ -257,6 +258,8 @@ new_case() {
   CASE_NAME=$name
   CASE_PREFLIGHT_FAIL=
   CASE_WORK_PGID_FAIL=
+  CASE_PG_DUMP=
+  CASE_ENCRYPT_FAIL=
   CASE_OUTER_TIMEOUT=
   CASE_DIR=$ROOT/cases/$name
   CASE_WORK=$CASE_DIR/work
@@ -316,6 +319,42 @@ else
   PASS=$((PASS + 1))
 fi
 
+assert_watch_dead() {
+  local name="$1" alive=0 p holders=0
+  sleep 1
+  if [ ! -f "$CASE_LOCK.watch" ]; then
+    note "FAIL $name watch-file"
+    FAILS=$((FAILS + 1))
+    return
+  fi
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    if kill -0 "$p" 2>/dev/null; then
+      alive=$((alive + 1))
+    fi
+  done < "$CASE_LOCK.watch"
+  if [ -d /proc/1/fd ]; then
+    for p in /proc/[0-9]*; do
+      for fd in "$p"/fd/*; do
+        if [ "$(readlink "$fd" 2>/dev/null || true)" = "$CASE_LOCK" ]; then
+          holders=$((holders + 1))
+        fi
+      done
+    done
+  else
+    holders=$(ps 2>/dev/null | grep -F "$CASE_LOCK" | grep -v grep | wc -l | tr -d ' ' || true)
+  fi
+  left=$(ps 2>/dev/null | grep -F "sleep ${CASE_TIMEOUT:-120}" | grep -v grep | wc -l | tr -d ' ' || true)
+  alive=$((alive + ${left:-0}))
+  if [ "$alive" -ne 0 ] || [ "${holders:-0}" -ne 0 ]; then
+    note "FAIL $name leftover=$alive holders=${holders:-0}"
+    FAILS=$((FAILS + 1))
+    return
+  fi
+  note "PASS $name"
+  PASS=$((PASS + 1))
+}
+
 # 수동 성공
 new_case ok-manual
 sleep 120 &
@@ -360,6 +399,7 @@ elif ! grep -q "MANUAL_OK " "$CASE_LOG"; then note "FAIL ok-manual log"; FAILS=$
 fi
 kill "$LIVE_PID" 2>/dev/null || true
 wait "$LIVE_PID" 2>/dev/null || true
+assert_watch_dead ok-manual-watch
 
 # 예약 실행은 핑을 보내고, 주소는 인자에 없다
 new_case ok-scheduled
@@ -1241,6 +1281,10 @@ CASE_SINK_MODE=aws
 CASE_AWS_STUB=1
 cat > "$ROOT/bin/aws" <<'EOF'
 #!/bin/bash
+if [[ "$*" == *list-objects-v2* ]]; then
+  printf '%s\n' '{"KeyCount":0}'
+  exit 0
+fi
 echo "An error occurred (404) when calling the GetObject operation: Not Found" >&2
 exit 1
 EOF
@@ -1263,6 +1307,117 @@ elif [ -n "$(find "$CASE_SINK" -name COMPLETE -print 2>/dev/null)" ]; then
 else
   note "PASS s3-other-404"
   PASS=$((PASS + 1))
+fi
+
+clean_twice() {
+  local name="$1" reason="$2" ec=0
+  set +e
+  run_backup
+  ec=$?
+  run_backup
+  ec=$?
+  set -e
+  if grep -q "OVERLAP" "$CASE_LOG"; then
+    note "FAIL $name overlap"
+    FAILS=$((FAILS + 1))
+  elif [ "$(grep -c "BACKUP_FAIL reason=${reason}" "$CASE_LOG" | tr -d ' ')" -lt 2 ]; then
+    note "FAIL $name reason"
+    sed -n '1,20p' "$CASE_LOG" >&2 || true
+    FAILS=$((FAILS + 1))
+  else
+    assert_watch_dead "$name"
+  fi
+}
+
+new_case dump-clean
+printf '%s\n' '#!/bin/bash' 'exit 1' > "$ROOT/bin/fail-dump"
+chmod 700 "$ROOT/bin/fail-dump"
+CASE_PG_DUMP="$ROOT/bin/fail-dump"
+clean_twice dump-clean dump
+rm -f -- "$ROOT/bin/fail-dump"
+
+new_case gpg-clean
+CASE_ENCRYPT_FAIL=1
+clean_twice gpg-clean encrypt
+
+new_case upload-clean
+export PAY003_UPLOAD_FAIL=1
+clean_twice upload-clean upload
+unset PAY003_UPLOAD_FAIL
+
+new_case s3-empty
+CASE_SINK_MODE=aws
+CASE_AWS_STUB=1
+mkdir -p "$CASE_DIR/aws-store"
+export PAY003_AWS_STORE="$CASE_DIR/aws-store"
+cat > "$ROOT/bin/aws" <<'EOF'
+#!/bin/bash
+store=${PAY003_AWS_STORE:?}
+key_of() {
+  local url="$1"
+  url=${url#s3://}
+  url=${url#*/}
+  printf '%s\n' "$url"
+}
+if [ "$1" = s3api ] && [ "$2" = list-objects-v2 ]; then
+  printf '%s\n' '{"KeyCount":0}'
+  exit 0
+fi
+if [ "$1" = s3api ] && [ "$2" = head-object ]; then
+  key=""
+  query=0
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = --key ]; then key=$a; fi
+    if [ "$a" = --query ]; then query=1; fi
+    prev=$a
+  done
+  if [ ! -f "$store/$key" ]; then
+    echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2
+    exit 254
+  fi
+  if [ "$query" -eq 1 ]; then
+    wc -c < "$store/$key" | tr -d ' '
+  fi
+  exit 0
+fi
+if [ "$1" = s3 ] && [ "$2" = cp ]; then
+  shift 2
+  src=""
+  dest=""
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = --region ]; then prev=""; continue; fi
+    case "$a" in
+      --) continue ;;
+      --*) prev=$a; continue ;;
+    esac
+    if [ -z "$src" ]; then src=$a; else dest=$a; fi
+  done
+  if [ "$dest" = "-" ]; then
+    cat "$store/$(key_of "$src")"
+    exit 0
+  fi
+  key=$(key_of "$dest")
+  mkdir -p "$(dirname "$store/$key")"
+  cp -- "$src" "$store/$key"
+  exit 0
+fi
+exit 0
+EOF
+chmod 700 "$ROOT/bin/aws"
+set +e
+run_backup
+empty_ec=$?
+set -e
+rm -f -- "$ROOT/bin/aws"
+unset CASE_SINK_MODE CASE_AWS_STUB PAY003_AWS_STORE
+if [ "$empty_ec" -ne 0 ] || ! grep -q "MANUAL_OK " "$CASE_LOG"; then
+  note "FAIL s3-empty"
+  sed -n '1,20p' "$CASE_LOG" >&2 || true
+  FAILS=$((FAILS + 1))
+else
+  assert_watch_dead s3-empty
 fi
 
 if [ ! -f "$SENTINEL/keep" ] || [ "$ROOT" = "$SENTINEL" ]; then

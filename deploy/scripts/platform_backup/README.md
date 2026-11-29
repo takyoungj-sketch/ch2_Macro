@@ -37,13 +37,15 @@
 3. 그 프로세스가 없고, PGID를 다른 프로세스가 쓰고 있지 않을 때만 그 실행 폴더와 `STUCK` 파일을 지운다.
 4. 같은 PGID에 백업 자식이 아닌 프로세스가 있으면 재사용일 수 있다. 폴더와 표식을 지우기 전에 총괄에 보고한다.
 
-세트 ID는 `YYYYMMDDThhmmssZ_`와 소문자 hex 32자다. 이 형식이 아니면 경로에 쓰지 않는다. 버킷 조회는 그 호출이 성공하고 비어 있거나, 그 호출(HeadObject 또는 ListObjectsV2)의 `(404)` 또는 `NoSuchKey`일 때만 없는 것으로 본다. 다른 작업의 404나 숫자 404만 있는 문구는 실패다. 실제 문구는 서버 첫 실행에서 확인한다.
+세트 ID는 `YYYYMMDDThhmmssZ_`와 소문자 hex 32자다. 이 형식이 아니면 경로에 쓰지 않는다. 세트 유무는 `list-objects-v2`로 본다. 종료 0이고 `KeyCount`가 0이거나 객체가 없으면 없다. 종료 0이고 객체가 있으면 있다. 그 밖은 실패다. `aws s3 ls`는 이 판정에 쓰지 않는다. 업로드 전 HeadObject는 그 작업 이름의 `(404)` 또는 `NoSuchKey`일 때만 없는 것으로 본다. 다른 작업의 404는 실패다.
+
+제한 시간 감시자는 `sleep`이다. 운영 제한은 1200초라 프로세스 이름은 `sleep 1200`이다. 잠금 파일 설명자는 스크립트 본체만 연다. 감시자와 `setsid` 작업은 그 설명자를 닫고 시작한다. 성공, 실패, TERM, INT, EXIT에서는 감시자를 끝내고 끝났는지 확인한다.
 
 세트 ID는 시각과 16바이트 난수다. 서버 경로나 버킷 경로가 이미 있으면 다른 ID를 고르고, 있는 파일은 덮어쓰지 않는다.
 
 `COMPLETE`는 서버 사본을 만들고 권한과 해시를 확인한 뒤에 버킷에 마지막으로 올린다. 업로드 명령의 결과가 불확실하면 다시 읽은 sha256으로 판정한다. 다시 읽기가 실패하거나 해시가 다르면 실패로 기록한다. 그 경우에도 버킷에 올라간 파일은 지우지 않는다.
 
-나중에 cron에 넣을 때의 예시다. 이 줄을 지금 등록하지는 않는다. 표준 출력과 표준 오류를 버려서 cron 메일로 주소나 응답이 나가지 않게 한다. 실패는 cron 메일이 아니라 하트비트 주소 뒤의 `/fail`로 알린다. `MAILTO`는 바꾸지 않는다. `PAY003_AWS_STUB`, `PAY003_ALLOW_NONTMPFS`, `PAY003_TEST_BLOCK_KILL`, `PAY003_SAME_GROUP`, `PAY003_PREFLIGHT_FAIL`, `PAY003_WORK_PGID_FAIL`은 cron에 넣지 않는다.
+나중에 cron에 넣을 때의 예시다. 이 줄을 지금 등록하지는 않는다. 표준 출력과 표준 오류를 버려서 cron 메일로 주소나 응답이 나가지 않게 한다. 실패는 cron 메일이 아니라 하트비트 주소 뒤의 `/fail`로 알린다. `MAILTO`는 바꾸지 않는다. `PAY003_AWS_STUB`, `PAY003_ALLOW_NONTMPFS`, `PAY003_TEST_BLOCK_KILL`, `PAY003_SAME_GROUP`, `PAY003_PREFLIGHT_FAIL`, `PAY003_WORK_PGID_FAIL`, `PAY003_ENCRYPT_FAIL`은 cron에 넣지 않는다.
 
 ```cron
 10 18 * * * /opt/ch2_Macro/deploy/scripts/platform_backup/platform_backup.sh --scheduled >/dev/null 2>&1
