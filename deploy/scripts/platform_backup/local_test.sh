@@ -1282,7 +1282,7 @@ CASE_AWS_STUB=1
 cat > "$ROOT/bin/aws" <<'EOF'
 #!/bin/bash
 if [[ "$*" == *list-objects-v2* ]]; then
-  printf '%s\n' '{"KeyCount":0}'
+  printf '%s\n' '0'
   exit 0
 fi
 echo "An error occurred (404) when calling the GetObject operation: Not Found" >&2
@@ -1360,7 +1360,20 @@ key_of() {
   printf '%s\n' "$url"
 }
 if [ "$1" = s3api ] && [ "$2" = list-objects-v2 ]; then
-  printf '%s\n' '{"KeyCount":0}'
+  prefix=""
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = --prefix ]; then prefix=$a; fi
+    prev=$a
+  done
+  n=0
+  if [ -n "$prefix" ] && [ -d "$store/$prefix" ]; then
+    n=$(find "$store/$prefix" -type f 2>/dev/null | wc -l | tr -d ' ')
+  fi
+  case "$n" in
+    ''|*[!0-9]*) n=0 ;;
+  esac
+  printf '%s\n' "$n"
   exit 0
 fi
 if [ "$1" = s3api ] && [ "$2" = head-object ]; then
@@ -1444,6 +1457,63 @@ if [ "$nokey_ec" -eq 0 ] || ! grep -q "BACKUP_FAIL reason=s3" "$CASE_LOG"; then
   FAILS=$((FAILS + 1))
 else
   note "PASS s3-no-keycount"
+  PASS=$((PASS + 1))
+fi
+
+new_case s3-count-blank
+CASE_SINK_MODE=aws
+CASE_AWS_STUB=1
+cat > "$ROOT/bin/aws" <<'EOF'
+#!/bin/bash
+if [[ "$*" == *list-objects-v2* ]]; then
+  exit 0
+fi
+echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2
+exit 254
+EOF
+chmod 700 "$ROOT/bin/aws"
+set +e
+run_backup
+blank_ec=$?
+set -e
+rm -f -- "$ROOT/bin/aws"
+unset CASE_SINK_MODE CASE_AWS_STUB
+if [ "$blank_ec" -eq 0 ] || ! grep -q "BACKUP_FAIL reason=s3" "$CASE_LOG"; then
+  note "FAIL s3-count-blank"
+  sed -n '1,20p' "$CASE_LOG" >&2 || true
+  FAILS=$((FAILS + 1))
+else
+  note "PASS s3-count-blank"
+  PASS=$((PASS + 1))
+fi
+
+new_case s3-count-taken
+CASE_SINK_MODE=aws
+CASE_AWS_STUB=1
+cat > "$ROOT/bin/aws" <<'EOF'
+#!/bin/bash
+if [[ "$*" == *list-objects-v2* ]]; then
+  printf '%s\n' '3'
+  exit 0
+fi
+exit 0
+EOF
+chmod 700 "$ROOT/bin/aws"
+set +e
+run_backup
+taken_ec=$?
+set -e
+rm -f -- "$ROOT/bin/aws"
+unset CASE_SINK_MODE CASE_AWS_STUB
+if [ "$taken_ec" -eq 0 ] || ! grep -q "BACKUP_FAIL reason=collision" "$CASE_LOG"; then
+  note "FAIL s3-count-taken"
+  sed -n '1,20p' "$CASE_LOG" >&2 || true
+  FAILS=$((FAILS + 1))
+elif [ -n "$(find "$CASE_SINK" -name COMPLETE -print 2>/dev/null)" ]; then
+  note "FAIL s3-count-taken complete"
+  FAILS=$((FAILS + 1))
+else
+  note "PASS s3-count-taken"
   PASS=$((PASS + 1))
 fi
 
