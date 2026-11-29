@@ -13,6 +13,7 @@ import type {
 import { fetchProfileTwinNeighbors, runRegression, twinProfileForBuiltAsset } from "../api/client";
 import { buildBuiltRecommendContext } from "../api/aiClient";
 import { BUILT_RECOMMEND_HELP } from "../utils/builtAnalysisHelp";
+import { recommendationRefitBody, type PredictTarget } from "../utils/recommendationRefit";
 import type { ProfileLinkTarget } from "../utils/profileLink";
 import { mapProfileTwinNeighbors, resolveTwinAnchorFromRequest, profileTwinFullName } from "../utils/profileLink";
 import { PublishAiContext } from "@ch2/ai-assistant/ActiveAiView";
@@ -23,26 +24,6 @@ import PredictPanel from "./PredictPanel";
 import { BasicRegressionCoefficients, BasicRegressionEquation } from "./BasicRegressionDetails";
 import { contentSignature } from "../../../shared/regression-ui/signature";
 import { analysisPhase, phaseLabels } from "../../../shared/regression-ui/phase";
-
-type PredictTarget = {
-  vars: RegressionVariableSpec;
-  scale: ResponseScale;
-  label: string;
-  fitN?: number;
-  regionCodes?: string[];
-  sampleLockBlocks?: string[];
-};
-
-function recommendationRefitBody(regBody: RegressionRunRequest, target: PredictTarget): RegressionRunRequest {
-  return {
-    ...regBody,
-    variables: target.vars,
-    response_scale: target.scale,
-    categorical_missing: "keep_unknown",
-    ...(target.sampleLockBlocks?.length ? { sample_lock_blocks: target.sampleLockBlocks } : {}),
-    ...(target.regionCodes?.length ? { region_codes: target.regionCodes } : {}),
-  };
-}
 
 type Props = {
   open: boolean;
@@ -283,7 +264,7 @@ export default function RecommendationModal({
     const data = recommendM.data;
     const research = data?.stage2?.research;
     if (!data?.stage2?.research_ran || !research) return;
-    const key = `${research.candidate_id}:${research.n}:${(research.region_codes ?? []).join(",")}`;
+    const key = contentSignature({ candidate: research.candidate_id, n: research.n, codes: research.region_codes, refit: research.pool_refit });
     if (autoResearchPredictKey.current === key) return;
     autoResearchPredictKey.current = key;
     setResearchTarget({
@@ -291,10 +272,8 @@ export default function RecommendationModal({
       scale: research.response_scale ?? data.stage1.primary.response_scale,
       label: `Twin 실험2 · ${research.label}`,
       fitN: research.n,
-      regionCodes: research.region_codes,
-      sampleLockBlocks: research.sample_lock_blocks?.length
-        ? research.sample_lock_blocks
-        : data.stage1.candidate_pool,
+      pool: research,
+      sampleLockBlocks: data.stage1.candidate_pool,
     });
   }, [open, recommendM.data]);
 
@@ -468,20 +447,13 @@ export default function RecommendationModal({
                 : opts?.slot === "twin1" || label.startsWith("Twin 재적합")
                   ? "twin1"
                   : "local";
-              const twin1Lock = sourceData?.stage2?.inspect_pool?.sample_lock_blocks;
-              const twin2Lock = sourceData?.stage2?.research?.sample_lock_blocks;
-              const sampleLockBlocks = slot === "twin1"
-                ? (twin1Lock?.length ? twin1Lock : sourceData?.stage2?.inspect_pool?.blocks)
-                : slot === "twin2"
-                  ? (twin2Lock?.length ? twin2Lock : sourceData?.stage1.candidate_pool)
-                  : sourceData?.stage1.candidate_pool;
               const target = {
                 vars,
                 scale,
                 label,
                 fitN: resolveFitN(label, opts?.fitN),
-                regionCodes: opts?.regionCodes,
-                sampleLockBlocks: sampleLockBlocks ?? [],
+                pool: opts?.pool,
+                sampleLockBlocks: sourceData?.stage1.candidate_pool ?? [],
               };
               if (slot === "twin2") {
                 setResearchTarget(target);
@@ -494,8 +466,8 @@ export default function RecommendationModal({
             predictActiveLabel={predictTarget?.label ?? null}
             predictOptions={!predictFitM.isPending && !predictFitM.isError ? predictFitM.data?.primary.predict_options : null}
             twin1PredictActiveLabel={twin1Target?.label ?? null}
-            twin1PredictIdentity={twin1Target ? contentSignature({ vars: twin1Target.vars, scale: twin1Target.scale, fitN: twin1Target.fitN, regionCodes: twin1Target.regionCodes }) : null}
-            researchPredictIdentity={researchTarget ? contentSignature({ vars: researchTarget.vars, scale: researchTarget.scale, fitN: researchTarget.fitN, regionCodes: researchTarget.regionCodes }) : null}
+            twin1PredictIdentity={twin1Target ? contentSignature({ vars: twin1Target.vars, scale: twin1Target.scale, fitN: twin1Target.fitN, regionCodes: twin1Target.pool?.region_codes, poolRefit: twin1Target.pool?.pool_refit ?? null }) : null}
+            researchPredictIdentity={researchTarget ? contentSignature({ vars: researchTarget.vars, scale: researchTarget.scale, fitN: researchTarget.fitN, regionCodes: researchTarget.pool?.region_codes, poolRefit: researchTarget.pool?.pool_refit ?? null }) : null}
             researchPredictActiveLabel={researchTarget?.label ?? null}
             regionNameByCode={regionNameByCode}
             twinSearchRegionCode={twinAnchor?.code}
@@ -585,7 +557,6 @@ export default function RecommendationModal({
                     regionLabel={regionLabel}
                     modelHint="Twin1 · 기존 식 재적합"
                     fitN={twin1FitM.data.primary.n}
-                    scopeNTx={panelData.analysis_scope.scope_n_tx}
                   />
                   </>
                 )}
@@ -614,7 +585,6 @@ export default function RecommendationModal({
                     regionLabel={regionLabel}
                     modelHint="Twin2 · 확장 표본 재탐색"
                     fitN={researchFitM.data.primary.n}
-                    scopeNTx={panelData.analysis_scope.scope_n_tx}
                   />
                   </>
                 )}
