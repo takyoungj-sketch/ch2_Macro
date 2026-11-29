@@ -27,23 +27,28 @@ test("라벨 기본값은 95이고 토지·집합이 쓰던 문구와 같다", (
   assert.equal(copy.ESTIMATE_COPY.meanRangeHint, "이 조건에서 평균적인 가격수준을 추정한 범위");
 });
 
-test("70·80·95 문구는 범위 밖 건수를 같이 말한다", () => {
-  assert.equal(
-    copy.individualRangeExplain("거래", 0.8),
-    "80% 개별 거래 예측범위 — 비슷한 거래 10건 중 약 2건은 이 범위 밖입니다",
-  );
-  assert.equal(copy.outsideIntervalPhrase(0.7), "비슷한 거래 10건 중 약 3건은 이 범위 밖입니다");
-  assert.equal(copy.outsideIntervalPhrase(0.95), "비슷한 거래 20건 중 약 1건은 이 범위 밖입니다");
+test("70·80·95 문구는 가정이 맞을 때의 범위 밖 건수를 말한다", () => {
+  const at80 = copy.individualRangeExplain("거래", 0.8);
+  assert.match(at80, /^80% 개별 예측범위 — /);
+  assert.match(at80, /모형의 가정이 맞다면/);
+  assert.match(at80, /10건 중 약 2건은 범위 밖일 수 있습니다/);
+  assert.match(copy.outsideIntervalPhrase(0.7), /10건 중 약 3건은 범위 밖일 수 있습니다/);
+  assert.match(copy.outsideIntervalPhrase(0.95), /20건 중 약 1건은 범위 밖일 수 있습니다/);
   assert.match(copy.meanRangeExplain(0.8), /^80% 평균 추정범위 — /);
   assert.equal(copy.intervalLevelSummary(0.95), null);
-  assert.match(copy.intervalLevelSummary(0.8), /10건 중 약 2건/);
-  assert.equal(copy.INTERVAL_READING.length, 6);
+  assert.match(copy.intervalLevelSummary(0.8), /모형의 가정이 맞다면/);
+  assert.ok(copy.INTERVAL_READING.some((line) => line.includes("이론적 포함 비율")));
 });
 
-test("선형 모형만 고가 구간 경고를 붙인다", () => {
-  assert.match(level.linearIntervalWarning("linear"), /금액이 높은 물건/);
+test("선형 모형만 완화된 경고를 붙이고 선택 옆 고정 문장이 있다", () => {
+  const warning = level.linearIntervalWarning("linear");
+  assert.match(warning, /충분히 반영하지 못할 수 있습니다/);
+  assert.doesNotMatch(warning, /가능성이 높습니다|사례 확인/);
   assert.equal(level.linearIntervalWarning("log"), null);
   assert.equal(level.linearIntervalWarning("loglog"), null);
+  assert.match(level.INTERVAL_LEVEL_SCOPE_NOTE, /범위의 폭만 달라집니다/);
+  const panel = fs.readFileSync(path.resolve(__dirname, "../src/components/PredictPanel.tsx"), "utf8");
+  assert.match(panel, /INTERVAL_LEVEL_SCOPE_NOTE/);
 });
 
 test("예측 요청 본문에 화면이 고른 수준을 넣는다", () => {

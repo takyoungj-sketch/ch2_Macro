@@ -6,6 +6,7 @@ export {
   ESTIMATE_COPY,
   INTERVAL_READING,
   LINEAR_INTERVAL_WARNING,
+  individualPredictLabel,
   individualRangeExplain,
   individualRangeHint,
   individualRangeLabel,

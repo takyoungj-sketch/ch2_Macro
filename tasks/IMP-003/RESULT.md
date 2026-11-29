@@ -31,7 +31,7 @@ push·병합·배포하지 않았다.
 합성:
 
 - 백엔드 `test_built_predict_interval_level.py`와 기존 `test_built_predict_duan.py`: 9 passed. 필드 없음은 명시 0.95와 같은 점추정·구간, 70<80<95 폭, 허용 외 값 422, 수준을 바꿔도 같은 서명으로 통과, `pool_refit`도 같은 규칙.
-- AI `test_built_interval_narrative.py` 5 passed. 수준 0.80 문장에 80이 있고 95가 없다. 수준이 없으면 95. 선형에만 고가 구간 문장. 경고를 3줄 채워도 외삽 문장이 남는다. 기존 예측 내러티브 시험 2건도 통과.
+- AI `test_built_interval_narrative.py` 5 passed. 이 결과는 보충 반영 전이다. 수준이 없으면 95라고 말하던 동작은 아래 보충에서 바뀌었다.
 - 프런트 `node --test tests/intervalLevel.test.cjs tests/recommendationRefit.test.cjs`: 7 passed. 라벨 기본 95는 기존 문구와 같다. 70/80/95 범위 밖 문구, 선형 경고, 요청 본문에 수준.
 - `frontend-built`에서 `tsc`(noEmit) 통과, `vite build` 통과(4.05s).
 
@@ -44,9 +44,41 @@ push·병합·배포하지 않았다.
 | Local | 폭 112,977만원 | 144,609 | 252,377 | 예 | 70<80<95 | 예 |
 | Twin1 | 폭 116,352만원 | 151,343 | 279,829 | 예 | 70<80<95 | 예 |
 
+## 보충 v1
+
+계산 기본은 그대로다. 요청 필드를 비우면 엔진은 0.95로 계산하고 응답에 그 값을 채운다. 충돌한 부분은 AI 말버릇이다. 응답에 `interval_level`이 없으면 95라고 말하지 않는다.
+
+| 항목 | 결과 | 내용 |
+|---|---|---|
+| B1 범위 밖 문장 | 반영 | “모형의 가정이 맞다면 … 10건 중 약 2건은 범위 밖일 수 있습니다”. 70은 약 3건, 95는 20건 중 약 1건. “반드시 벗어난다”는 문장은 없다 |
+| B1 읽는 법 | 반영 | “수준은 모형의 이론적 포함 비율이며 실제 적중률을 보증하지 않는다”를 넣었다 |
+| B1 선형 경고 | 반영 | “예측범위가 실제 가격 변동성을 충분히 반영하지 못할 수 있습니다. 로그 모형도 함께 확인하세요.” log·loglog에는 없다. “가능성이 높습니다”, “사례 확인”은 뺐다 |
+| B1 선택 옆 고정 문장 | 반영 | “범위 수준을 바꿔도 … 범위의 폭만 달라집니다.”를 선택 바로 아래에 항상 표시 |
+| B1 라벨 | 반영 | 복합 화면은 “80% 평균 추정범위”, “80% 개별 예측범위”. 공용 함수를 인자 없이 부르면 “95% 개별 거래 예측범위” 그대로다. 토지·집합 화면 파일은 수정하지 않았다 |
+| B1 정규분포 곡선 | 반영 | 그리지 않았다 |
+| B2 수준 읽기 | 반영 | AI는 응답의 `interval_level`만 읽는다. 없거나 비면 70·80·95를 말하지 않고 “표시된 범위의 수준 정보를 확인할 수 없습니다”라고 한다. 범위 금액은 그대로 말한다 |
+| B2 평균·개별 | 반영 | 수준이 있으면 “N% 평균 추정범위”와 “N% 개별 예측범위”를 구분해 붙인다 |
+| B2 넓은 범위 | 반영 | “너무 넓다”에는 당사자 사정·입지 미세차·관리상태·거래 동기를 먼저 말하고, 그다음 수준을 낮춰도 정확도가 오르지 않는다고 한다 |
+| B2 제품 원칙 | 반영 | `product.py`에 “넓다고 나쁜 모형이 아니고, 좁다고 좋은 모형이 아니다. 폭과 실제 적중률을 함께 본다”를 넣었다 |
+| B2 경고 3줄 | 반영 | 외삽·선형 한계·평균 보정은 앞 3줄 경고와 따로 붙는다. 기존 시험을 유지했다 |
+| B3 적합·추천 불변 | 반영 | `test_level_does_not_change_fit_or_recommendation_inputs`. 같은 적합의 계수·R²·MAPE·CV-MAPE가 두 번 맞아 같고, 세 수준의 `y_hat`이 같다. `RegressionRunRequest`·`RegressionSelectionRequest`에는 `interval_level`이 없다 |
+| B3 폭·422·생략 | 반영 | 기존 시험 유지. 70<80<95, 생략은 명시 0.95와 같은 숫자, 그 외는 422 |
+| B3 다른 화면 회귀 | 반영 | 토지·집합상가·집합 예측과 IMP-002 `pool_refit` 시험 45 passed. 공용 라벨 기본 95 시험 통과 |
+| B3 문구 시험 | 반영 | 80 문장에 “모형의 가정이 맞다면”과 “10건 중 약 2건”. 선형만 완화된 경고. log·loglog는 그 경고 없음. 선택 옆 “폭만 달라집니다” |
+| B4 이분산·적중 보정 | 보류 | 구간 계산은 바꾸지 않는다. 기록만 |
+| B4 집합·토지 선택 | 보류 | 다음 IMP-004. 이번 선택기는 복합 예측만 |
+| B4 정규분포 도표 | 보류 | 가로 막대도 넣지 않았다 |
+
+보충 후 시험:
+
+- `test_built_predict_interval_level.py` `test_built_predict_duan.py` `test_built_interval_narrative.py`: 16 passed. 새 시험은 `test_level_does_not_change_fit_or_recommendation_inputs`, `test_missing_level_does_not_invent_a_number`, `test_wide_complaint_explains_variation_before_accuracy`, `test_level_80_is_conditional_and_95_is_not`.
+- `test_land_regression_integrity.py` `test_commercial_regression_integrity.py` `test_collective_prediction_integrity.py` `test_pool_refit_region_cap.py`: 45 passed.
+- `node --test tests/intervalLevel.test.cjs tests/recommendationRefit.test.cjs`: 7 passed. 문구 수정 후 `intervalLevel.test.cjs` 4 passed를 다시 확인했다.
+- `tsc --noEmit` 통과, `vite build` 통과(4.17s).
+
 ## 남은 위험
 
-- 로그인된 화면은 보지 못했다. **화면 눈검수 필요.** 선택 기본이 80인지, 수준을 바꾸면 숫자만 다시 계산되는지, 선형일 때만 고가 문장이 나오는지를 보면 된다.
-- 선형 모형의 상위 금액대 적중 부족은 문장으로만 알린다. 구간 계산은 그대로다.
-- 서버 기본은 95다. 복합 PredictPanel만 80을 보낸다. 그 외 호출이 필드를 비우면 예전 폭이다.
+- 로그인된 화면은 보지 못했다. **화면 눈검수 필요.** 선택 기본이 80인지, 선택 아래에 폭만 달라진다는 문장이 있는지, 80 라벨이 “가정이 맞다면 … 밖일 수 있습니다”인지, 선형일 때만 완화된 문장이 나오는지를 보면 된다.
+- 선형 모형의 금액대별 적중은 문장으로만 알린다. 한 사례를 모든 선형 모형의 성질로 말하지 않는다. 구간 계산은 그대로다.
+- 서버 계산 기본은 95다. 복합 PredictPanel만 80을 보낸다. 필드를 비운 호출은 예전 폭이고, 응답에는 0.95가 채워진다. AI는 그 응답 값을 말한다. 응답에 수준이 없으면 숫자를 만들지 않는다.
 - 공용 라벨의 인자 기본값은 95다. `explain`을 넘기는 호출은 복합 결과 카드뿐이다.

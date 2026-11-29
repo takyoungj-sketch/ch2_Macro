@@ -20,7 +20,7 @@ import { predictRegression } from "../api/client";
 import { conflictDetail, RERUN_REGRESSION_HINT } from "../utils/regressionConflict";
 import { isOnlyDetached } from "../utils/assetTypes";
 import { BUILT_PREDICTION_HELP } from "../utils/builtAnalysisHelp";
-import { DEFAULT_INTERVAL_LEVEL, INTERVAL_LEVEL_CHOICES, withIntervalLevel, type IntervalLevelChoice } from "../utils/intervalLevel";
+import { DEFAULT_INTERVAL_LEVEL, INTERVAL_LEVEL_CHOICES, INTERVAL_LEVEL_SCOPE_NOTE, withIntervalLevel, type IntervalLevelChoice } from "../utils/intervalLevel";
 import {
   assessmentForName,
   buildExtrapolationGuidance,
@@ -372,6 +372,7 @@ export default function PredictPanel({
           </button>
         </div>
       </div>
+      <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">{INTERVAL_LEVEL_SCOPE_NOTE}</p>
 
       <div className="flex flex-nowrap items-end gap-2 text-xs overflow-x-auto pb-0.5">
         {selected ? (

@@ -8,7 +8,13 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from app.built.regression import engine as eng
-from app.built.schemas import PoolRefit, RegressionPredictRequest, RegressionVariableSpec
+from app.built.schemas import (
+    PoolRefit,
+    RegressionPredictRequest,
+    RegressionRunRequest,
+    RegressionSelectionRequest,
+    RegressionVariableSpec,
+)
 from tests.test_built_predict_duan import _request, _scope_df
 
 
@@ -101,6 +107,34 @@ def test_pool_refit_uses_the_same_interval_level(patched_scope, monkeypatch):
     assert wide.interval_level == 0.95
     assert narrow.y_hat == pytest.approx(wide.y_hat)
     assert _width(narrow, "pi") < _width(wide, "pi")
+
+
+def test_level_does_not_change_fit_or_recommendation_inputs(patched_scope):
+    spec = RegressionVariableSpec(
+        gross_area=True, land_area=False, building_age=True,
+        road_width_dummy=False, zone_type_dummy=False, building_use_dummy=False,
+        structure_dummy=False, asset_type_dummy=False,
+    )
+    first = eng._fit_ols(patched_scope, spec, "sigungu", response_scale="log", with_cv=True)
+    second = eng._fit_ols(patched_scope, spec, "sigungu", response_scale="log", with_cv=True)
+    assert first.r_squared == pytest.approx(second.r_squared)
+    assert first.mape == pytest.approx(second.mape)
+    assert first.cv_mape == second.cv_mape
+    assert [(c.name, c.estimate) for c in first.coefficients] == [
+        (c.name, c.estimate) for c in second.coefficients
+    ]
+    hats = []
+    for level in (0.70, 0.80, 0.95):
+        out = eng.predict_regression(None, _request("log").model_copy(update={
+            "interval_level": level,
+            "expected_model_signature": first.analysis.model_signature,
+        }))
+        hats.append(out.y_hat)
+        assert out.interval_level == level
+    assert hats[0] == pytest.approx(hats[1])
+    assert hats[1] == pytest.approx(hats[2])
+    assert "interval_level" not in RegressionRunRequest.model_fields
+    assert "interval_level" not in RegressionSelectionRequest.model_fields
 
 
 def test_rejected_interval_level_is_422():

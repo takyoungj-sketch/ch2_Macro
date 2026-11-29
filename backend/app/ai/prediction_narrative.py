@@ -7,8 +7,8 @@ from typing import Any, Literal, Optional
 from app.ai.built_narrative import NarrativeResult, _dedupe, _section
 
 
-def interval_percent(level: Any) -> int:
-    """구간 수준. 없거나 알 수 없으면 구버전과 같이 95."""
+def interval_percent(level: Any) -> int | None:
+    """응답의 interval_level만 숫자로 읽는다. 없거나 알 수 없으면 수준을 말하지 않는다."""
     if isinstance(level, (int, float)) and not isinstance(level, bool):
         value = float(level)
         if abs(value - 0.70) < 1e-6:
@@ -17,15 +17,15 @@ def interval_percent(level: Any) -> int:
             return 80
         if abs(value - 0.95) < 1e-6:
             return 95
-    return 95
+    return None
 
 
 def _outside_phrase(percent: int) -> str:
     if percent == 70:
-        return "비슷한 거래 10건 중 약 3건은 범위 밖입니다."
+        return "10건 중 약 3건은 범위 밖일 수 있습니다"
     if percent == 80:
-        return "비슷한 거래 10건 중 약 2건은 범위 밖입니다."
-    return "비슷한 거래 20건 중 약 1건은 범위 밖입니다."
+        return "10건 중 약 2건은 범위 밖일 수 있습니다"
+    return "20건 중 약 1건은 범위 밖일 수 있습니다"
 
 
 def _fmt_won(v: Optional[float]) -> str:
@@ -78,15 +78,27 @@ def build_prediction_narrative(
 
     percent = interval_percent(diagnostics.get("interval_level"))
     insight: list[str] = []
-    insight.append(
-        f"- 이번 개별 거래 예측범위는 **{percent}%** 입니다. {_outside_phrase(percent)} "
-        "수준을 낮추면 범위가 좁아 보이지만 범위 밖 거래가 늘어나며, 그 변경은 안전 장치가 아닙니다."
-    )
+    if percent is None:
+        insight.append(
+            "- 표시된 범위의 수준 정보를 확인할 수 없습니다. "
+            "범위의 금액은 화면에 있는 값을 그대로 말합니다."
+        )
+    else:
+        insight.append(
+            f"- **{percent}% 평균 추정범위**는 이 조건 거래들의 평균 가격 수준입니다. "
+            f"**{percent}% 개별 예측범위**는 거래 한 건의 가격대입니다. "
+            f"모형의 가정이 맞다면, 비슷한 거래를 반복해서 예측할 때 약 {percent}%는 "
+            f"개별 예측범위 안에 들어옵니다({_outside_phrase(percent)}). "
+            "이 수준은 모형의 이론적 포함 비율이며 실제 적중률을 보증하지 않습니다."
+        )
     if rel_width is not None:
         if rel_width >= 80:
+            label = f"{percent}% " if percent is not None else ""
             insight.append(
-                f"- **{percent}% 개별 거래 예측범위(PI)** 가 넓습니다(약 ±{rel_width/2:.0f}%). "
-                "표본·변수 불확실성이 크거나 입력값이 scope 밖일 수 있습니다."
+                f"- **{label}개별 예측범위(PI)** 가 넓습니다(약 ±{rel_width/2:.0f}%). "
+                "같은 조건에서도 거래 당사자 사정, 입지 미세차, 관리상태, 거래 동기로 가격이 달라질 수 있습니다. "
+                "구간이 넓다고 나쁜 모형은 아닙니다. "
+                "수준을 낮춰도 추정값과 모형 정확도는 오르지 않습니다."
             )
         elif rel_width >= 40:
             insight.append(
@@ -117,11 +129,17 @@ def build_prediction_narrative(
         elif a < 0.4:
             insight.append("- 회귀 **설명력이 낮아**, 추정 범위가 넓어질 수 있습니다.")
 
+    if percent is None:
+        pi_name = "개별 예측범위"
+        ci_name = "평균 추정범위"
+    else:
+        pi_name = f"{percent}% 개별 예측범위"
+        ci_name = f"{percent}% 평균 추정범위"
     reasons = [
         f"scope **{scope_label}** · OLS 적합 후 입력값으로 산출한 **통계적 추정**입니다.",
         f"통계적 추정값 **{_fmt_won(float(y_hat))}만원**, "
-        f"개별 거래 예측범위 **{_fmt_won(float(pi_lo) if pi_lo else None)}~{_fmt_won(float(pi_hi) if pi_hi else None)}만원**.",
-        f"평균 추정범위 **{_fmt_won(float(ci_lo) if ci_lo else None)}~{_fmt_won(float(ci_hi) if ci_hi else None)}만원**.",
+        f"{pi_name} **{_fmt_won(float(pi_lo) if pi_lo else None)}~{_fmt_won(float(pi_hi) if pi_hi else None)}만원**.",
+        f"{ci_name} **{_fmt_won(float(ci_lo) if ci_lo else None)}~{_fmt_won(float(ci_hi) if ci_hi else None)}만원**.",
     ]
     for w in warnings[:3]:
         reasons.append(f"⚠ {w}")
@@ -131,17 +149,24 @@ def build_prediction_narrative(
         reasons.append("입력이 학습 범위를 벗어난 외삽입니다. 이 경우 범위의 신뢰도가 떨어집니다.")
     if diagnostics.get("response_scale") == "linear":
         reasons.append(
-            "선형 모형은 금액이 높은 물건에서 범위가 부족해 실제 거래가 범위 밖에 나올 가능성이 높습니다. "
-            "로그 모형을 함께 보세요."
+            "선형 모형은 금액이 높은 물건에서 예측범위가 실제 가격 변동성을 충분히 반영하지 못할 수 있습니다. "
+            "로그 모형도 함께 확인하세요."
         )
     if diagnostics.get("duan_factor") is not None:
         reasons.append("log 모형은 평균 보정 때문에 추정값이 예측범위의 가운데가 아닐 수 있습니다.")
 
-    if "신뢰" in message or "pi" in message.lower() or "구간" in message or "범위" in message:
+    if "넓" in message:
         reasons.insert(
             1,
-            "범위가 넓으면 '비슷한 조건 거래도 금액 편차가 크다'는 뜻일 수 있으며, "
-            "n이 작거나 모형 설명력이 낮을 때 흔합니다.",
+            "같은 물리적 조건의 부동산도 거래 당사자 사정, 입지 미세차, 관리상태, 거래 동기로 가격이 달라집니다. "
+            "예측범위에는 이 설명되지 않는 변동이 담깁니다. 구간이 넓다고 나쁜 모형이 아니고, 좁다고 좋은 모형도 아닙니다. "
+            "수준을 낮추면 범위가 좁아 보이지만 추정값과 모형 정확도는 오르지 않습니다. 폭과 실제 적중률을 함께 보세요.",
+        )
+    elif "신뢰" in message or "pi" in message.lower() or "구간" in message or "범위" in message:
+        reasons.insert(
+            1,
+            "범위가 넓으면 비슷한 조건의 거래도 금액 편차가 클 수 있습니다. "
+            "수준을 낮추는 것은 정확도를 올리는 일이 아닙니다.",
         )
 
     caveat = (
