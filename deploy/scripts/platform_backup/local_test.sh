@@ -1376,9 +1376,8 @@ if [ "$1" = s3api ] && [ "$2" = head-object ]; then
     echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2
     exit 254
   fi
-  if [ "$query" -eq 1 ]; then
-    wc -c < "$store/$key" | tr -d ' '
-  fi
+  bytes=$(wc -c < "$store/$key" | tr -d ' ')
+  printf '{"ContentLength": %s}\n' "$bytes"
   exit 0
 fi
 if [ "$1" = s3 ] && [ "$2" = cp ]; then
@@ -1418,6 +1417,34 @@ if [ "$empty_ec" -ne 0 ] || ! grep -q "MANUAL_OK " "$CASE_LOG"; then
   FAILS=$((FAILS + 1))
 else
   assert_watch_dead s3-empty
+fi
+
+new_case s3-no-keycount
+CASE_SINK_MODE=aws
+CASE_AWS_STUB=1
+cat > "$ROOT/bin/aws" <<'EOF'
+#!/bin/bash
+if [[ "$*" == *list-objects-v2* ]]; then
+  printf '%s\n' '{"Prefix":"x"}'
+  exit 0
+fi
+echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2
+exit 254
+EOF
+chmod 700 "$ROOT/bin/aws"
+set +e
+run_backup
+nokey_ec=$?
+set -e
+rm -f -- "$ROOT/bin/aws"
+unset CASE_SINK_MODE CASE_AWS_STUB
+if [ "$nokey_ec" -eq 0 ] || ! grep -q "BACKUP_FAIL reason=s3" "$CASE_LOG"; then
+  note "FAIL s3-no-keycount"
+  sed -n '1,20p' "$CASE_LOG" >&2 || true
+  FAILS=$((FAILS + 1))
+else
+  note "PASS s3-no-keycount"
+  PASS=$((PASS + 1))
 fi
 
 if [ ! -f "$SENTINEL/keep" ] || [ "$ROOT" = "$SENTINEL" ]; then
