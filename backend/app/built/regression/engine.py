@@ -2050,6 +2050,20 @@ def _with_recommendation_missing_policy(req: RegressionRunRequest) -> Regression
     return req.model_copy(update={"categorical_missing": "keep_unknown"})
 
 
+# 선택 지역 10곳(MAX_BUILT_ANALYSIS_UNITS)과 Twin 상위 5곳(STRUCTURE_TOP_K)을 합친
+# 정상 풀은 15곳이다. 관측된 Twin1 풀은 10곳이다. 그 두 배인 30곳까지 허용한다.
+MAX_POOL_REFIT_REGION_CODES = 30
+
+
+def pool_refit_region_codes(codes: list[str]) -> tuple[str, ...]:
+    unique = tuple(dict.fromkeys(codes))
+    if len(unique) > MAX_POOL_REFIT_REGION_CODES:
+        raise ValueError(
+            f"통합회귀 지역은 {MAX_POOL_REFIT_REGION_CODES}곳까지 다시 적합할 수 있습니다. 모형 탐색을 다시 실행하세요."
+        )
+    return unique
+
+
 def _prepare_pool_refit(conn, req: RegressionRunRequest, refit: PoolRefit):
     from app.built.regression.price_index import TimeAdjuster, last_complete_year
     from app.built.regression.selection.context import SelectionContext
@@ -2057,7 +2071,7 @@ def _prepare_pool_refit(conn, req: RegressionRunRequest, refit: PoolRefit):
     from app.built.schemas import RegressionSelectionRequest
 
     code_length = 8 if refit.admin_level == "eupmyeondong" else 10
-    codes = tuple(dict.fromkeys(req.region_codes))
+    codes = pool_refit_region_codes(list(req.region_codes))
     if (
         not codes or not req.sample_lock_blocks
         or any(not code.isascii() or not code.isdigit() or len(code) != code_length for code in codes)
