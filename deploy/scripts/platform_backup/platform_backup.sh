@@ -1177,32 +1177,6 @@ json_tool() {
   fi
 }
 
-json_list_state() {
-  local py
-  py=$(json_tool)
-  if [ -z "$py" ]; then
-    printf '%s\n' fail
-    return 0
-  fi
-  "$py" -c 'import json,sys
-try:
-    data=json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    print("fail")
-    raise SystemExit(0)
-contents=data.get("Contents") if isinstance(data, dict) else None
-count=data.get("KeyCount") if isinstance(data, dict) else None
-if not isinstance(data, dict) or not isinstance(count, int):
-    print("fail")
-elif count == 0 and not contents:
-    print("absent")
-elif count > 0 or contents:
-    print("taken")
-else:
-    print("fail")
-' "$1"
-}
-
 json_content_length() {
   local py
   py=$(json_tool)
@@ -1217,24 +1191,26 @@ print(size)
 }
 
 set_id_taken() {
-  local id="$1" ec=0 state=""
+  local id="$1" ec=0 count=""
   [ -e "${SERVER_SET_ROOT}/${id}" ] && return 0
   if sink_is_local; then
     [ -e "$SINK_DIR/$S3_PREFIX/$id" ] && return 0
     return 1
   fi
   set +e
-  run_group aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "${S3_PREFIX}/${id}/" --region "$REGION" --output json > "$RUN_DIR/s3.ls" 2>"$RUN_DIR/s3.err"
+  run_group aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "${S3_PREFIX}/${id}/" --region "$REGION" --output json --query 'length(Contents || `[]`)' > "$RUN_DIR/s3.ls" 2>"$RUN_DIR/s3.err"
   ec=$?
   if [ "$ec" -ne 0 ]; then
     return 2
   fi
-  state=$(json_list_state "$RUN_DIR/s3.ls")
-  case "$state" in
-    taken) return 0 ;;
-    absent) return 1 ;;
-    *) return 2 ;;
+  count=$(tr -d '[:space:]' < "$RUN_DIR/s3.ls")
+  case "$count" in
+    ''|*[!0-9]*) return 2 ;;
   esac
+  if [ "$count" -eq 0 ]; then
+    return 1
+  fi
+  return 0
 }
 
 choose_set_id() {
