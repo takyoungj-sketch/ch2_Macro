@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+if [ "${CH2_ALLOW_SERVER_DEPLOY:-}" != 1 ]; then
+  echo "거부: CH2_ALLOW_SERVER_DEPLOY=1 이 없으면 실행하지 않는다." >&2
+  exit 2
+fi
 # CH2 DATA hub — static files to /var/www/ch2data-hub + nginx site enable
 # Usage: sudo bash /opt/ch2_Macro/deploy/scripts/deploy-hub.sh
 set -euo pipefail
