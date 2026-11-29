@@ -1,4 +1,4 @@
-import { getGlossaryEntry, getStatsLearnUrl } from "@ch2/stats-glossary";
+import { getGlossaryEntry, getStatsLearnUrl, INTERVAL_LEVEL_RANGE_NOTE, predictionIntervalHelp } from "@ch2/stats-glossary";
 import type { AnalysisExplain } from "../types";
 import AnalysisHelpPanel from "./AnalysisHelpPanel";
 import BuiltHelpContent from "./BuiltHelpContent";
@@ -15,15 +15,18 @@ const COPY: Record<string, { title: string; summary: string; points: string[]; n
   f_p_value: { title: "모형 전체의 F 검정", summary: "설명변수를 함께 고려한 모형의 통계적 연관성을 확인하는 검정입니다.", points: ["일반적으로 절편을 제외한 설명변수의 계수가 모두 0이라는 가정을 검정합니다."], notes: ["유의한 결과가 개별 거래의 예측 정확도나 모든 변수의 유의성을 보장하지는 않습니다."] },
   vif: { title: "다중공선성 VIF", summary: "설명변수끼리 정보가 얼마나 겹치는지 살펴보는 지표입니다.", points: ["값이 크면 해당 변수의 계수 크기나 부호가 불안정할 수 있습니다.", "이 화면에서 제공하는 변수별 값과 실제 포함 변수를 함께 확인해 주세요."], notes: ["참고 기준을 넘었다는 이유만으로 변수를 자동으로 제외하거나 모형이 틀렸다고 판단하지 마세요."] },
   confidence_interval: { title: "평균 추정범위", summary: "입력한 조건에서 평균적인 금액 수준에 대한 불확실성을 나타내는 범위입니다. 복합 예측 화면은 70%·80%·95% 중 고른 수준을 라벨에 표시합니다.", points: ["개별 거래마다 생기는 변동은 포함하지 않습니다. 개별 거래 예측범위와 구분해 주세요."], notes: ["개별 부동산의 적정가격 범위나 실제 거래금액의 보장 범위가 아닙니다."] },
-  prediction_interval: { title: "개별 예측범위", summary: "입력한 조건에서 개별 거래의 변동까지 고려한 통계적 범위입니다. 라벨의 수준은 모형의 이론적 포함 비율이며 실제 적중률을 보증하지 않습니다.", points: ["평균 추정범위보다 넓을 수 있습니다. 모형의 가정이 맞다면 약 80%는 범위 안에 들어오고, 10건 중 약 2건은 범위 밖일 수 있습니다.", "수준을 낮추면 범위가 좁아 보이지만 추정값과 모형 정확도는 바뀌지 않습니다."], notes: ["모형의 가정에 따른 범위입니다. 실제 거래금액이 반드시 포함되는 것은 아니며 감정평가 구간도 아닙니다."] },
+  prediction_interval: { title: "개별 예측범위", summary: "입력한 조건에서 개별 거래의 변동까지 고려한 통계적 범위입니다. 라벨의 수준은 모형의 이론적 포함 비율이며 실제 적중률을 보증하지 않습니다.", points: [`평균 추정범위보다 넓을 수 있습니다. ${INTERVAL_LEVEL_RANGE_NOTE}`, "수준을 낮추면 범위가 좁아 보이지만 추정값과 모형 정확도는 바뀌지 않습니다."], notes: ["모형의 가정에 따른 범위입니다. 실제 거래금액이 반드시 포함되는 것은 아니며 감정평가 구간도 아닙니다."] },
   aic: { title: "AIC", summary: "모형의 적합도와 변수 수를 함께 고려하는 비교 기준입니다.", points: ["비교 가능한 후보 사이에서는 값이 낮은 모형을 선호합니다."], notes: ["표본과 종속변수 척도 등 비교 조건을 먼저 확인해 주세요. 절대값을 정확도 점수로 읽지 마세요."] },
   bic: { title: "BIC", summary: "적합도와 변수 수를 함께 고려하며, 표본 수에 따라 복잡한 모형에 더 큰 부담을 주는 비교 기준입니다.", points: ["비교 가능한 후보 사이에서는 값이 낮은 모형을 선호합니다. AIC보다 단순한 모형을 선호하는 경향이 있습니다."], notes: ["표본과 척도가 다른 후보는 수치만으로 비교하지 마세요."] },
 };
 
-export function StatsGlossaryHelp({ termId, className, size = "sm" }: { termId: string; className?: string; size?: "sm" | "xs" }) {
+export function StatsGlossaryHelp({ termId, className, size = "sm", level }: { termId: string; className?: string; size?: "sm" | "xs"; level?: number }) {
   const entry = getGlossaryEntry(termId);
   if (!entry) return null;
-  const copy = COPY[termId];
+  const selected = termId === "prediction_interval" && typeof level === "number" ? predictionIntervalHelp(level) : null;
+  const copy = selected
+    ? { title: "개별 예측범위", summary: selected.summary, points: [...selected.points], notes: COPY.prediction_interval.notes }
+    : COPY[termId];
   const explain: AnalysisExplain = {
     spec_id: `built.glossary.${termId}`, spec_version: "1", title: copy?.title ?? entry.title,
     summary: copy?.summary ?? entry.definition, interpretation: copy?.points ?? entry.interpretation,

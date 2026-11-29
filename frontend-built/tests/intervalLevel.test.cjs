@@ -51,6 +51,37 @@ test("선형 모형만 완화된 경고를 붙이고 선택 옆 고정 문장이
   assert.match(panel, /INTERVAL_LEVEL_SCOPE_NOTE/);
 });
 
+test("팝오버는 고른 수준만 말하고 정적 도움말은 세 수준을 같이 말한다", () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const body = (value) => {
+    const help = copy.predictionIntervalHelp(value);
+    return renderToStaticMarkup(React.createElement("div", null, `${help.summary} ${help.points.join(" ")}`));
+  };
+  const at70 = body(0.7);
+  const at80 = body(0.8);
+  const at95 = body(0.95);
+  assert.match(at70, /모형의 가정이 맞다면/);
+  assert.match(at70, /10건 중 약 3건은 범위 밖일 수 있습니다/);
+  assert.doesNotMatch(at70, /약 2건|20건 중 약 1건/);
+  assert.match(at80, /10건 중 약 2건은 범위 밖일 수 있습니다/);
+  assert.doesNotMatch(at80, /약 3건|20건 중 약 1건/);
+  assert.match(at95, /20건 중 약 1건은 범위 밖일 수 있습니다/);
+  assert.doesNotMatch(at95, /약 2건|약 3건/);
+  assert.notEqual(at70, at80);
+  assert.notEqual(at80, at95);
+  const note = copy.INTERVAL_LEVEL_RANGE_NOTE;
+  assert.match(note, /70%면 약 3건, 80%면 약 2건, 95%면 20건 중 약 1건/);
+  assert.match(note, /모형의 가정이 맞다면/);
+  const result = fs.readFileSync(path.resolve(__dirname, "../src/components/BasicPredictionResult.tsx"), "utf8");
+  assert.match(result, /termId="prediction_interval" level=\{intervalLevel\}/);
+  for (const file of ["src/utils/builtAnalysisHelp.ts", "src/utils/builtHelpPresentation.ts", "src/components/StatsGlossaryHelp.tsx"]) {
+    const text = fs.readFileSync(path.resolve(__dirname, "..", file), "utf8");
+    assert.match(text, /INTERVAL_LEVEL_RANGE_NOTE/);
+    assert.doesNotMatch(text, /약 80%는/);
+  }
+});
+
 test("예측 요청 본문에 화면이 고른 수준을 넣는다", () => {
   const body = level.withIntervalLevel({ admin_level: "eupmyeondong", gross_area: 100 }, 0.8);
   assert.equal(body.interval_level, 0.8);
