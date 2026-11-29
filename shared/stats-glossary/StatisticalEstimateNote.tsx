@@ -1,6 +1,14 @@
 // @ts-nocheck — shared 패키지: 각 frontend node_modules 기준으로 tsc 경로가 달라짐
 import type { ReactNode } from "react";
-import { ESTIMATE_COPY, individualRangeHint, individualRangeLabel, type EstimateRangeSubject } from "./statisticalEstimateCopy";
+import {
+  ESTIMATE_COPY,
+  individualRangeExplain,
+  individualRangeHint,
+  individualRangeLabel,
+  meanRangeExplain,
+  meanRangeLabel,
+  type EstimateRangeSubject,
+} from "./statisticalEstimateCopy";
 
 type DisclaimerProps = {
   compact?: boolean;
@@ -28,6 +36,10 @@ type RangeRowProps = {
   subject?: EstimateRangeSubject;
   children: ReactNode;
   compact?: boolean;
+  /** 기본 95. 복합 화면만 현재 선택 수준을 넘긴다. */
+  level?: number;
+  /** 참이면 수준과 범위 밖 비율을 라벨에 붙인다. 토지·집합은 끄고 둔다. */
+  explain?: boolean;
 };
 
 export function StatisticalEstimateRangeRow({
@@ -35,17 +47,23 @@ export function StatisticalEstimateRangeRow({
   subject = "거래",
   children,
   compact = false,
+  level = 0.95,
+  explain = false,
 }: RangeRowProps) {
-  const label = kind === "mean" ? ESTIMATE_COPY.meanRangeLabel : individualRangeLabel(subject);
-  const hint = kind === "mean" ? ESTIMATE_COPY.meanRangeHint : individualRangeHint(subject);
+  const label = explain
+    ? (kind === "mean" ? meanRangeExplain(level) : individualRangeExplain(subject, level))
+    : (kind === "mean" ? meanRangeLabel(level) : individualRangeLabel(subject, level));
+  const hint = explain ? null : (kind === "mean" ? ESTIMATE_COPY.meanRangeHint : individualRangeHint(subject));
   return (
     <div className={kind === "individual" ? "text-slate-500 dark:text-slate-400" : undefined}>
       <div>
         <span className="font-medium">{label}</span> {children}
       </div>
-      <p className={compact ? "text-[10px] text-slate-400 mt-0.5" : "text-[10px] text-slate-400 mt-0.5"}>
-        {hint}
-      </p>
+      {hint && (
+        <p className={compact ? "text-[10px] text-slate-400 mt-0.5" : "text-[10px] text-slate-400 mt-0.5"}>
+          {hint}
+        </p>
+      )}
     </div>
   );
 }
