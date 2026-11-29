@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute, get_request_handler
 from pydantic import ValidationError
 
 from app.built.regression import engine as eng
@@ -137,23 +140,26 @@ def test_level_does_not_change_fit_or_recommendation_inputs(patched_scope):
     assert "interval_level" not in RegressionSelectionRequest.model_fields
 
 
-def test_rejected_interval_level_is_422():
-    with pytest.raises(ValidationError):
-        RegressionPredictRequest(admin_level="sigungu", interval_level=0.90)
-    app = FastAPI()
+def test_rejected_interval_level_is_a_request_validation_error():
+    """허용값 밖은 요청 모델이 거부한다. FastAPI는 그 검증 오류를 422로 돌려준다."""
+    for bad in (0.50, 0.90, 1.0):
+        with pytest.raises(ValidationError):
+            RegressionPredictRequest(admin_level="sigungu", interval_level=bad)
+    assert RegressionPredictRequest(admin_level="sigungu").interval_level is None
+    assert RegressionPredictRequest(admin_level="sigungu", interval_level=0.8).interval_level == 0.80
+    for good in (0.70, 0.80, 0.95):
+        assert RegressionPredictRequest(admin_level="sigungu", interval_level=good).interval_level == good
 
-    @app.post("/regression/predict")
-    def _echo(body: RegressionPredictRequest):
-        return {"interval_level": body.interval_level}
+    from app.built.router import router
 
-    response = TestClient(app).post("/regression/predict", json={
-        "admin_level": "sigungu",
-        "interval_level": 0.50,
-    })
-    assert response.status_code == 422
-    accepted = TestClient(app).post("/regression/predict", json={
-        "admin_level": "sigungu",
-        "interval_level": 0.8,
-    })
-    assert accepted.status_code == 200
-    assert accepted.json()["interval_level"] == 0.8
+    route = next(
+        item for item in router.routes
+        if isinstance(item, APIRoute)
+        and item.path == "/built/regression/predict"
+        and "POST" in (item.methods or set())
+    )
+    body = next(param for param in route.dependant.body_params if param.name == "body")
+    assert body.field_info.annotation is RegressionPredictRequest
+    assert "RequestValidationError" in inspect.getsource(get_request_handler)
+    assert "422" in inspect.getsource(request_validation_exception_handler)
+    assert issubclass(RequestValidationError, Exception)

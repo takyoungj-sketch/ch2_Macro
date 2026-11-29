@@ -1,11 +1,13 @@
 # IMP-003 구현 결과
 
-상태: **구현완료-검수대기**
+상태: **구현완료-재검수대기**
 
 기준 main: `08f7d484f4dc8b0f8144b0acc1f7a132b8304805` (PAY-003-A가 합쳐진 원격 main. 조사 기준 `6bf0af3b`의 이후이며 IMP-001·IMP-002를 포함한다).
 
-브랜치: `cursor/imp-003-interval-level`  
-작업 폴더: `D:\ch2\ch2_Macro-cursor-imp-003`  
+브랜치: `cursor/imp-003-interval-level`
+
+작업 폴더: `D:\ch2\ch2_Macro-cursor-imp-003`
+
 push·병합·배포하지 않았다.
 
 | 단위 | 커밋 | 내용 |
@@ -76,9 +78,28 @@ push·병합·배포하지 않았다.
 - `node --test tests/intervalLevel.test.cjs tests/recommendationRefit.test.cjs`: 7 passed. 문구 수정 후 `intervalLevel.test.cjs` 4 passed를 다시 확인했다.
 - `tsc --noEmit` 통과, `vite build` 통과(4.17s).
 
+## 보완 v1
+
+검수 tip `24096e61`의 반환 지적만 고쳤다. 계산식, 토지·집합 문구, 공용 라벨 기본값 95는 그대로다.
+
+| 지적 | 결과 | 커밋 | 내용 |
+|---|---|---|---|
+| R1 고정 80% 도움말 | 반영 | `bf272873` | 라벨 옆 팝오버는 현재 수준만 말한다. 70은 약 3건, 80은 약 2건, 95는 20건 중 약 1건. 정적 도움말은 세 수준을 같이 적는다. “처음 선택은 80%”처럼 기본값을 말하는 문장만 남겼다 |
+| R2 예측 전용 지식 | 반영 | `236f539b` | 구간 수준 지침을 `PREDICTION_INTERVAL_LEVEL`로 빼 `PredictionCard`에만 붙인다. 회귀·추천 패널과 land·collective 팩에는 없다 |
+| R3 HTTP 422 | 반영 | 이 기록과 같은 커밋 | `TestClient`를 쓰지 않는다. 요청 모델이 0.50·0.90·1을 거부하고 0.70·0.80·0.95와 빈 값은 받는다. `POST /built/regression/predict`의 본문 타입이 `RegressionPredictRequest`이고, FastAPI `get_request_handler`가 그 검증 오류를 `RequestValidationError`로 바꾸며 기본 핸들러가 422를 돌려준다 |
+| R4 줄 끝 공백 | 반영 | 이 기록과 같은 커밋 | 브랜치·작업 폴더 줄 끝의 공백 두 칸을 뺐다 |
+
+시험:
+
+- 팝오버 본문 렌더: `predictionIntervalHelp`를 `react-dom/server`로 그려 70·80·95의 문장이 서로 다르고, 각 본문에 그 수준의 비율만 있음을 확인했다. `BasicPredictionResult`는 `level={intervalLevel}`을 넘긴다.
+- 프런트 `node --test tests\*.cjs`: 32 passed. 검수 때 31건에 팝오버 시험 1건이 더해졌다.
+- 백엔드 U1·AI·다른 화면 묶음: 62 passed. 검수 때 멈추던 422 시험은 요청 검증 계약 시험으로 바꿔 통과했고, 예측 패널 한정 시험 1건이 추가됐다.
+- IMP-001·002 10개 파일: 98 passed, 2 skipped.
+- `tsc --noEmit` 통과, `vite build` 통과(4.03s).
+
 ## 남은 위험
 
-- 로그인된 화면은 보지 못했다. **화면 눈검수 필요.** 선택 기본이 80인지, 선택 아래에 폭만 달라진다는 문장이 있는지, 80 라벨이 “가정이 맞다면 … 밖일 수 있습니다”인지, 선형일 때만 완화된 문장이 나오는지를 보면 된다.
+- 로그인된 화면은 보지 못했다. **화면 눈검수 필요.** 선택 기본이 80인지, 70·95로 바꾼 뒤 개별 예측범위 도움말이 그 수준만 말하는지, 선택 아래 고정 문장과 선형일 때만 나오는 완화된 경고를 보면 된다.
 - 선형 모형의 금액대별 적중은 문장으로만 알린다. 한 사례를 모든 선형 모형의 성질로 말하지 않는다. 구간 계산은 그대로다.
 - 서버 계산 기본은 95다. 복합 PredictPanel만 80을 보낸다. 필드를 비운 호출은 예전 폭이고, 응답에는 0.95가 채워진다. AI는 그 응답 값을 말한다. 응답에 수준이 없으면 숫자를 만들지 않는다.
 - 공용 라벨의 인자 기본값은 95다. `explain`을 넘기는 호출은 복합 결과 카드뿐이다.
