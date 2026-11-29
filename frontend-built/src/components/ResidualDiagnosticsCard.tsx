@@ -5,6 +5,7 @@ import DraggableModalShell from "./DraggableModalShell";
 import AnalysisHelpPanel from "./AnalysisHelpPanel";
 import { BUILT_RESIDUAL_HELP } from "../utils/builtAnalysisHelp";
 import { formatAssetTypeLabel, formatCoefName, fmtNum } from "../utils/regressionFormat";
+import { residualScatterModel } from "../utils/residualScatter";
 
 function groupLabel(set: ResidualGroupSet, label: string) {
   return set.key === "asset_type" ? formatAssetTypeLabel(label) : label;
@@ -24,75 +25,76 @@ function fmtMoney(v?: number | null) {
 
 /** 잔차 대 예측금액. 0선을 기준으로 위아래 쏠림과 금액대별 폭을 본다. */
 function ResidualScatter({ points }: { points: { x: number; y: number }[] }) {
-  if (points.length < 5) return null;
-  const w = 460;
-  const h = 110;
-  const left = 44;
-  const right = w - 16;
-  const top = 14;
-  const bottom = h - 30;
-  const xs = points.map((p) => p.x);
-  // 오차%는 −400%까지 벌어질 수 있어 그대로 그리면 0선 부근이 짜부라진다. 표시 범위를
-  // 분위로 자르고 잘린 점은 경계에 붙여 «바깥에 있다»는 사실만 남긴다.
-  const ys = points.map((p) => p.y).sort((a, b) => a - b);
-  const q = (r: number) => ys[Math.min(ys.length - 1, Math.max(0, Math.floor(ys.length * r)))];
-  const bound = Math.max(10, Math.min(120, Math.max(Math.abs(q(0.02)), Math.abs(q(0.98)))));
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const spanX = maxX - minX || 1;
-  const sx = (x: number) => left + ((x - minX) / spanX) * (right - left);
-  const sy = (y: number) => {
-    const c = Math.max(-bound, Math.min(bound, y));
-    return (top + bottom) / 2 - (c / bound) * (bottom - top) / 2;
-  };
-  const tickStep = bound >= 100 ? 100 : bound >= 50 ? 50 : bound >= 20 ? 20 : 10;
-  const yTicks = [-tickStep, 0, tickStep];
-  const xTicks = Array.from({ length: 5 }, (_, index) => minX + (maxX - minX) * index / 4);
-  const clippedCount = points.filter(p => Math.abs(p.y) > bound).length;
+  const model = residualScatterModel(points);
+  if (!model) return null;
+  const { bound, clippedCount, yTicks, xTicks, marks, heightPx, fontPx, pointPx, clippedPointPx } = model;
   return (
-    <div className="space-y-1">
-    <p className="text-[11px] font-normal text-slate-500 dark:text-slate-400">오차율(%)</p>
-    <svg
-      viewBox={`0 0 ${w} ${h}`}
-      className="w-full rounded border border-slate-200 bg-slate-50 dark:border-slate-600 dark:bg-slate-950/90"
-      role="img"
-      aria-label="예측금액 대비 오차율 산점도"
-    >
-      <line
-        x1={left}
-        y1={sy(0)}
-        x2={right}
-        y2={sy(0)}
-        stroke="currentColor"
-        className="text-slate-400 dark:text-slate-500"
-        strokeWidth={1}
-      />
-      {yTicks.map(value => <g key={value}>
-        {value !== 0 && <line x1={left} x2={right} y1={sy(value)} y2={sy(value)} stroke="currentColor" strokeDasharray="2 3" className="text-slate-300 dark:text-slate-700" strokeWidth={0.5} />}
-        <text x={left - 5} y={sy(value) + 3} textAnchor="end" style={{ fontSize: 9 }} className="fill-slate-500 dark:fill-slate-400">{value > 0 ? "+" : ""}{value}%</text>
-      </g>)}
-      {points.map((p, i) => {
-        const clipped = Math.abs(p.y) > bound;
-        return (
-          <circle
-            key={i}
-            cx={sx(p.x)}
-            cy={sy(p.y)}
-            r={clipped ? 1.6 : 2.2}
+    <div className="space-y-1" data-residual-amount-scatter>
+    <p className="font-normal text-slate-500 dark:text-slate-400" style={{ fontSize: fontPx }}>오차율(%)</p>
+    <div className="flex w-full gap-1" style={{ height: heightPx, maxHeight: heightPx }}>
+      <div className="relative w-12 shrink-0 text-slate-500 dark:text-slate-400" style={{ fontSize: fontPx }}>
+        {yTicks.map((value) => (
+          <span
+            key={value}
+            className="absolute right-0 -translate-y-1/2 whitespace-nowrap"
+            style={{ top: `${50 - (value / bound) * 50}%` }}
+          >
+            {value > 0 ? "+" : ""}{value}%
+          </span>
+        ))}
+      </div>
+      <div
+        className="relative min-w-0 flex-1 overflow-hidden rounded border border-slate-200 bg-slate-50 dark:border-slate-600 dark:bg-slate-950/90"
+        role="img"
+        aria-label="예측금액 대비 오차율 산점도"
+      >
+        {yTicks.map((value) => (
+          <span
+            key={value}
             className={clsx(
-              clipped
-                ? "fill-rose-500/70 dark:fill-rose-400/80"
-                : "fill-slate-500/60 dark:fill-sky-400/75",
+              "absolute left-0 right-0 border-t",
+              value === 0
+                ? "border-solid border-slate-400 dark:border-slate-500"
+                : "border-dashed border-slate-300 dark:border-slate-700",
             )}
-          ><title>{`예측금액 ${fmtMoney(p.x)}원 · 오차율 ${signed(p.y)}%`}</title></circle>
-        );
-      })}
-      {xTicks.map((value, index) => <g key={index}>
-        <line x1={sx(value)} x2={sx(value)} y1={bottom + 2} y2={bottom + 5} stroke="currentColor" className="text-slate-400" strokeWidth={0.5} />
-        <text x={sx(value)} y={bottom + 17} textAnchor="middle" style={{ fontSize: 9 }} className="fill-slate-500 dark:fill-slate-400">{fmtMoney(value)}</text>
-      </g>)}
-    </svg>
-    <p className="text-center text-[11px] font-normal text-slate-500 dark:text-slate-400">예측금액</p>
+            style={{ top: `${50 - (value / bound) * 50}%` }}
+          />
+        ))}
+        {marks.map((mark, index) => (
+          <span
+            key={index}
+            className={clsx(
+              "absolute -translate-x-1/2 -translate-y-1/2 rounded-full",
+              mark.clipped
+                ? "bg-rose-500/70 dark:bg-rose-400/80"
+                : "bg-slate-500/60 dark:bg-sky-400/75",
+            )}
+            style={{
+              left: `${mark.leftPct}%`,
+              top: `${mark.topPct}%`,
+              width: mark.clipped ? clippedPointPx : pointPx,
+              height: mark.clipped ? clippedPointPx : pointPx,
+            }}
+            title={`예측금액 ${fmtMoney(mark.x)}원 · 오차율 ${signed(mark.y)}%`}
+          />
+        ))}
+      </div>
+    </div>
+    <div className="relative ml-12 h-4 text-slate-500 dark:text-slate-400" style={{ fontSize: fontPx }}>
+      {xTicks.map((value, index) => (
+        <span
+          key={index}
+          className="absolute top-0 whitespace-nowrap"
+          style={{
+            left: `${(index / 4) * 100}%`,
+            transform: index === 0 ? "none" : index === xTicks.length - 1 ? "translateX(-100%)" : "translateX(-50%)",
+          }}
+        >
+          {fmtMoney(value)}
+        </span>
+      ))}
+    </div>
+    <p className="text-center font-normal text-slate-500 dark:text-slate-400" style={{ fontSize: fontPx }}>예측금액</p>
     <p className="text-xs text-slate-500 dark:text-slate-400">
       표시범위 ±{bound.toFixed(0)}%
       {clippedCount > 0 && <span className="ml-2 text-rose-700 dark:text-rose-300">범위 밖 {fmtNum(clippedCount)}건은 붉은 점으로 경계에 표시했습니다.</span>}
