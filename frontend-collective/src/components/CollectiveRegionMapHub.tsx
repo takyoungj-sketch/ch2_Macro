@@ -37,6 +37,7 @@ import {
   MAX_COLLECTIVE_ANALYSIS_UNITS,
   type CollectiveAnalysisUnit,
 } from "../utils/collectiveAnalysisUnits";
+import { appearanceFor, ASSET_APPEARANCE } from "../collective2/assetAppearance";
 import { resolveUnitAddr2 } from "../utils/flatSidoRegion";
 
 export type MapPanelMode = "normal" | "expanded" | "collapsed";
@@ -54,6 +55,7 @@ export type CommercialRoadLabelInput = {
   addr4?: string | null;
   mean?: number | null;
   count?: number;
+  assetType?: string;
 };
 
 export type CommercialRoadMapInput = CommercialRoadLabelInput;
@@ -68,7 +70,11 @@ export type CollectiveBuildingLabelInput = {
   addr2: string;
 };
 
-export type CollectiveBuildingMapInput = CollectiveBuildingLabelInput & { mean?: number | null; count?: number };
+export type CollectiveBuildingMapInput = CollectiveBuildingLabelInput & {
+  mean?: number | null;
+  count?: number;
+  assetType?: string;
+};
 
 export type CollectiveMapScopeInput = {
   assetType: string;
@@ -120,6 +126,80 @@ type ContextMenuState = {
 const VWORLD_KEY = (import.meta.env.VITE_VWORLD_API_KEY ?? "").trim();
 export const MAP_LABEL_LIMIT = 100;
 const PRICE_LABEL_ZOOM = 14.5;
+const VIEWPORT_ROAD_LAYER_IDS = [
+  "commercial-viewport-roads",
+  "commercial-viewport-roads-shop",
+  "commercial-viewport-roads-factory",
+  "commercial-viewport-roads-shop-hit",
+  "commercial-viewport-roads-factory-hit",
+];
+const ROAD_HIT_OFFSET: Record<string, number> = {
+  "commercial-viewport-roads-shop": -3,
+  "commercial-viewport-roads-shop-hit": -3,
+  "commercial-viewport-roads-factory": 3,
+  "commercial-viewport-roads-factory-hit": 3,
+};
+/** 집합2에서 오프셋된 보이는 선까지 이 거리(px) 안일 때만 도로 상세를 연다. */
+const ROAD_CLICK_MAX_PX = 7;
+/** 이 차이(px) 안이면 같은 거리로 보고 집합상가를 먼저 고른다. */
+const ROAD_TIE_EPS_PX = 0.05;
+
+function isShopRoad(feature: { layer: { id: string }; properties?: { asset_type?: unknown } | null }): boolean {
+  if (feature.layer.id.includes("-shop")) return true;
+  return String(feature.properties?.asset_type ?? "") === "collective_shop";
+}
+
+function offsetLineParts(geometry: GeoJSON.Geometry | undefined, includeMulti: boolean): [number, number][][] {
+  if (!geometry) return [];
+  if (geometry.type === "LineString") return [geometry.coordinates as [number, number][]];
+  if (includeMulti && geometry.type === "MultiLineString") return geometry.coordinates as [number, number][][];
+  return [];
+}
+
+function distanceToOffsetLine(
+  project: (lngLat: [number, number]) => { x: number; y: number },
+  point: { x: number; y: number },
+  feature: { geometry?: GeoJSON.Geometry },
+  offsetPx: number,
+  includeMulti: boolean,
+): number {
+  const parts = offsetLineParts(feature.geometry, includeMulti);
+  let best = Number.POSITIVE_INFINITY;
+  for (const coords of parts) {
+    for (let i = 0; i < coords.length - 1; i += 1) {
+      const a = project(coords[i] as [number, number]);
+      const b = project(coords[i + 1] as [number, number]);
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len = Math.hypot(dx, dy) || 1;
+      const px = -dy / len;
+      const py = dx / len;
+      const ax = a.x + px * offsetPx;
+      const ay = a.y + py * offsetPx;
+      const wx = b.x + px * offsetPx - ax;
+      const wy = b.y + py * offsetPx - ay;
+      const vx = point.x - ax;
+      const vy = point.y - ay;
+      const seg = wx * wx + wy * wy || 1;
+      const t = Math.max(0, Math.min(1, (vx * wx + vy * wy) / seg));
+      const dist = Math.hypot(vx - wx * t, vy - wy * t);
+      if (dist < best) best = dist;
+    }
+  }
+  return best;
+}
+
+function preferShopOnTie(
+  candidate: { feature: { layer: { id: string }; properties?: { asset_type?: unknown } | null }; dist: number },
+  best: { feature: { layer: { id: string }; properties?: { asset_type?: unknown } | null }; dist: number },
+): boolean {
+  if (candidate.dist + ROAD_TIE_EPS_PX < best.dist) return true;
+  if (best.dist + ROAD_TIE_EPS_PX < candidate.dist) return false;
+  const candidateShop = isShopRoad(candidate.feature);
+  const bestShop = isShopRoad(best.feature);
+  if (candidateShop !== bestShop) return candidateShop;
+  return false;
+}
 const SMALL_SAMPLE_LABEL_ZOOM = 15.5;
 const NAME_ONLY_LABEL_ZOOM = 16.5;
 const BUILDING_LABEL_COLOR = "text-amber-200";
@@ -663,12 +743,20 @@ export default function CollectiveRegionMapHub({
         ? previous : undefined,
   });
   const viewportLines = viewportRoadsQ.data?.lines;
-  const viewportRoadsFc = useMemo<GeoJSON.FeatureCollection | null>(() => viewportLines?.length ? ({
-    type: "FeatureCollection",
-    features: viewportLines.flatMap((line) => line.geometry.features.map((feature) => ({
-      ...feature, properties: { cluster_key: line.cluster_key },
-    }))),
-  }) : null, [viewportLines]);
+  const viewportRoadsFc = useMemo<GeoJSON.FeatureCollection | null>(() => {
+    if (!viewportLines?.length) return null;
+    const roadsByType = new Map(roadCandidates.map((road) => [road.clusterKey, road.assetType]));
+    return {
+      type: "FeatureCollection",
+      features: viewportLines.flatMap((line) => line.geometry.features.map((feature) => ({
+        ...feature,
+        properties: {
+          cluster_key: line.cluster_key,
+          asset_type: roadsByType.get(line.cluster_key) ?? "collective_shop",
+        },
+      }))),
+    };
+  }, [roadCandidates, viewportLines]);
 
   const placeGeocodeQ = commercial ? roadGeocodeQ : buildingGeocodeQ;
   const placeLabel = commercial
@@ -720,11 +808,12 @@ export default function CollectiveRegionMapHub({
         addr2: primaryRoad.addr2,
         addr3: primaryRoad.addr3,
         addr4: primaryRoad.addr4,
+        assetType: primaryRoad.assetType,
       };
       if (combinedMap) {
         const leaf = road.addr4 || road.addr3;
         const resolved = await fetchCollectiveMapResolveCodes({
-          assetType: "collective_shop", addr1: road.addr1, addr2: road.addr2,
+          assetType: road.assetType || "collective_shop", addr1: road.addr1, addr2: road.addr2,
           gu: road.addr4 && road.addr3 ? [road.addr3] : [],
           leaf: leaf ? [leaf] : [], commercial: true,
         });
@@ -967,15 +1056,22 @@ export default function CollectiveRegionMapHub({
 
     const addLabel = (
       key: string, label: string, lng: number, lat: number, road: boolean,
-      mean?: number | null, onOpen?: () => void, count?: number,
+      mean?: number | null, onOpen?: () => void, count?: number, assetType?: string,
     ) => {
       const smallSample = count !== undefined && count < 10;
       const nameOnly = count !== undefined && count < 3;
       const el = onOpen ? document.createElement("button") : document.createElement("span");
       el.textContent = label;
+      const look = combinedMap ? appearanceFor(assetType) : undefined;
       el.className = "absolute left-0 top-0 z-10 whitespace-nowrap rounded px-1.5 py-0.5 text-[12px] font-bold leading-none shadow-md ring-1";
-      el.classList.add(...(road ? ["bg-cyan-950", ROAD_LABEL_COLOR, "ring-cyan-300"]
-        : ["bg-slate-950/85", BUILDING_LABEL_COLOR, "ring-white/80"]));
+      if (look) {
+        el.style.background = "#0F172A";
+        el.style.color = look.glow;
+        el.style.border = `2px solid ${look.glow}`;
+      } else {
+        el.classList.add(...(road ? ["bg-cyan-950", ROAD_LABEL_COLOR, "ring-cyan-300"]
+          : ["bg-slate-950/85", BUILDING_LABEL_COLOR, "ring-white/80"]));
+      }
       el.dataset.collectiveMapLabel = road ? "road" : "building";
       el.style.textShadow = "0 1px 2px rgba(0,0,0,0.95)";
       const prices = priceLabel(count, mean);
@@ -989,7 +1085,8 @@ export default function CollectiveRegionMapHub({
         el.setAttribute("type", "button");
         el.classList.add("pointer-events-auto", "cursor-pointer", "focus-visible:ring-2", "focus-visible:ring-yellow-300");
         const detail = nameOnly || count === undefined ? "거래 정보" : prices;
-        el.setAttribute("aria-label", `${road ? "도로명" : "단지"} ${label}, ${detail}, 상세 열기`);
+        const kind = look ? `${look.label} ` : (road ? "도로명 " : "단지 ");
+        el.setAttribute("aria-label", `${kind}${label}, ${detail}, 상세 열기`);
         el.addEventListener("pointerdown", (event) => event.stopPropagation());
         el.addEventListener("click", (event) => { event.stopPropagation(); onOpen(); });
       }
@@ -1004,7 +1101,8 @@ export default function CollectiveRegionMapHub({
       const candidate = buildingsByKey.get(point.building_key);
       addLabel(`building:${point.building_key}`, candidate?.label ?? point.label,
         point.longitude, point.latitude, false, candidate?.mean,
-        onOpenBuilding ? () => onOpenBuilding(point.building_key) : undefined, candidate?.count);
+        onOpenBuilding ? () => onOpenBuilding(point.building_key) : undefined, candidate?.count,
+        candidate?.assetType);
     }
 
     const roadsByKey = new Map(roadCandidates.slice(0, MAP_LABEL_LIMIT).map((road) => [road.clusterKey, road]));
@@ -1012,12 +1110,14 @@ export default function CollectiveRegionMapHub({
       const candidate = roadsByKey.get(line.cluster_key);
       if (!line.label_point || !candidate || (roadLinePoint && line.cluster_key === primaryRoad?.clusterKey)) continue;
       addLabel(`road:${line.cluster_key}`, candidate.roadName, line.label_point[0], line.label_point[1],
-        true, candidate.mean, onOpenRoad ? () => onOpenRoad(line.cluster_key) : undefined, candidate.count);
+        true, candidate.mean, onOpenRoad ? () => onOpenRoad(line.cluster_key) : undefined, candidate.count,
+        candidate.assetType);
     }
     for (const point of combinedMap ? [] : roadMapPointsQ.data?.points ?? []) {
       const candidate = roadsByKey.get(point.cluster_key);
       addLabel(`road:${point.cluster_key}`, candidate?.label ?? point.label, point.longitude, point.latitude,
-        true, candidate?.mean, onOpenRoad ? () => onOpenRoad(point.cluster_key) : undefined, candidate?.count);
+        true, candidate?.mean, onOpenRoad ? () => onOpenRoad(point.cluster_key) : undefined, candidate?.count,
+        candidate?.assetType);
     }
 
     const ordered = [...nodes.entries()];
@@ -1228,21 +1328,69 @@ export default function CollectiveRegionMapHub({
 
   const handleMapClick = useCallback(
     (evt: MapLayerMouseEvent) => {
-      const road = evt.features?.find((feature) => feature.layer.id === "commercial-viewport-roads");
-      if (onOpenRoad && road?.properties?.cluster_key) {
-        onOpenRoad(String(road.properties.cluster_key));
+      const roads = (evt.features ?? []).filter((feature) => VIEWPORT_ROAD_LAYER_IDS.includes(feature.layer.id));
+      const map = mapRef.current?.getMap();
+      if (!combinedMap) {
+        const road = roads.length <= 1 || !map
+          ? roads[0]
+          : roads.reduce((best, feature) => {
+              const dist = distanceToOffsetLine(
+                (lngLat) => map.project(lngLat),
+                evt.point,
+                feature,
+                ROAD_HIT_OFFSET[feature.layer.id] ?? 0,
+                false,
+              );
+              return dist < best.dist ? { feature, dist } : best;
+            }, { feature: roads[0], dist: Number.POSITIVE_INFINITY }).feature;
+        if (onOpenRoad && road?.properties?.cluster_key) {
+          onOpenRoad(String(road.properties.cluster_key));
+          return;
+        }
+        const fromEvent = evt.features?.[0]
+          ? ({
+              type: "Feature" as const,
+              geometry: evt.features[0].geometry as GeoJSON.Geometry,
+              properties: (evt.features[0].properties ?? {}) as Record<string, unknown>,
+            } satisfies GeoJSON.Feature)
+          : null;
+        offerAddRegionAt(evt.point, fromEvent);
         return;
       }
-      const fromEvent = evt.features?.[0]
+      const ranked = map
+        ? roads.map((feature) => ({
+            feature,
+            dist: distanceToOffsetLine(
+              (lngLat) => map.project(lngLat),
+              evt.point,
+              feature,
+              ROAD_HIT_OFFSET[feature.layer.id] ?? 0,
+              true,
+            ),
+          }))
+        : [];
+      const chosen = ranked.reduce<typeof ranked[number] | null>((best, item) => {
+        if (item.dist > ROAD_CLICK_MAX_PX) return best;
+        if (!best || preferShopOnTie(item, best)) return item;
+        return best;
+      }, null);
+      if (onOpenRoad && chosen?.feature.properties?.cluster_key) {
+        onOpenRoad(String(chosen.feature.properties.cluster_key));
+        return;
+      }
+      const regionHit = (evt.features ?? []).find(
+        (feature) => feature.layer.id === "region-fill" || feature.layer.id === "region-outline",
+      );
+      const regionEvent = regionHit
         ? ({
             type: "Feature" as const,
-            geometry: evt.features[0].geometry as GeoJSON.Geometry,
-            properties: (evt.features[0].properties ?? {}) as Record<string, unknown>,
+            geometry: regionHit.geometry as GeoJSON.Geometry,
+            properties: (regionHit.properties ?? {}) as Record<string, unknown>,
           } satisfies GeoJSON.Feature)
         : null;
-      offerAddRegionAt(evt.point, fromEvent);
+      offerAddRegionAt(evt.point, regionEvent);
     },
-    [onOpenRoad, offerAddRegionAt],
+    [combinedMap, onOpenRoad, offerAddRegionAt],
   );
 
   const confirmAddRegion = useCallback(() => {
@@ -1363,7 +1511,16 @@ export default function CollectiveRegionMapHub({
             onMoveEnd={updateRoadViewport}
             interactiveLayerIds={[
               ...(fillGeoJson ? ["region-fill", "region-outline"] : []),
-              ...(viewportRoadsFc ? ["commercial-viewport-roads"] : []),
+              ...(viewportRoadsFc
+                ? (combinedMap
+                  ? [
+                      "commercial-viewport-roads-shop",
+                      "commercial-viewport-roads-factory",
+                      "commercial-viewport-roads-shop-hit",
+                      "commercial-viewport-roads-factory-hit",
+                    ]
+                  : ["commercial-viewport-roads"])
+                : []),
             ]}
           >
             <NavigationControl position="top-right" showCompass={false} />
@@ -1433,8 +1590,60 @@ export default function CollectiveRegionMapHub({
             ) : null}
             {viewportRoadsFc && (
               <Source id="commercial-viewport-roads" type="geojson" data={viewportRoadsFc}>
-                <Layer id="commercial-viewport-roads" type="line"
-                  paint={{ "line-color": "#38bdf8", "line-width": 4, "line-opacity": 0.8 }} />
+                {combinedMap && (
+                  <Layer id="commercial-viewport-roads-halo" type="line"
+                    layout={{ "line-cap": "round", "line-join": "round" }}
+                    paint={{ "line-color": "#0c4a6e", "line-width": 8, "line-opacity": 0.9 }} />
+                )}
+                {combinedMap && (
+                  <Layer id="commercial-viewport-roads-shop" type="line"
+                    filter={["==", ["get", "asset_type"], "collective_shop"]}
+                    layout={{ "line-cap": "round", "line-join": "round" }}
+                    paint={{
+                      "line-color": ASSET_APPEARANCE.collective_shop.glow,
+                      "line-width": 4,
+                      "line-opacity": 0.9,
+                      "line-offset": -3,
+                    }} />
+                )}
+                {combinedMap && (
+                  <Layer id="commercial-viewport-roads-factory" type="line"
+                    filter={["==", ["get", "asset_type"], "collective_factory"]}
+                    layout={{ "line-cap": "round", "line-join": "round" }}
+                    paint={{
+                      "line-color": ASSET_APPEARANCE.collective_factory.glow,
+                      "line-width": 4,
+                      "line-opacity": 0.9,
+                      "line-dasharray": [2, 1.5],
+                      "line-offset": 3,
+                    }} />
+                )}
+                {combinedMap && (
+                  <Layer id="commercial-viewport-roads-shop-hit" type="line"
+                    filter={["==", ["get", "asset_type"], "collective_shop"]}
+                    layout={{ "line-cap": "round", "line-join": "round" }}
+                    paint={{
+                      "line-color": "#000000",
+                      "line-width": 14,
+                      "line-opacity": 0,
+                      "line-offset": -3,
+                    }} />
+                )}
+                {combinedMap && (
+                  <Layer id="commercial-viewport-roads-factory-hit" type="line"
+                    filter={["==", ["get", "asset_type"], "collective_factory"]}
+                    layout={{ "line-cap": "round", "line-join": "round" }}
+                    paint={{
+                      "line-color": "#000000",
+                      "line-width": 14,
+                      "line-opacity": 0,
+                      "line-offset": 3,
+                    }} />
+                )}
+                {!combinedMap && (
+                  <Layer id="commercial-viewport-roads" type="line"
+                    paint={{ "line-color": "#38bdf8", "line-width": 4, "line-opacity": 0.8 }} />
+                )}
               </Source>
             )}
             {roadLineFc ? (
@@ -1454,9 +1663,14 @@ export default function CollectiveRegionMapHub({
                   type="line"
                   layout={{ "line-cap": "round", "line-join": "round" }}
                   paint={{
-                    "line-color": "#38bdf8",
+                    "line-color": combinedMap
+                      ? (appearanceFor(primaryRoad?.assetType)?.glow ?? ASSET_APPEARANCE.collective_shop.glow)
+                      : "#38bdf8",
                     "line-width": 5,
                     "line-opacity": 1,
+                    ...(combinedMap && primaryRoad?.assetType === "collective_factory"
+                      ? { "line-dasharray": [2, 1.5] }
+                      : {}),
                   }}
                 />
               </Source>
@@ -1464,7 +1678,14 @@ export default function CollectiveRegionMapHub({
             {roadLinePoint && primaryRoad && onOpenRoad && (
               <Marker longitude={roadLinePoint[0]} latitude={roadLinePoint[1]} anchor="bottom">
                 <button type="button" data-collective-selected-road="1"
-                  className={`rounded border border-cyan-300 bg-cyan-950 px-2 py-1 text-xs font-bold shadow-md ${ROAD_LABEL_COLOR}`}
+                  className={combinedMap && appearanceFor(primaryRoad.assetType)
+                    ? "rounded border-2 px-2 py-1 text-xs font-bold shadow-md"
+                    : `rounded border border-cyan-300 bg-cyan-950 px-2 py-1 text-xs font-bold shadow-md ${ROAD_LABEL_COLOR}`}
+                  style={combinedMap && appearanceFor(primaryRoad.assetType) ? {
+                    background: "#0F172A",
+                    color: appearanceFor(primaryRoad.assetType)?.glow,
+                    borderColor: appearanceFor(primaryRoad.assetType)?.glow,
+                  } : undefined}
                   onClick={(event) => { event.stopPropagation(); onOpenRoad(primaryRoad.clusterKey); }}>
                   {primaryRoad.roadName}
                   <span className="block text-[10px]">
