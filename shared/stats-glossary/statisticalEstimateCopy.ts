@@ -15,9 +15,36 @@ export const ESTIMATE_COPY = {
     "※ 위 범위는 회귀모형의 통계적 불확실성을 나타내며, 실제 대상물건의 가액을 보증하는 범위가 아닙니다.",
 } as const;
 
-export function individualRangeLabel(subject: EstimateRangeSubject = "거래"): string {
-  if (subject === "단지") return "95% 단지 중앙단가 예측범위";
-  return `95% 개별 ${subject} 예측범위`;
+/** 인자가 없으면 95. 토지·집합은 이 기본값을 그대로 쓴다. */
+export function intervalPercent(level: number = 0.95): 70 | 80 | 95 {
+  if (Math.abs(level - 0.7) < 1e-9) return 70;
+  if (Math.abs(level - 0.8) < 1e-9) return 80;
+  return 95;
+}
+
+export function outsideIntervalPhrase(level: number = 0.95): string {
+  const percent = intervalPercent(level);
+  if (percent === 70) return "비슷한 거래 10건 중 약 3건은 이 범위 밖입니다";
+  if (percent === 80) return "비슷한 거래 10건 중 약 2건은 이 범위 밖입니다";
+  return "비슷한 거래 20건 중 약 1건은 이 범위 밖입니다";
+}
+
+export function meanRangeLabel(level: number = 0.95): string {
+  return `${intervalPercent(level)}% 평균 추정범위`;
+}
+
+export function meanRangeExplain(level: number = 0.95): string {
+  return `${meanRangeLabel(level)} — 이 조건 거래들의 평균 가격 수준의 불확실성이며, 개별 거래 가격대가 아닙니다`;
+}
+
+export function individualRangeLabel(subject: EstimateRangeSubject = "거래", level: number = 0.95): string {
+  const percent = intervalPercent(level);
+  if (subject === "단지") return `${percent}% 단지 중앙단가 예측범위`;
+  return `${percent}% 개별 ${subject} 예측범위`;
+}
+
+export function individualRangeExplain(subject: EstimateRangeSubject = "거래", level: number = 0.95): string {
+  return `${individualRangeLabel(subject, level)} — ${outsideIntervalPhrase(level)}`;
 }
 
 export function individualRangeHint(subject: EstimateRangeSubject = "거래"): string {
@@ -25,3 +52,24 @@ export function individualRangeHint(subject: EstimateRangeSubject = "거래"): s
   if (subject === "필지") return "개별 필지 가격의 변동까지 고려한 통계적 범위";
   return "개별 거래가격의 변동까지 고려한 통계적 범위";
 }
+
+export function intervalLevelSummary(level: number = 0.95): string | null {
+  const percent = intervalPercent(level);
+  if (percent === 95) return null;
+  if (percent === 80) {
+    return "80% 범위는 95%보다 좁아 보이지만, 비슷한 거래 10건 중 약 2건은 이 범위 밖입니다.";
+  }
+  return "70% 범위는 더 좁아 보이지만, 비슷한 거래 10건 중 약 3건은 이 범위 밖입니다.";
+}
+
+export const LINEAR_INTERVAL_WARNING =
+  "선형 모형은 금액이 높은 물건에서 범위가 부족해 실제 거래가 범위 밖에 나올 가능성이 높습니다(예측금액 상위 구간 적중률 저하 사례 확인). 로그 모형을 함께 보세요.";
+
+export const INTERVAL_READING = [
+  "범위는 모형이 맞고 오차가 일정하다고 가정한 통계 범위이며 거래가를 보증하지 않는다. 감정평가가 아니다.",
+  "수준이 낮을수록 범위는 좁아 보이지만 범위 밖 거래가 늘어난다(80%=10건 중 약 2건, 70%=약 3건). 보수적으로 보려면 95%.",
+  "평균 범위는 평균 시세의 불확실성, 개별 범위는 거래 한 건의 가격대. 개별 범위가 훨씬 넓은 것이 정상이다.",
+  "표본이 작거나(예: 20건 안팎) 입력이 학습 범위 밖이면(외삽) 범위의 신뢰도가 떨어진다.",
+  "log 모형은 추정값이 범위의 가운데가 아닐 수 있다(평균 보정 때문).",
+  "쌍둥이 통합은 표본을 늘리지만 범위가 항상 좁아지는 것은 아니다.",
+] as const;

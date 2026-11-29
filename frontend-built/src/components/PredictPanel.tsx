@@ -20,6 +20,7 @@ import { predictRegression } from "../api/client";
 import { conflictDetail, RERUN_REGRESSION_HINT } from "../utils/regressionConflict";
 import { isOnlyDetached } from "../utils/assetTypes";
 import { BUILT_PREDICTION_HELP } from "../utils/builtAnalysisHelp";
+import { DEFAULT_INTERVAL_LEVEL, INTERVAL_LEVEL_CHOICES, withIntervalLevel, type IntervalLevelChoice } from "../utils/intervalLevel";
 import {
   assessmentForName,
   buildExtrapolationGuidance,
@@ -44,6 +45,7 @@ import type {
   RegressionVariableSpec,
 } from "../types";
 import BasicPredictionResult from "./BasicPredictionResult";
+import PredictionIntervalGuide from "./PredictionIntervalGuide";
 import PredictionSignNotice from "./PredictionSignNotice";
 import { isSignWarning } from "../utils/openMacroExplore";
 
@@ -194,7 +196,9 @@ export default function PredictPanel({
   }, [lockAdminLevel, levels, regData, focusLevel]);
 
   const [inputs, setInputs] = useState<Record<string, string>>({});
+  const [intervalLevel, setIntervalLevel] = useState<IntervalLevelChoice>(DEFAULT_INTERVAL_LEVEL);
   const autoOnce = useRef(false);
+  const seenIntervalLevel = useRef(intervalLevel);
 
   const patchInput = useCallback(
     (key: string, value: string) => {
@@ -218,14 +222,15 @@ export default function PredictPanel({
 
   const predictionSignature = contentSignature({ regBody, inputs,
     model: selected?.analysis?.model_signature ?? selected?.coefficients, level: selected?.admin_level });
+  const requestSignature = contentSignature({ predictionSignature, intervalLevel });
   const predictM = useMutation({ mutationFn: async (body: RegressionPredictRequest) => {
-    const signature = predictionSignature;
+    const signature = requestSignature;
     return { ...await predictRegression(body), inputSignature: signature };
   } });
   // 입력·적합 모형이 바뀌면 이전 요청의 오류와 진행 상태도 무효화한다.
   const resetPrediction = predictM.reset;
   useEffect(() => { resetPrediction(); }, [predictionSignature, resetPrediction]);
-  const currentPrediction = predictM.data?.inputSignature === predictionSignature ? predictM.data : undefined;
+  const currentPrediction = predictM.data?.inputSignature === requestSignature ? predictM.data : undefined;
 
   const aiPredictionContext = useMemo(() => {
     if (!currentPrediction || !selected) return null;
@@ -263,8 +268,14 @@ export default function PredictPanel({
     ) {
       body.region_leaf = inputs.region_leaf;
     }
-    predictM.mutate(body);
-  }, [selected, regBody, vars, inputs, predictM]);
+    predictM.mutate(withIntervalLevel(body, intervalLevel));
+  }, [selected, regBody, vars, inputs, predictM, intervalLevel]);
+
+  useEffect(() => {
+    if (seenIntervalLevel.current === intervalLevel) return;
+    seenIntervalLevel.current = intervalLevel;
+    runPredict();
+  }, [intervalLevel, runPredict]);
 
   useEffect(() => {
     if (!autoPredict || autoOnce.current || !selected?.predict_options) return;
@@ -327,12 +338,28 @@ export default function PredictPanel({
             <p className="text-xs text-slate-500 mt-1">
               {basicPresentation ? "조건을 입력하면 이 회귀모형의 추정금액과 범위를 확인할 수 있습니다." : <>
                 탐색(통제 전) → 분석(통제 후) → <strong className="text-slate-600">예측</strong> 순으로
-                해석하세요. OLS 기준 95% 추정·예측범위 — n이 작으면 범위가 넓습니다.
+                해석하세요. 예측범위 수준은 아래에서 고릅니다. 처음 표시는 80%이고, n이 작으면 범위가 넓습니다.
               </>}
             </p>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <div role="group" aria-label="예측범위 수준" className="flex rounded border border-slate-200 dark:border-slate-600">
+            {INTERVAL_LEVEL_CHOICES.map((choice) => (
+              <button
+                key={choice}
+                type="button"
+                aria-pressed={intervalLevel === choice}
+                className={clsx(
+                  "px-2 py-1 text-xs",
+                  intervalLevel === choice ? "bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900" : "text-slate-600 dark:text-slate-300",
+                )}
+                onClick={() => setIntervalLevel(choice)}
+              >
+                {Math.round(choice * 100)}%
+              </button>
+            ))}
+          </div>
           <AnalysisHelpPanel explain={currentPrediction?.explain ?? BUILT_PREDICTION_HELP} />
           <PublishAiContext context={aiPredictionContext} />
           <button
@@ -516,8 +543,10 @@ export default function PredictPanel({
         const otherWarnings = currentPrediction.warnings.filter(
           (w) => !isTechnicalExtrapolationWarning(w) && !isSignWarning(w),
         );
+        const shownLevel = currentPrediction.interval_level ?? intervalLevel;
         if (basicPresentation) return <BasicPredictionResult
           result={currentPrediction} hidden={hidden} badge={badge} guidance={extrapGuidance} warnings={otherWarnings}
+          intervalLevel={shownLevel}
           limited={Boolean(selected.analysis?.provision?.identification_limited || (selected.analysis?.design_rank != null && selected.analysis.design_rank < selected.analysis.coefficient_n))}
         />;
         return (
@@ -558,12 +587,13 @@ export default function PredictPanel({
           </div>
           {!hidden && (
             <div className="text-xs space-y-1.5">
-              <StatisticalEstimateRangeRow kind="mean" compact={embedded}>
+              <StatisticalEstimateRangeRow kind="mean" compact={embedded} level={shownLevel} explain>
                 {fmtNum(Math.round(currentPrediction.ci_lower))} ~ {fmtNum(Math.round(currentPrediction.ci_upper))}만원
               </StatisticalEstimateRangeRow>
-              <StatisticalEstimateRangeRow kind="individual" compact={embedded}>
+              <StatisticalEstimateRangeRow kind="individual" compact={embedded} level={shownLevel} explain>
                 {fmtNum(Math.round(currentPrediction.pi_lower))} ~ {fmtNum(Math.round(currentPrediction.pi_upper))}만원
               </StatisticalEstimateRangeRow>
+              <PredictionIntervalGuide level={shownLevel} responseScale={currentPrediction.response_scale} />
             </div>
           )}
           {extrapGuidance.length > 0 && (
