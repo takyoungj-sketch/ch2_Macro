@@ -406,6 +406,11 @@ async def _proxy_openai(
                             raise ValueError()
                 except (ValueError, TypeError):
                     raise HTTPException(502, "AI 응답 형식을 확인하지 못했습니다. 다시 시도해 주세요.")
+            if feature == "photo_analysis_image" and isinstance(content, str):
+                from app.platform.fieldnote_ai_prompts import normalize_photo_content
+                message = (data.get("choices") or [{}])[0].get("message")
+                if isinstance(message, dict):
+                    message["content"] = normalize_photo_content(content)
             quota.finish(ticket, data)
             quota.finish(global_ticket, {"ok": True})
             data["ch2_usage"] = _usage_body(db.get_bind(), ticket.grant, access)
