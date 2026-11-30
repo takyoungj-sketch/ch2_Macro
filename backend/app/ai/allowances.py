@@ -289,17 +289,15 @@ def record_provider(*, model, prompt_tokens, completion_tokens, cached_tokens=0,
     ticket = _ticket.get()
     if ticket is None:
         return
-    from app.ai.usage_log import prices_for
-    known = any(k in model.lower() for k in ("gpt-5-mini", "gpt-5.4-mini", "gpt-4o-mini"))
-    inp, out = prices_for(model)
-    # GPT-4o mini caches cost 50%; GPT-5 mini variants cost 10% of input.
+    from app.ai.model_caps import token_usd
     cached = min(max(0, cached_tokens), prompt_tokens)
-    cached_price = inp * (.5 if "gpt-4o-mini" in model.lower() else .1)
-    usd = ((prompt_tokens-cached)*inp+cached*cached_price+completion_tokens*out)/1e6 if known else None
+    usd = token_usd(model, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                    cached_tokens=cached, tier="standard")
     with ticket.engine.begin() as c:
         c.execute(calls.insert().values(id=str(uuid.uuid4()), request_id=ticket.id, stage=stage,
             model=model, input_tokens=prompt_tokens, output_tokens=completion_tokens,
-            cached_tokens=cached, usd=usd, status="completed" if known else "cost_unknown", created_at=now_utc()))
+            cached_tokens=cached, usd=usd, status="completed" if usd is not None else "cost_unknown",
+            created_at=now_utc()))
 
 
 def request_user(request):

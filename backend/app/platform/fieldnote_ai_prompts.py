@@ -65,7 +65,9 @@ def _system(mode: str) -> str:
 
 
 def _model() -> str:
-    return (settings.openai_model or "gpt-5-mini").strip() or "gpt-5-mini"
+    from app.ai.model_caps import model_for
+
+    return model_for("fieldnote_vision") or "gpt-5-mini"
 
 
 def _output_tokens(mode: str) -> int:
