@@ -1,4 +1,5 @@
 import type { AnalysisExplain } from "@ch2/analysis-help";
+import { INTERVAL_LEVEL_RANGE_NOTE } from "@ch2/stats-glossary";
 
 type Intro = { title?: string; summary: string; points: string[]; notes?: string[] };
 const regression: Intro = {
@@ -8,7 +9,7 @@ const regression: Intro = {
 };
 const prediction: Intro = {
   title: "조건별 추정 읽기", summary: "입력한 조건을 현재 회귀모형에 적용한 통계적 참고값입니다. AVM에 의한 가격평가나 감정평가액이 아닙니다.",
-  points: ["추정금액은 입력 조건에서 모형이 계산한 중심값입니다.", "95% 평균 추정범위는 같은 조건의 평균적인 금액 수준에 대한 불확실성을 나타냅니다.", "95% 개별 거래 예측범위는 거래마다 생기는 변동까지 포함하므로 평균 추정범위보다 넓을 수 있습니다."],
+  points: ["추정금액은 입력 조건에서 모형이 계산한 중심값입니다. 범위 수준을 바꿔도 추정값과 모형 정확도는 바뀌지 않고 범위의 폭만 달라집니다.", "평균 추정범위는 화면에서 고른 수준의 평균적인 금액 수준에 대한 불확실성입니다. 이 화면의 처음 선택은 80%입니다.", `개별 예측범위는 거래마다 생기는 변동까지 포함하므로 평균 추정범위보다 넓을 수 있습니다. ${INTERVAL_LEVEL_RANGE_NOTE}`],
   notes: ["실제 거래금액이 표시된 범위에 반드시 포함되는 것은 아닙니다.", "학습 자료에서 벗어난 면적·연식 등의 조건은 추정이 불안정할 수 있습니다."],
 };
 export const BUILT_HELP_INTROS: Record<string, Intro> = {

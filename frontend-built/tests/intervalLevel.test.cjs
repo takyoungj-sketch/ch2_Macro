@@ -1,0 +1,90 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const Module = require("node:module");
+const ts = require("typescript");
+
+function load(file) {
+  const loaded = new Module(file, module);
+  loaded.filename = file;
+  loaded.paths = Module._nodeModulePaths(path.dirname(file));
+  loaded._compile(ts.transpileModule(fs.readFileSync(file, "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText, file);
+  return loaded.exports;
+}
+
+const copy = load(path.resolve(__dirname, "../../shared/stats-glossary/statisticalEstimateCopy.ts"));
+const level = load(path.resolve(__dirname, "../src/utils/intervalLevel.ts"));
+
+test("라벨 기본값은 95이고 토지·집합이 쓰던 문구와 같다", () => {
+  assert.equal(copy.meanRangeLabel(), "95% 평균 추정범위");
+  assert.equal(copy.meanRangeLabel(), copy.ESTIMATE_COPY.meanRangeLabel);
+  assert.equal(copy.individualRangeLabel(), "95% 개별 거래 예측범위");
+  assert.equal(copy.individualRangeLabel("필지"), "95% 개별 필지 예측범위");
+  assert.equal(copy.individualRangeLabel("단지"), "95% 단지 중앙단가 예측범위");
+  assert.equal(copy.ESTIMATE_COPY.meanRangeHint, "이 조건에서 평균적인 가격수준을 추정한 범위");
+});
+
+test("70·80·95 문구는 가정이 맞을 때의 범위 밖 건수를 말한다", () => {
+  const at80 = copy.individualRangeExplain("거래", 0.8);
+  assert.match(at80, /^80% 개별 예측범위 — /);
+  assert.match(at80, /모형의 가정이 맞다면/);
+  assert.match(at80, /10건 중 약 2건은 범위 밖일 수 있습니다/);
+  assert.match(copy.outsideIntervalPhrase(0.7), /10건 중 약 3건은 범위 밖일 수 있습니다/);
+  assert.match(copy.outsideIntervalPhrase(0.95), /20건 중 약 1건은 범위 밖일 수 있습니다/);
+  assert.match(copy.meanRangeExplain(0.8), /^80% 평균 추정범위 — /);
+  assert.equal(copy.intervalLevelSummary(0.95), null);
+  assert.match(copy.intervalLevelSummary(0.8), /모형의 가정이 맞다면/);
+  assert.ok(copy.INTERVAL_READING.some((line) => line.includes("이론적 포함 비율")));
+});
+
+test("선형 모형만 완화된 경고를 붙이고 선택 옆 고정 문장이 있다", () => {
+  const warning = level.linearIntervalWarning("linear");
+  assert.match(warning, /충분히 반영하지 못할 수 있습니다/);
+  assert.doesNotMatch(warning, /가능성이 높습니다|사례 확인/);
+  assert.equal(level.linearIntervalWarning("log"), null);
+  assert.equal(level.linearIntervalWarning("loglog"), null);
+  assert.match(level.INTERVAL_LEVEL_SCOPE_NOTE, /범위의 폭만 달라집니다/);
+  const panel = fs.readFileSync(path.resolve(__dirname, "../src/components/PredictPanel.tsx"), "utf8");
+  assert.match(panel, /INTERVAL_LEVEL_SCOPE_NOTE/);
+});
+
+test("팝오버는 고른 수준만 말하고 정적 도움말은 세 수준을 같이 말한다", () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const body = (value) => {
+    const help = copy.predictionIntervalHelp(value);
+    return renderToStaticMarkup(React.createElement("div", null, `${help.summary} ${help.points.join(" ")}`));
+  };
+  const at70 = body(0.7);
+  const at80 = body(0.8);
+  const at95 = body(0.95);
+  assert.match(at70, /모형의 가정이 맞다면/);
+  assert.match(at70, /10건 중 약 3건은 범위 밖일 수 있습니다/);
+  assert.doesNotMatch(at70, /약 2건|20건 중 약 1건/);
+  assert.match(at80, /10건 중 약 2건은 범위 밖일 수 있습니다/);
+  assert.doesNotMatch(at80, /약 3건|20건 중 약 1건/);
+  assert.match(at95, /20건 중 약 1건은 범위 밖일 수 있습니다/);
+  assert.doesNotMatch(at95, /약 2건|약 3건/);
+  assert.notEqual(at70, at80);
+  assert.notEqual(at80, at95);
+  const note = copy.INTERVAL_LEVEL_RANGE_NOTE;
+  assert.match(note, /70%면 약 3건, 80%면 약 2건, 95%면 20건 중 약 1건/);
+  assert.match(note, /모형의 가정이 맞다면/);
+  const result = fs.readFileSync(path.resolve(__dirname, "../src/components/BasicPredictionResult.tsx"), "utf8");
+  assert.match(result, /termId="prediction_interval" level=\{intervalLevel\}/);
+  for (const file of ["src/utils/builtAnalysisHelp.ts", "src/utils/builtHelpPresentation.ts", "src/components/StatsGlossaryHelp.tsx"]) {
+    const text = fs.readFileSync(path.resolve(__dirname, "..", file), "utf8");
+    assert.match(text, /INTERVAL_LEVEL_RANGE_NOTE/);
+    assert.doesNotMatch(text, /약 80%는/);
+  }
+});
+
+test("예측 요청 본문에 화면이 고른 수준을 넣는다", () => {
+  const body = level.withIntervalLevel({ admin_level: "eupmyeondong", gross_area: 100 }, 0.8);
+  assert.equal(body.interval_level, 0.8);
+  assert.equal(body.gross_area, 100);
+  assert.equal(level.DEFAULT_INTERVAL_LEVEL, 0.8);
+});

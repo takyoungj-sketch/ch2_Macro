@@ -4,8 +4,19 @@ export { STATS_GLOSSARY, getGlossaryEntry, type StatsGlossaryEntry } from "./sta
 export { STATS_LEARN_URLS, getStatsLearnUrl } from "./statsLearnLinks";
 export {
   ESTIMATE_COPY,
+  INTERVAL_LEVEL_RANGE_NOTE,
+  INTERVAL_READING,
+  LINEAR_INTERVAL_WARNING,
+  individualPredictLabel,
+  individualRangeExplain,
   individualRangeHint,
   individualRangeLabel,
+  intervalLevelSummary,
+  intervalPercent,
+  meanRangeExplain,
+  meanRangeLabel,
+  outsideIntervalPhrase,
+  predictionIntervalHelp,
   type EstimateRangeSubject,
 } from "./statisticalEstimateCopy";
 export {

@@ -795,6 +795,8 @@ export interface RegressionRunResponse {
 
 export interface RegressionPredictRequest extends RegressionRunRequest {
   expected_model_signature?: string;
+  /** 화면은 70/80/95를 항상 보낸다. 없으면 서버는 95로 계산한다. */
+  interval_level?: 0.7 | 0.8 | 0.95;
   admin_level: "sigungu" | "gu" | "eupmyeondong" | "beopjungri";
   gross_area?: number;
   land_area?: number;
@@ -827,6 +829,7 @@ export interface RegressionPredictResponse {
   pi_upper: number;
   ci_lower: number;
   ci_upper: number;
+  interval_level?: number;
   response_scale?: ResponseScale;
   extrapolation_level?: number;
   y_hat_suppressed?: boolean;
