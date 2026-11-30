@@ -82,6 +82,35 @@ test("팝오버는 고른 수준만 말하고 정적 도움말은 세 수준을 
   }
 });
 
+test("예측 문맥은 고른 수준과 화면과 같은 만원 정수를 넘긴다", () => {
+  const ctx = load(path.resolve(__dirname, "../src/api/aiContext.ts"));
+  const built = ctx.buildBuiltPredictionContext({
+    y_hat: 38752.12,
+    pi_lower: 26499.975,
+    pi_upper: 51000.4,
+    ci_lower: 30000.5,
+    ci_upper: 40000.2,
+    interval_level: 0.95,
+  }, { regionLabel: "대전 중구", assetType: "commercial,detached" });
+  assert.equal(built.panel, "PredictionCard");
+  assert.equal(built.facts.interval_level, 0.95);
+  assert.equal(built.facts.y_hat, 38752);
+  assert.equal(built.facts.pi_lower, 26500);
+  assert.equal(built.facts.ci_lower, 30001);
+  const omitted = ctx.buildBuiltPredictionContext({
+    y_hat: 10.2, pi_lower: 1, pi_upper: 2, ci_lower: 3, ci_upper: 4,
+  }, { regionLabel: "대전", assetType: "commercial" });
+  assert.equal(omitted.facts.interval_level, undefined);
+});
+
+test("질문 범위 줄은 답변과 같은 유형 이름을 쓴다", () => {
+  const labels = load(path.resolve(__dirname, "../../shared/ai-assistant/assetLabel.ts"));
+  assert.equal(labels.displayAssetType("commercial,detached"), "상업업무·단독다가구");
+  assert.equal(labels.displayAssetType("상업업무·단독다가구"), "상업업무·단독다가구");
+  assert.equal(labels.displayAssetType("apartment"), "apartment");
+  assert.equal(labels.displayAssetType(""), undefined);
+});
+
 test("예측 요청 본문에 화면이 고른 수준을 넣는다", () => {
   const body = level.withIntervalLevel({ admin_level: "eupmyeondong", gross_area: 100 }, 0.8);
   assert.equal(body.interval_level, 0.8);

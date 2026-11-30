@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal, Optional
 
 from app.ai.built_narrative import NarrativeResult, _dedupe, _section
+
+
+def screen_round_manwon(value: Any) -> Any:
+    """화면 Math.round 와 같은 만원 정수. 0.5는 양수 방향으로 올린다."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        return value
+    return int(math.floor(float(value) + 0.5))
 
 
 def interval_percent(level: Any) -> int | None:
