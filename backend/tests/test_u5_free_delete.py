@@ -87,21 +87,33 @@ def test_reserve_does_not_create_an_account_when_the_user_row_is_gone(tmp_path):
     engine.dispose()
 
 
-def test_wrapper_refuses_a_different_fingerprint_or_same_restore_ip(tmp_path):
+def _ready(wrapper, ledger, marker, known, receipt="R1", user_id=7):
+    wrapper.append_stage(ledger, receipt, user_id, "본인확인완료", False)
+    wrapper.append_stage(ledger, receipt, user_id, "삭제승인", False)
+    marker.write_text(wrapper.ledger_digest(ledger), encoding="utf-8")
+    known.write_text("203.0.113.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOnly\n", encoding="utf-8")
+
+
+def test_wrapper_refuses_a_different_destination_or_same_restore_ip(tmp_path):
     wrapper = _wrapper()
     config = json.loads((Path(__file__).resolve().parents[2] / "scripts" / "ops" / "u5_delete_wrapper.example.json").read_text(encoding="utf-8"))
     ledger = tmp_path / "ledger.txt"
     marker = tmp_path / "ledger.sha"
     known = tmp_path / "known_hosts"
+    _ready(wrapper, ledger, marker, known)
+    seen = {}
 
-    def wrong(**kwargs):
-        return {"ip": kwargs["ip"], "fingerprint": "SHA256:other", "machine_id_hash12": "exampleprod01"}
+    def wrong(args):
+        seen["args"] = args
+        return {"ip": "198.51.100.9", "machine_id_hash12": "exampleprod01", "database": "ch2_platform"}
 
-    result = wrapper.prepare_delete(config, "prod", ledger=ledger, marker=marker, known_hosts=known,
-                                     runner=wrong, encrypt=lambda raw: raw)
+    result = wrapper.prepare_delete(
+        config, "prod", receipt="R1", user_id=7, ledger=ledger, marker=marker, known_hosts=known, runner=wrong,
+    )
     assert result["reason"] == "destination_mismatch"
-    assert "StrictHostKeyChecking=yes" in known.read_text(encoding="utf-8") or known.exists()
-
+    assert "StrictHostKeyChecking=yes" in seen["args"]
+    assert seen["args"][-2].endswith("@203.0.113.10")
+    assert "--database-url" not in seen["args"][-1]
     config["labels"]["restore"]["ip"] = config["labels"]["prod"]["ip"]
     with pytest.raises(ValueError):
         wrapper._entry(config, "restore")
@@ -110,45 +122,72 @@ def test_wrapper_refuses_a_different_fingerprint_or_same_restore_ip(tmp_path):
 def test_wrapper_blocks_open_ledger_and_skips_withdrawal(tmp_path):
     wrapper = _wrapper()
     ledger = tmp_path / "ledger.txt"
+    wrapper.append_stage(ledger, "R1", 7, "본인확인완료", False)
+    wrapper.append_stage(ledger, "R1", 7, "삭제승인", False)
     wrapper.append_stage(ledger, "R1", 7, "실행시작", False)
     assert wrapper.last_stage(ledger) == "실행시작"
-    config = {"labels": {"prod": {"ip": "203.0.113.10", "host_key_fingerprint": "SHA256:example-prod-fingerprint", "machine_id_hash12": "exampleprod01"}}}
+    config = {"labels": {"prod": {
+        "ip": "203.0.113.10", "host_key_fingerprint": "SHA256:example-prod-fingerprint",
+        "machine_id_hash12": "exampleprod01", "database_name": "ch2_platform",
+    }}}
     result = wrapper.prepare_delete(
-        config, "prod", ledger=ledger, marker=tmp_path / "m", known_hosts=tmp_path / "k",
-        runner=lambda **kwargs: kwargs, encrypt=lambda raw: raw,
+        config, "prod", receipt="R1", user_id=7, ledger=ledger, marker=tmp_path / "m",
+        known_hosts=tmp_path / "k", runner=lambda args: {},
     )
     assert result["reason"] == "ledger_open"
     wrapper.append_stage(ledger, "R1", 7, "완료", True)
+    wrapper.append_stage(ledger, "R2", 8, "본인확인완료", False)
     wrapper.append_stage(ledger, "R2", 8, "철회", False)
+    wrapper.append_stage(ledger, "R3", 9, "본인확인완료", False)
+    wrapper.append_stage(ledger, "R3", 9, "삭제승인", False)
     wrapper.append_stage(ledger, "R3", 9, "실행시작", False)
     targets = wrapper.reapply_targets(ledger)
     assert {item["user_id"] for item in targets} == {7, 9}
+    with pytest.raises(ValueError):
+        wrapper.append_stage(ledger, "R2", 8, "실행시작", False)
 
 
 def test_wrapper_writes_start_before_the_script_and_blocks_a_bad_copy(tmp_path):
     wrapper = _wrapper()
     config = {"labels": {"prod": {
         "ip": "203.0.113.10", "host_key_fingerprint": "SHA256:example-prod-fingerprint",
-        "machine_id_hash12": "exampleprod01",
+        "machine_id_hash12": "exampleprod01", "database_name": "ch2_platform",
     }, "restore": {
         "ip": "203.0.113.20", "host_key_fingerprint": "SHA256:example-restore-fingerprint",
-        "machine_id_hash12": "exampleres02",
+        "machine_id_hash12": "exampleres02", "database_name": "ch2_platform",
     }}}
     ledger = tmp_path / "ledger.txt"
     marker = tmp_path / "ledger.sha"
+    known = tmp_path / "known"
     called = {"n": 0}
 
-    def runner(**kwargs):
-        return {"ip": "203.0.113.10", "fingerprint": "SHA256:example-prod-fingerprint", "machine_id_hash12": "exampleprod01"}
+    def runner(args):
+        return {"ip": "203.0.113.10", "machine_id_hash12": "exampleprod01", "database": "ch2_platform"}
 
-    blocker = tmp_path / "not-a-directory"
-    blocker.write_text("x", encoding="utf-8")
     blocked = wrapper.execute_delete(
-        config, "prod", receipt="R9", user_id=9, ledger=blocker / "ledger.txt", marker=marker,
-        known_hosts=tmp_path / "known", runner=runner, encrypt=lambda raw: raw,
+        config, "prod", receipt="R9", user_id=9, ledger=ledger, marker=marker,
+        known_hosts=known, runner=runner, encrypt=lambda raw: raw,
         script=lambda: called.__setitem__("n", called["n"] + 1),
     )
+    assert blocked["reason"] == "identity_missing"
+    assert called["n"] == 0
+    _ready(wrapper, ledger, marker, known, receipt="R9", user_id=9)
+    real_append = wrapper.append_stage
+
+    def refuse_start(path, receipt, user_id, stage, committed):
+        if stage == "실행시작":
+            raise OSError("read only")
+        return real_append(path, receipt, user_id, stage, committed)
+
+    wrapper.append_stage = refuse_start
+    blocked = wrapper.execute_delete(
+        config, "prod", receipt="R9", user_id=9, ledger=ledger, marker=marker,
+        known_hosts=known, runner=runner, encrypt=lambda raw: raw,
+        script=lambda: called.__setitem__("n", called["n"] + 1),
+    )
+    wrapper.append_stage = real_append
     assert blocked["reason"] == "ledger_write_failed"
+    assert blocked["called"] is False
     assert called["n"] == 0
 
     def script():
@@ -157,14 +196,14 @@ def test_wrapper_writes_start_before_the_script_and_blocks_a_bad_copy(tmp_path):
 
     done = wrapper.execute_delete(
         config, "prod", receipt="R9", user_id=9, ledger=ledger, marker=marker,
-        known_hosts=tmp_path / "known", runner=runner, encrypt=lambda raw: (_ for _ in ()).throw(OSError("copy")),
+        known_hosts=known, runner=runner, encrypt=lambda raw: (_ for _ in ()).throw(OSError("copy")),
         script=script,
     )
     assert done["called"] and done["committed"] and done["copied"] is False
     assert wrapper.last_stage(ledger) == "완료"
     again = wrapper.prepare_delete(
-        config, "prod", ledger=ledger, marker=marker, known_hosts=tmp_path / "known2",
-        runner=runner, encrypt=lambda raw: raw,
+        config, "prod", receipt="R9", user_id=9, ledger=ledger, marker=marker,
+        known_hosts=known, runner=runner,
     )
     assert again["reason"] == "copy_mismatch"
     plan = wrapper.reapply(
@@ -196,3 +235,109 @@ def test_machine_id_file_must_be_readable(tmp_path):
     path = tmp_path / "machine-id"
     path.write_text("abc\n", encoding="utf-8")
     assert len(machine_hash12(path)) == 12
+
+
+def test_s1_rejects_a_database_argument_and_a_server_test_url(monkeypatch, tmp_path):
+    script = _script()
+    from app.platform import free_delete
+    assert script.main(["--database-url", "postgresql://localhost/db", "--user", "1"]) == 2
+    assert script.main(["--database", "ch2_platform", "--user", "1"]) == 2
+    monkeypatch.setenv("U5_TEST_DATABASE_URL", "postgresql://localhost/ch2_platform_u5review")
+    monkeypatch.setattr(free_delete, "on_server", lambda: True)
+    machine = tmp_path / "machine-id"
+    machine.write_text("abc\n", encoding="utf-8")
+    refused = script.main([
+        "--user", "1", "--receipt", "R", "--label", "TEST",
+        "--phrase", "삭제 R 1 TEST ch2_platform_u5review", "--machine-id-file", str(machine),
+    ])
+    assert refused == 2
+    monkeypatch.setattr(free_delete, "on_server", lambda: False)
+    missing = script.main([
+        "--user", "1", "--receipt", "R", "--label", "lab",
+        "--phrase", "삭제 R 1 lab ch2_platform_u5review", "--machine-id-file", str(machine),
+    ])
+    assert missing == 2
+
+
+def test_request_user_rejects_different_cookie_and_bearer(monkeypatch):
+    from starlette.requests import Request
+    from app.ai.allowances import request_user
+
+    def decode(token):
+        return {"sub": "1"} if "cookie" in token else {"sub": "2"}
+
+    monkeypatch.setattr("app.platform.deps.decode_access_token", decode)
+    called = {"n": 0}
+
+    def factory():
+        called["n"] += 1
+        raise AssertionError("member db")
+
+    monkeypatch.setattr("app.platform.db.get_platform_session_factory", factory)
+    request = Request({"type": "http", "headers": [
+        (b"cookie", b"ch2_session=cookie-token"),
+        (b"authorization", b"Bearer bearer-token"),
+    ], "path": "/api/ai/chat"})
+    with pytest.raises(HTTPException) as exc:
+        request_user(request)
+    assert exc.value.status_code == 401 and called["n"] == 0
+    monkeypatch.setattr("app.platform.deps.decode_access_token", lambda token: {"sub": "1"})
+    monkeypatch.setattr("app.platform.jwt_util.decode_access_token", lambda token: {"sub": "1"})
+    monkeypatch.setattr("app.platform.db.get_platform_session_factory", lambda: None)
+    same = Request({"type": "http", "headers": [
+        (b"cookie", b"ch2_session=cookie-token"),
+        (b"authorization", b"Bearer cookie-token"),
+    ], "path": "/api/ai/chat"})
+    with pytest.raises(HTTPException) as exc:
+        request_user(same)
+    assert exc.value.status_code == 503
+
+
+def test_pin_host_writes_an_openssh_line_and_rejects_a_different_fingerprint(tmp_path):
+    import shutil
+    import subprocess
+    wrapper = _wrapper()
+    ssh_keygen = shutil.which("ssh-keygen") or r"C:\Windows\System32\OpenSSH\ssh-keygen.exe"
+    key = tmp_path / "id_ed25519"
+    subprocess.run([ssh_keygen, "-q", "-t", "ed25519", "-f", str(key), "-N", ""], check=True)
+    kind, blob, *_rest = (key.with_suffix(".pub")).read_text(encoding="utf-8").split()
+    fingerprint = wrapper.fingerprint_sha256(blob)
+    entry = {"ip": "203.0.113.10", "host_key_fingerprint": fingerprint}
+    known = tmp_path / "known_hosts"
+    pinned = wrapper.pin_host(entry, known, keyscan=lambda ip: f"{ip} {kind} {blob}\n")
+    assert pinned["ok"] is True
+    found = subprocess.run([ssh_keygen, "-F", "203.0.113.10", "-f", str(known)], capture_output=True, text=True)
+    assert found.returncode == 0 and "203.0.113.10" in found.stdout
+    other = tmp_path / "rejected"
+    refused = wrapper.pin_host(
+        {**entry, "host_key_fingerprint": "SHA256:not-the-key"}, other, keyscan=lambda ip: f"{ip} {kind} {blob}\n",
+    )
+    assert refused["reason"] == "fingerprint_mismatch"
+    assert not other.exists()
+
+
+def test_wrapper_cli_stays_on_the_mapped_host_and_blocks_withdrawal(tmp_path, monkeypatch):
+    wrapper = _wrapper()
+    monkeypatch.setenv("U5_LEDGER_DIR", str(tmp_path))
+    example = Path(__file__).resolve().parents[2] / "scripts" / "ops" / "u5_delete_wrapper.example.json"
+    (tmp_path / "wrapper.json").write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
+    ledger = tmp_path / "ledger.txt"
+    marker = tmp_path / "ledger.sha"
+    known = tmp_path / "known_hosts_prod"
+    _ready(wrapper, ledger, marker, known)
+    seen = []
+
+    def runner(args):
+        seen.append(args)
+        body = {"ok": True, "committed": False, "server_id": "exampleprod01", "database": "ch2_platform", "reason": "ready"}
+        return {"stdout": json.dumps(body)}
+
+    assert wrapper.main(["dry-run", "--label", "prod", "--receipt", "R1", "--user", "7"], runner=runner) == 0
+    assert seen[0][-2].endswith("@203.0.113.10")
+    assert "--database-url" not in seen[0][-1] and "203.0.113.20" not in seen[0][-1]
+    assert wrapper.main(["dry-run", "--label", "prod", "--ip", "198.51.100.8", "--receipt", "R1", "--user", "7"], runner=runner) == 2
+    wrapper.append_stage(ledger, "R8", 8, "본인확인완료", False)
+    wrapper.append_stage(ledger, "R8", 8, "철회", False)
+    marker.write_text(wrapper.ledger_digest(ledger), encoding="utf-8")
+    assert wrapper.main(["execute", "--label", "prod", "--receipt", "R8", "--user", "8"], runner=runner, encrypt=lambda raw: None) == 2
+    assert wrapper.main(["dry-run", "--label", "prod", "--receipt", "R0", "--user", "3"], runner=runner) == 2

@@ -1,16 +1,43 @@
-"""PC에서만 도는 무료 삭제 래퍼. 목적지는 라벨 매핑으로만 고른다."""
+"""PC에서만 도는 무료 삭제 래퍼. 목적지는 라벨 매핑으로만 고른다.
+
+python scripts/ops/u5_delete_wrapper.py <confirm-identity|approve|withdraw|pin-host|dry-run|execute|recover|reapply> --label <라벨> --receipt <접수번호> --user <번호>
+
+IP, 호스트, DB URL을 받는 인자는 없다. 서버에서 S1을 래퍼 없이 실행하는 것은 런북에서 금지한다.
+"""
 
 from __future__ import annotations
 
+import argparse
+import base64
 import hashlib
 import json
+import os
+import shlex
+import subprocess
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 STAGES = ("본인확인완료", "삭제승인", "철회", "실행시작", "완료", "실패")
+TRANSITIONS = {
+    None: {"본인확인완료"},
+    "본인확인완료": {"삭제승인", "철회"},
+    "삭제승인": {"실행시작", "철회"},
+    "실행시작": {"완료", "실패"},
+    "실패": {"실행시작"},
+}
+REMOTE_ROOT = "/opt/ch2_Macro/backend"
+LEDGER_DIR = Path(r"D:\CH2_backup\deletion_ledger")
+_DESTINATION_FLAGS = ("--database-url", "--database", "--ip", "--host", "--destination")
 
 
 def load_config(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def ledger_dir() -> Path:
+    override = os.environ.get("U5_LEDGER_DIR", "").strip()
+    return Path(override) if override else LEDGER_DIR
 
 
 def _entry(config: dict, label: str) -> dict:
@@ -18,7 +45,7 @@ def _entry(config: dict, label: str) -> dict:
     if label not in labels:
         raise ValueError("unknown_label")
     entry = labels[label]
-    for key in ("ip", "host_key_fingerprint", "machine_id_hash12"):
+    for key in ("ip", "host_key_fingerprint", "machine_id_hash12", "database_name"):
         if not str(entry.get(key) or "").strip():
             raise ValueError("incomplete_label")
     if label != "prod":
@@ -29,9 +56,6 @@ def _entry(config: dict, label: str) -> dict:
 
 
 def ssh_args(entry: dict, known_hosts: Path) -> list[str]:
-    known_hosts.write_text(
-        f"{entry['ip']} {entry['host_key_fingerprint']}\n", encoding="utf-8"
-    )
     return [
         "ssh",
         "-o", "StrictHostKeyChecking=yes",
@@ -40,10 +64,43 @@ def ssh_args(entry: dict, known_hosts: Path) -> list[str]:
     ]
 
 
+def remote_command(entry: dict, label: str, *, receipt: str, user_id: int, execute: bool,
+                   release: bool, post_fp: str = "", comment_fp: str = "",
+                   service_started_at: str = "") -> str:
+    phrase = f"삭제 {receipt} {user_id} {label} {entry['database_name']}"
+    cmd = [
+        "python", "-m", "scripts.u5_free_delete",
+        "--user", str(user_id),
+        "--receipt", receipt,
+        "--label", label,
+        "--phrase", phrase,
+        "--machine-id-file", "/etc/machine-id",
+        "--post-fp", post_fp,
+        "--comment-fp", comment_fp,
+    ]
+    if release:
+        cmd.append("--release-stuck")
+        if service_started_at:
+            cmd.extend(["--service-started-at", service_started_at])
+    if execute:
+        cmd.append("--execute")
+    quoted = " ".join(shlex.quote(part) for part in cmd)
+    return f"cd {REMOTE_ROOT} && {quoted}"
+
+
 def _lines(path: Path) -> list[str]:
     if not path.exists():
         return []
     return [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def stages_for(path: Path, receipt: str, user_id: int) -> list[str]:
+    found = []
+    for line in _lines(path):
+        parts = line.split("\t")
+        if len(parts) > 3 and parts[0] == receipt and parts[1] == str(user_id):
+            found.append(parts[3])
+    return found
 
 
 def last_stage(path: Path) -> str | None:
@@ -54,10 +111,23 @@ def last_stage(path: Path) -> str | None:
     return parts[3] if len(parts) > 3 else None
 
 
+def approval_block(stages: list[str]) -> str | None:
+    if "철회" in stages:
+        return "withdrawn"
+    if "본인확인완료" not in stages:
+        return "identity_missing"
+    if "삭제승인" not in stages or stages.index("삭제승인") < stages.index("본인확인완료"):
+        return "approval_missing"
+    return None
+
+
 def append_stage(path: Path, receipt: str, user_id: int, stage: str, committed: bool) -> None:
     if stage not in STAGES:
         raise ValueError("bad_stage")
-    from datetime import datetime, timezone
+    prior = stages_for(path, receipt, user_id)
+    current = prior[-1] if prior else None
+    if stage not in TRANSITIONS.get(current, set()):
+        raise ValueError("bad_transition")
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
@@ -86,8 +156,57 @@ def write_copy(ledger: Path, marker: Path, encrypt) -> bool:
     return True
 
 
-def prepare_delete(config: dict, label: str, *, ledger: Path, marker: Path, known_hosts: Path,
-                   runner, encrypt) -> dict:
+def fingerprint_sha256(key_b64: str) -> str:
+    digest = hashlib.sha256(base64.b64decode(key_b64)).digest()
+    return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+
+
+def pin_host(entry: dict, known_hosts: Path, *, keyscan) -> dict:
+    text = keyscan(entry["ip"]) or ""
+    matched = None
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#") or line.startswith("|"):
+            continue
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        hosts = parts[0].split(",")
+        if entry["ip"] not in hosts:
+            continue
+        try:
+            found = fingerprint_sha256(parts[2])
+        except Exception:
+            continue
+        if found == entry["host_key_fingerprint"]:
+            matched = f"{entry['ip']} {parts[1]} {parts[2]}\n"
+            break
+    if matched is None:
+        return {"ok": False, "reason": "fingerprint_mismatch"}
+    known_hosts.parent.mkdir(parents=True, exist_ok=True)
+    known_hosts.write_text(matched, encoding="utf-8")
+    return {"ok": True, "reason": "pinned"}
+
+
+def _payload(raw: dict, entry: dict) -> dict:
+    if raw.get("ip") and raw.get("ip") != entry["ip"]:
+        return {"ok": False, "reason": "destination_mismatch"}
+    payload = {}
+    if raw.get("stdout"):
+        try:
+            payload = json.loads(raw["stdout"])
+        except json.JSONDecodeError:
+            return {"ok": False, "reason": "remote_unreadable"}
+    server = payload.get("server_id", raw.get("machine_id_hash12"))
+    database = payload.get("database", raw.get("database"))
+    if server != entry["machine_id_hash12"]:
+        return {"ok": False, "reason": "machine_id_mismatch"}
+    if database != entry["database_name"]:
+        return {"ok": False, "reason": "database_mismatch"}
+    return {"ok": True, "reason": "ready", "payload": payload}
+
+
+def prepare_delete(config: dict, label: str, *, receipt: str, user_id: int, ledger: Path,
+                   marker: Path, known_hosts: Path, runner, encrypt=None) -> dict:
     if "destination" in config:
         return {"ok": False, "reason": "operator_destination"}
     try:
@@ -96,24 +215,32 @@ def prepare_delete(config: dict, label: str, *, ledger: Path, marker: Path, know
         return {"ok": False, "reason": str(exc)}
     if last_stage(ledger) == "실행시작":
         return {"ok": False, "reason": "ledger_open"}
+    blocked = approval_block(stages_for(ledger, receipt, user_id))
+    if blocked:
+        return {"ok": False, "reason": blocked}
     if ledger.exists() and not copy_matches(ledger, marker):
         return {"ok": False, "reason": "copy_mismatch"}
+    if not known_hosts.is_file():
+        return {"ok": False, "reason": "host_unpinned"}
     args = ssh_args(entry, known_hosts)
-    if "StrictHostKeyChecking=yes" not in args:
-        return {"ok": False, "reason": "ssh_not_strict"}
-    observed = runner(ip=entry["ip"], fingerprint=entry["host_key_fingerprint"], args=args)
-    if observed.get("ip") != entry["ip"] or observed.get("fingerprint") != entry["host_key_fingerprint"]:
+    host = args[-1].split("@", 1)[-1]
+    if host != entry["ip"] or "StrictHostKeyChecking=yes" not in args:
         return {"ok": False, "reason": "destination_mismatch"}
-    if observed.get("machine_id_hash12") != entry["machine_id_hash12"]:
-        return {"ok": False, "reason": "machine_id_mismatch"}
-    return {"ok": True, "reason": "ready", "entry": {"ip": entry["ip"]}}
+    remote = remote_command(entry, label, receipt=receipt, user_id=user_id, execute=False, release=False)
+    if "--database-url" in remote or "--database " in remote:
+        return {"ok": False, "reason": "destination_argument"}
+    observed = runner(args + [remote])
+    checked = _payload(observed, entry)
+    if not checked.get("ok"):
+        return checked
+    return {"ok": True, "reason": "ready", "entry": {"ip": entry["ip"]}, "payload": checked.get("payload")}
 
 
 def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledger: Path,
                    marker: Path, known_hosts: Path, runner, encrypt, script) -> dict:
     prepared = prepare_delete(
-        config, label, ledger=ledger, marker=marker, known_hosts=known_hosts,
-        runner=runner, encrypt=encrypt,
+        config, label, receipt=receipt, user_id=user_id, ledger=ledger, marker=marker,
+        known_hosts=known_hosts, runner=runner, encrypt=encrypt,
     )
     if not prepared.get("ok"):
         return {**prepared, "called": False, "committed": False}
@@ -121,6 +248,8 @@ def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
         append_stage(ledger, receipt, user_id, "실행시작", False)
     except OSError:
         return {"ok": False, "reason": "ledger_write_failed", "called": False, "committed": False}
+    except ValueError:
+        return {"ok": False, "reason": "bad_transition", "called": False, "committed": False}
     result = script()
     committed = bool(result.get("committed"))
     stage = "완료" if result.get("ok") and committed else "실패"
@@ -162,3 +291,135 @@ def reapply_targets(ledger: Path) -> list[dict]:
         if item["stage"] in {"실행시작", "완료"}:
             chosen.append(item)
     return chosen
+
+
+def _refuse_destination(argv: list[str]) -> bool:
+    for arg in argv:
+        if arg.split("=", 1)[0] in _DESTINATION_FLAGS:
+            return True
+    return False
+
+
+def _print(result: dict) -> int:
+    print(json.dumps({k: v for k, v in result.items() if k != "entry"}, ensure_ascii=False))
+    return 0 if result.get("ok") else 2
+
+
+def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if _refuse_destination(raw):
+        return _print({"ok": False, "reason": "destination_argument", "committed": False})
+    parser = argparse.ArgumentParser(description="무료 삭제 PC 래퍼")
+    parser.add_argument("command", choices=(
+        "confirm-identity", "approve", "withdraw", "pin-host", "dry-run", "execute", "recover", "reapply",
+    ))
+    parser.add_argument("--label", required=True)
+    parser.add_argument("--receipt", default="")
+    parser.add_argument("--user", type=int, default=0)
+    parser.add_argument("--post-fp", default="")
+    parser.add_argument("--comment-fp", default="")
+    parser.add_argument("--service-started-at", default="")
+    args = parser.parse_args(raw)
+    root = ledger_dir()
+    config_path = Path(os.environ.get("U5_WRAPPER_CONFIG", "").strip() or (root / "wrapper.json"))
+    ledger = root / "ledger.txt"
+    marker = root / "ledger.sha"
+    known = root / f"known_hosts_{args.label}"
+    config = load_config(config_path)
+    try:
+        if args.command == "pin-host":
+            return _print(pin_host(_entry(config, args.label), known, keyscan=keyscan or _keyscan))
+        if args.command == "confirm-identity":
+            append_stage(ledger, args.receipt, args.user, "본인확인완료", False)
+            return _print({"ok": True, "reason": "본인확인완료"})
+        if args.command == "approve":
+            append_stage(ledger, args.receipt, args.user, "삭제승인", False)
+            return _print({"ok": True, "reason": "삭제승인"})
+        if args.command == "withdraw":
+            append_stage(ledger, args.receipt, args.user, "철회", False)
+            return _print({"ok": True, "reason": "철회"})
+    except ValueError:
+        return _print({"ok": False, "reason": "bad_transition"})
+    if args.command == "reapply":
+        calls = []
+
+        def run_delete(item):
+            observed = (runner or _ssh)(_reapply_args(config, args.label, known, item))
+            calls.append(item["user_id"])
+            payload = json.loads(observed["stdout"]) if observed.get("stdout") else observed
+            if payload.get("reason") == "absent":
+                return {"ok": True, "reason": "already_gone"}
+            return payload
+
+        result = reapply(ledger, user_exists=lambda user_id: True, run_delete=run_delete)
+        result["ok"] = bool(result["open_service"])
+        result["called_users"] = calls
+        return _print(result)
+    if args.command == "dry-run":
+        return _print(prepare_delete(
+            config, args.label, receipt=args.receipt, user_id=args.user, ledger=ledger,
+            marker=marker, known_hosts=known, runner=runner or _ssh,
+        ))
+    if args.command == "recover":
+        prepared = prepare_delete(
+            config, args.label, receipt=args.receipt, user_id=args.user, ledger=ledger,
+            marker=marker, known_hosts=known, runner=runner or _ssh,
+        )
+        if not prepared.get("ok"):
+            return _print(prepared)
+        entry = _entry(config, args.label)
+        remote = remote_command(
+            entry, args.label, receipt=args.receipt, user_id=args.user, execute=True,
+            release=True, service_started_at=args.service_started_at,
+        )
+        observed = (runner or _ssh)(ssh_args(entry, known) + [remote])
+        payload = json.loads(observed["stdout"]) if observed.get("stdout") else observed
+        return _print(payload)
+    if args.command == "execute":
+        entry = _entry(config, args.label)
+        remote = remote_command(
+            entry, args.label, receipt=args.receipt, user_id=args.user, execute=True, release=False,
+            post_fp=args.post_fp, comment_fp=args.comment_fp,
+        )
+
+        def script():
+            observed = (runner or _ssh)(ssh_args(entry, known) + [remote])
+            if observed.get("stdout"):
+                return json.loads(observed["stdout"])
+            return observed
+
+        return _print(execute_delete(
+            config, args.label, receipt=args.receipt, user_id=args.user, ledger=ledger,
+            marker=marker, known_hosts=known, runner=runner or _ssh,
+            encrypt=encrypt or _encrypt, script=script,
+        ))
+    return _print({"ok": False, "reason": "unknown_command"})
+
+
+def _reapply_args(config, label, known, item) -> list[str]:
+    entry = _entry(config, label)
+    remote = remote_command(entry, label, receipt=item["receipt"], user_id=item["user_id"], execute=False, release=False)
+    return ssh_args(entry, known) + [remote]
+
+
+def _ssh(args: list[str]) -> dict:
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=120, check=False)
+    return {"stdout": proc.stdout, "returncode": proc.returncode}
+
+
+def _keyscan(ip: str) -> str:
+    proc = subprocess.run(["ssh-keyscan", "-T", "5", ip], capture_output=True, text=True, timeout=20, check=False)
+    return proc.stdout
+
+
+def _encrypt(raw: bytes) -> None:
+    dest = Path(r"G:\CH2_backup\deletion_ledger")
+    dest.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["gpg", "--batch", "--yes", "-e", "-r", "ch2-platform-backup-2026", "--output", str(dest / "ledger.txt.gpg")],
+        input=raw, check=True,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
