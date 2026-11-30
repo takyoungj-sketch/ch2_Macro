@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.ai.panel_capabilities import get_panel_capability
+from app.ai.prediction_narrative import interval_percent, screen_round_manwon
 from app.ai.schemas import AiContext, AiDiagnosticPack
 from app.config import settings
 
@@ -246,6 +247,16 @@ def soft_facts_snapshot(
     prediction = facts.get("prediction")
     if isinstance(prediction, dict):
         snapshot["prediction"] = prediction
+    elif panel == "PredictionCard" and facts.get("y_hat") is not None:
+        shown = {
+            key: screen_round_manwon(facts.get(key))
+            for key in ("y_hat", "pi_lower", "pi_upper", "ci_lower", "ci_upper")
+            if facts.get(key) is not None
+        }
+        percent = interval_percent(facts.get("interval_level"))
+        if percent is not None:
+            shown["interval_level"] = f"{percent / 100:.2f}"
+        snapshot["prediction"] = shown
     base_screen = _base_screen_brief(facts)
     if base_screen:
         snapshot["base_screen"] = base_screen

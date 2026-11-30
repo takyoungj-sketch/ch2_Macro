@@ -21,6 +21,7 @@ import {
 } from "../ui-window/resizableWindow";
 import "./aiAssistantPanel.css";
 import insightCatalog from "../insight-catalog.json";
+import { displayAssetType } from "./assetLabel";
 
 type ChatMessage = { role: "user" | "assistant"; text: string; meta?: AiChatResponse; contextLabel?: string; contextDetails?: string };
 
@@ -36,7 +37,7 @@ function answerContextLabel(context: AiContextPayload): string {
   const delivered = Object.keys(context.facts ?? {}).some((key) => key !== "base_screen");
   if (!context.scope?.region_label && !delivered) return [app, "이 화면의 통계가 AI에 전달되지 않았습니다"].filter(Boolean).join(" · ");
   const windowYears = years ?? (context.scope?.period as Record<string, unknown> | undefined)?.window_years;
-  return [app, context.scope?.region_label || "지역 미선택", context.scope?.asset_type, label, windowYears != null ? `${windowYears}년 구간` : null, typeof period === "string" ? period : null].filter(Boolean).join(" · ");
+  return [app, context.scope?.region_label || "지역 미선택", displayAssetType(context.scope?.asset_type), label, windowYears != null ? `${windowYears}년 구간` : null, typeof period === "string" ? period : null].filter(Boolean).join(" · ");
 }
 
 const PANEL_DISCLAIMER = "본 답변은 시장통계 해석이며 감정평가를 대체하지 않습니다.";

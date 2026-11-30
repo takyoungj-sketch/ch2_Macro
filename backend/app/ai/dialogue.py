@@ -14,6 +14,7 @@ from typing import Any
 
 from app.ai import llm
 from app.ai.knowledge.product import format_all_domain_cards, product_knowledge_pack
+from app.ai.prediction_narrative import interval_percent, screen_round_manwon
 from app.ai.schemas import AiChatRequest, AiChatResponse, AiContext, EvidenceItem
 from app.ai.sessions import AiSession, SessionTurn
 from app.ai.usage_log import (
@@ -790,13 +791,24 @@ def _regional_regression(result: ScreenEvidence, raw: dict) -> None:
 def _prediction(result: ScreenEvidence, raw: dict, unit: str) -> None:
     result.context["화면"] = "조건별 추정"
     result.notes.append(f"추정값은 열린 회귀모형에 입력 조건을 넣은 결과다. 단위는 {unit}이다.")
+    # 복합 예측만 화면과 같이 만원 정수로 넘긴다. 토지 지역회귀의 만원/㎡는 그대로 둔다.
+    round_money = unit == "만원"
     for key, label in (
         ("y_hat", "모형 추정값"), ("pi_lower", "예측구간 하한"), ("pi_upper", "예측구간 상한"),
         ("ci_lower", "신뢰구간 하한"), ("ci_upper", "신뢰구간 상한"),
     ):
-        result.number(label, raw.get(key), unit)
+        value = raw.get(key)
+        if round_money:
+            value = screen_round_manwon(value)
+        result.number(label, value, unit)
+    if round_money:
+        percent = interval_percent(raw.get("interval_level"))
+        if percent is not None:
+            shown = f"{percent / 100:.2f}"
+            result.text("interval_level", shown)
+            result.context["interval_level"] = shown
     result.number("적합 표본", raw.get("regression_n") if raw.get("regression_n") is not None else raw.get("n"), "건")
-    y_hat = raw.get("y_hat")
+    y_hat = screen_round_manwon(raw.get("y_hat")) if round_money else raw.get("y_hat")
     if isinstance(y_hat, (int, float)) and y_hat <= 0:
         # B-01: 음수·0 추정을 「추정금액」으로 단정하지 않는다.
         result.notes.append(

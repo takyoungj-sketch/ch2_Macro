@@ -130,3 +130,86 @@ def test_interval_guidance_stays_on_the_prediction_panel():
     assert marker not in collective
     assert "용도지역" in land
     assert "단지/코호트" in collective
+
+
+def test_prediction_evidence_keeps_the_selected_level_and_rounds_like_the_screen():
+    from app.ai.dialogue import _screen
+    from app.ai.schemas import AiContext
+
+    evidence = _screen(AiContext(
+        app="built",
+        panel="PredictionCard",
+        scope={"region_label": "대전 중구", "asset_type": "commercial,detached"},
+        facts={
+            "y_hat": 38752.12,
+            "pi_lower": 26499.975,
+            "pi_upper": 51000.4,
+            "ci_lower": 30000.5,
+            "ci_upper": 40000.2,
+            "interval_level": 0.7,
+            "n": 88,
+        },
+    ))
+    text = "\n".join(evidence.facts)
+    assert "interval_level: 0.70" in text
+    assert evidence.context["interval_level"] == "0.70"
+    assert "38752.12" not in text
+    assert "38752만원" in text
+    assert "26499.975" not in text
+    assert "26500만원" in text
+    assert "30001만원" in text
+    assert "0.80" not in text
+    assert "0.95" not in text
+
+
+def test_missing_interval_level_is_not_invented_for_the_assistant():
+    from app.ai.dialogue import _screen
+    from app.ai.schemas import AiContext
+
+    evidence = _screen(AiContext(
+        app="built",
+        panel="PredictionCard",
+        scope={"region_label": "대전 중구"},
+        facts={"y_hat": 1000.4, "pi_lower": 800.2, "pi_upper": 1200.2, "n": 10},
+    ))
+    text = "\n".join(evidence.facts)
+    assert "interval_level" not in text
+    assert "interval_level" not in evidence.context
+    assert "1000만원" in text
+    assert "1000.4" not in text
+
+
+def test_land_prediction_amounts_are_not_rewritten():
+    from app.ai.dialogue import _screen
+    from app.ai.schemas import AiContext
+
+    evidence = _screen(AiContext(
+        app="land",
+        panel="RegionalRegressionModal",
+        scope={"region_label": "강남구"},
+        facts={"ran": True, "n": 10, "prediction": {"y_hat": 12.34, "interval_level": 0.8}},
+    ))
+    text = "\n".join(evidence.facts)
+    assert "12.34" in text
+    assert "interval_level" not in text
+
+
+def test_open_mode_snapshot_keeps_the_selected_level():
+    from app.ai.open_mode import soft_facts_snapshot
+    from app.ai.schemas import AiContext, AiDiagnosticPack
+
+    bundle = AiDiagnosticPack(
+        bundle_id="prediction_explain", panel="PredictionCard", app="built",
+        summary_lines=[], diagnostics={},
+    )
+    present = soft_facts_snapshot(bundle, scope_label="중구", context=AiContext(
+        app="built", panel="PredictionCard",
+        facts={"y_hat": 10.6, "pi_lower": 1.2, "pi_upper": 3, "ci_lower": 4, "ci_upper": 5, "interval_level": 0.8},
+    ))
+    assert present["prediction"]["interval_level"] == "0.80"
+    assert present["prediction"]["y_hat"] == 11
+    missing = soft_facts_snapshot(bundle, scope_label="중구", context=AiContext(
+        app="built", panel="PredictionCard",
+        facts={"y_hat": 10, "pi_lower": 1, "pi_upper": 2, "ci_lower": 3, "ci_upper": 4},
+    ))
+    assert "interval_level" not in missing["prediction"]
