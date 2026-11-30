@@ -73,6 +73,22 @@ def test_purpose_settings_fall_back_to_the_global_model(monkeypatch):
     assert "temperature" not in payload
 
 
+def test_non_numeric_price_override_skips_that_tier_only(monkeypatch, caplog):
+    monkeypatch.setattr(settings, "ai_model_prices_override", json.dumps({
+        "future-model": {
+            "standard": {"input": "not-a-number", "output": 1},
+            "batch": {"input": 1, "cached_input": 0.1, "output": 2},
+        },
+        "gpt-5-mini": {"standard": {"input": "nope", "output": 1}},
+    }))
+    with caplog.at_level("WARNING"):
+        assert price_of("future-model", "standard") is None
+        assert price_of("future-model", "batch").output == 2
+        kept = estimate_usd(model="gpt-5-mini", prompt_tokens=1_000_000, completion_tokens=0)
+    assert kept == 0.25
+    assert "건너뜁니다" in caplog.text
+
+
 def test_cached_input_is_cheaper_on_the_standard_rate():
     full = estimate_usd(model="gpt-5-mini", prompt_tokens=1000, completion_tokens=100, cached_tokens=0)
     cached = estimate_usd(model="gpt-5-mini", prompt_tokens=1000, completion_tokens=100, cached_tokens=500)

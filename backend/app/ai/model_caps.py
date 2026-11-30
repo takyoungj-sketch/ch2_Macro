@@ -147,11 +147,29 @@ def _caps_table() -> dict[str, Caps]:
     return table
 
 
+def _number(value) -> float:
+    if isinstance(value, bool) or isinstance(value, (list, dict)):
+        raise TypeError
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            raise ValueError
+    return float(value)
+
+
 def _price(spec: dict) -> Price | None:
     if not isinstance(spec, dict) or "input" not in spec or "output" not in spec:
         return None
     cached = spec.get("cached_input", spec.get("cached"))
-    return Price(float(spec["input"]), None if cached is None else float(cached), float(spec["output"]))
+    try:
+        return Price(
+            _number(spec["input"]),
+            None if cached is None else _number(cached),
+            _number(spec["output"]),
+        )
+    except (TypeError, ValueError):
+        _LOG.warning("AI_MODEL_PRICES_OVERRIDE 숫자가 아닌 값은 그 구간만 건너뜁니다")
+        return None
 
 
 def _price_table() -> dict[str, dict[str, Price]]:
