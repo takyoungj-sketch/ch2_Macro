@@ -104,3 +104,30 @@ FieldNote 사진 월 한도는 유료 500, 체험 125, 관리자 1000이다. 구
 
 운영 서버의 `OPENAI_MODEL`, `AI_REASONING_EFFORT`, FieldNote 모델은 읽지 않았다. 개발 값은 위 A와 같다.
 운영 모델을 바꾸거나 배포하는 일은 하지 않았다. T 승인 전이다.
+
+## 보완 v1
+
+기준은 보완지시서 v1이다. 푸시, 배포, `config.py` 기본 모델, 운영 `.env`, AI 지침·지식, 앱 코드는 건드리지 않았다. 지시서가 적어 둔 운영 사실은 그대로 적는다. 운영은 Macro 대화·설명과 FieldNote 사진이 `gpt-5-mini` 하나다. 개인 한도는 운영에서 켜져 있다. 11월 서버 사용은 59/200회, 372원이다.
+
+위의 "없는 모델은 override로만 추가한다"는 첫 구현 기준이다. 보완 뒤 표 밖 기본은 `max_completion_tokens`만 보낸다.
+
+| 항목 | 커밋 | 확인 |
+|---|---|---|
+| A. 표 밖 호출 형태 | `988be070` | `test_model_caps.py` 통과. `chat-latest` 실호출 HTTP 200, 응답 모델 `chat-latest`. 요청에 temperature와 reasoning_effort 없음 |
+| B. 가격 숫자 검증 | `ffcc3964` | `test_non_numeric_price_override_skips_that_tier_only` 통과. 잘못된 standard는 건너뛰고 batch와 gpt-5-mini 추정은 남음 |
+| C. 사진 속성 정규화 | `ff1666aa` | `test_fieldnote_photo_attributes.py` 5건 통과. 재측정은 `COMPARE_FIELDNOTE_ATTR.md` |
+| D. 멈춘 시험 | 코드 변경 없음 | main `991bb687`과 이 브랜치 모두 완주 |
+
+A. `gpt-4o`, `gpt-4.1`은 표에 `max_tokens`와 temperature로 남아 있다. 코드가 모델 이름이 없을 때 쓰는 `gpt-4o-mini`는 `gpt-4o` 접두어에 걸리고, 그 밖에 하드코드된 옛 모델 ID는 없었다. 새 행은 넣지 않았다.
+
+운영 절차: 새 모델은 운영에 넣기 전에 개발에서 1회 호출해 확인한다. 그래도 거절되면 `AI_MODEL_CAPS_OVERRIDE`로 호출 형태를 지정한다.
+
+B. `AI_MODEL_PRICES_OVERRIDE`에서 숫자가 아닌 값은 경고 후 그 구간만 빠진다. 가격표 전체와 다른 모델의 `estimate_usd`는 그대로다. 재현에 쓰인 `future-model` standard `"not-a-number"`는 `gpt-5-mini` 추정을 깨지 않았다.
+
+C. 정규화는 사진 기능(`photo_analysis_image`) 응답의 `choices[0].message.content`만 고친다. short와 long은 같은 기능이라 둘 다 탄다. legacy 사용자 문장과 format 2는 둘 다 `_proxy_openai`로 돌아오므로 같은 지점이다. 주소표와 문구는 기능이 달라 그대로다. 앱이 `rawText`로 저장하는 문자열은 그 content다. 알려진 필드(`object_kind`, `primary_name`, `summary`, `evidence` 등)는 남기고 `attributes`만 맞춘다. 이미 맞는 배열은 바이트도 유지한다.
+
+재측정 27건(9장 × gpt-5-mini, gpt-6-luna, gpt-6.1-terra, low 각 1회)은 모두 객체 배열이었고 전후 표시 개수가 같았다. 자세한 표는 `COMPARE_FIELDNOTE_ATTR.md`다.
+
+표시 확인: 앱은 빈 label을 버리고 12개까지 그린다. 문자열 항목의 label은 "특징"으로 두어 설치본에서도 한 줄이 나오게 했다. 맞는 배열은 4개로 자르지 않는다. 다른 모양에서 만들 때만 4개까지이며, 그 잘림은 앱을 멈추지 않는다.
+
+D. 검수에서 30초 넘게 멈춘 `test_concurrent_final_unit`, `test_fieldnote_bundle_photo_settlement_and_failure`를 Windows, Python 3.14.4에서 다시 돌렸다. main `991bb687`은 1.41초, 이 브랜치는 1.09초에 둘 다 통과했다. 이 브랜치만의 멈춤이 아니라 여기서는 재현되지 않았다. 고치지 않았다. 같은 날 최종 트리에서 이 두 시험과 능력·속성 시험을 같이 돌리면 14건이 1.13초에 통과했다.
