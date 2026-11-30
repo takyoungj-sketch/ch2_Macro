@@ -30,9 +30,11 @@ def test_temperature_only_when_the_model_allows_none():
     assert "temperature" not in blocked
 
 
-def test_unknown_model_stays_on_the_old_parameter_shape():
-    body = chat_params("future-model", effort="low", temperature=0.2, max_tokens=50)
-    assert body == {"max_tokens": 50, "temperature": 0.2}
+def test_unknown_model_uses_completion_tokens_without_sampling_params():
+    body = chat_params("chat-latest", effort="low", temperature=0.2, max_tokens=50)
+    assert body == {"max_completion_tokens": 50}
+    assert "temperature" not in body and "reasoning_effort" not in body
+    assert chat_params("gpt-4o-mini", effort="low", temperature=0.2, max_tokens=50)["max_tokens"] == 50
     assert price_of("future-model") is None
     assert token_usd("future-model", prompt_tokens=10, completion_tokens=10) is None
 

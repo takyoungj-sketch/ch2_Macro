@@ -136,7 +136,7 @@ def _caps_table() -> dict[str, Caps]:
         if not isinstance(prefix, str) or not isinstance(spec, dict):
             continue
         key = prefix.lower()
-        base = table.get(key) or Caps("max_tokens", (), "always", False)
+        base = table.get(key) or Caps("max_completion_tokens", (), "never", False)
         efforts = spec.get("efforts", spec.get("reasoning_efforts", base.efforts))
         table[key] = Caps(
             token_param=str(spec.get("token_param", base.token_param)),
@@ -171,7 +171,8 @@ def _price_table() -> dict[str, dict[str, Price]]:
 
 
 def caps_for(model: str) -> Caps:
-    return _match(_caps_table(), model) or Caps("max_tokens", (), "always", False)
+    # 표 밖은 최신 호출 형태다. max_tokens·temperature가 필요한 모델은 표에 둔다.
+    return _match(_caps_table(), model) or Caps("max_completion_tokens", (), "never", False)
 
 
 def price_of(model: str, tier: str = "standard") -> Price | None:
