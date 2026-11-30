@@ -131,15 +131,39 @@ def test_session_owner_cannot_read_or_select_another_owners_id():
 
 
 def test_browser_owner_cookie_and_signed_user_are_distinct(monkeypatch):
+    from fastapi import HTTPException
     from app.ai.router import _owner
-    monkeypatch.setattr("app.ai.router.decode_access_token", lambda token: {"sub": "101"} if token == "signed-test-user" else None)
+
+    class _Row:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return {"id": 101, "email": "a@example.test", "nickname": "n", "role": "member", "provider": "google"}
+
+    class _DB:
+        def execute(self, *args, **kwargs):
+            return _Row()
+
+        def close(self):
+            return None
+
     request = Request({"type": "http", "scheme": "http", "headers": [], "path": "/api/ai/chat"})
     response = Response()
     owner = _owner(request, response)
     assert owner.startswith("browser:") and len(owner.split(":", 1)[1]) == 43
     assert "HttpOnly" in response.headers["set-cookie"]
-    request = Request({"type": "http", "scheme": "http", "headers": [(b"cookie", b"ch2_session=signed-test-user")], "path": "/api/ai/chat"})
-    assert _owner(request, Response()) == "user:101"
+    signed = Request({"type": "http", "scheme": "http", "headers": [(b"cookie", b"ch2_session=signed-test-user")], "path": "/api/ai/chat"})
+    monkeypatch.setattr("app.platform.db.get_platform_session_factory", lambda: None)
+    with pytest.raises(HTTPException) as exc:
+        _owner(signed, Response())
+    assert exc.value.status_code == 503
+    monkeypatch.setattr("app.platform.db.get_platform_session_factory", lambda: (lambda: _DB()))
+    monkeypatch.setattr(
+        "app.platform.deps.decode_access_token",
+        lambda token: {"sub": "101"} if token == "signed-test-user" else None,
+    )
+    assert _owner(signed, Response()) == "user:101"
 
 
 def test_session_turns_are_bounded():

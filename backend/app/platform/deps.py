@@ -53,6 +53,49 @@ def get_optional_user(
     )
 
 
+def presented_token(request: Request) -> str | None:
+    cookie = request.cookies.get(COOKIE_NAME) or ""
+    auth = request.headers.get("authorization") or ""
+    bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if cookie and bearer:
+        left = decode_access_token(cookie) or {}
+        right = decode_access_token(bearer) or {}
+        if left.get("sub") and right.get("sub") and str(left["sub"]) != str(right["sub"]):
+            raise HTTPException(401, "계정을 확인할 수 없습니다.")
+    return cookie or bearer or None
+
+
+def get_user_if_presented(
+    request: Request,
+    db: Session = Depends(get_platform_db),
+) -> CurrentUser | None:
+    """토큰이 없으면 비로그인이다. 토큰이 있는데 행이 없거나 서명이 깨지면 401, 회원 DB 장애면 503이다."""
+    token = presented_token(request)
+    if not token:
+        return None
+    payload = decode_access_token(token)
+    if not payload or not str(payload.get("sub", "")).isdigit():
+        raise HTTPException(401, "계정을 확인할 수 없습니다.")
+    try:
+        row = db.execute(
+            text("SELECT id, email, nickname, role, provider FROM users WHERE id = :id"),
+            {"id": int(payload["sub"])},
+        ).mappings().first()
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "회원 정보를 확인하지 못했습니다.")
+    if not row:
+        raise HTTPException(401, "계정을 확인할 수 없습니다.")
+    return CurrentUser(
+        id=int(row["id"]),
+        email=str(row["email"]),
+        nickname=str(row["nickname"]),
+        role=str(row["role"]),
+        provider=str(row["provider"] or "google"),
+    )
+
+
 def require_user(user: CurrentUser | None = Depends(get_optional_user)) -> CurrentUser:
     if user is None:
         raise HTTPException(401, "로그인이 필요합니다.")
