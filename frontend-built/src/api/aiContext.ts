@@ -1,4 +1,9 @@
 import type { AiContextPayload, AiPurpose } from "@ch2/ai-assistant/aiClient";
+
+function screenManwon(value: number | null | undefined): number | undefined {
+  if (value == null || !Number.isFinite(value)) return undefined;
+  return Math.round(value);
+}
 import type {
   RegressionCompareResponse,
   RegressionPredictResponse,
@@ -118,6 +123,12 @@ export function buildBuiltPredictionContext(
     },
     facts: {
       ...predict,
+      y_hat: screenManwon(predict.y_hat),
+      pi_lower: screenManwon(predict.pi_lower),
+      pi_upper: screenManwon(predict.pi_upper),
+      ci_lower: screenManwon(predict.ci_lower),
+      ci_upper: screenManwon(predict.ci_upper),
+      interval_level: predict.interval_level,
       regression_n: opts.regressionN,
       adj_r_squared: opts.adjR2 ?? undefined,
     },
