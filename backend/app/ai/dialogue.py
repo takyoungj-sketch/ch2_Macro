@@ -802,11 +802,11 @@ def _prediction(result: ScreenEvidence, raw: dict, unit: str) -> None:
             value = screen_round_manwon(value)
         result.number(label, value, unit)
     if round_money:
+        # 글 근거로 넣으면 {{current.fN}} 인용이 빈칸이 되고, 0.80만 있으면 모델이 쓴 80%는 근거 없는 숫자가 된다.
         percent = interval_percent(raw.get("interval_level"))
         if percent is not None:
-            shown = f"{percent / 100:.2f}"
-            result.text("interval_level", shown)
-            result.context["interval_level"] = shown
+            result.number("범위 수준", percent, "%")
+            result.context["범위 수준"] = f"{percent}%"
     result.number("적합 표본", raw.get("regression_n") if raw.get("regression_n") is not None else raw.get("n"), "건")
     y_hat = screen_round_manwon(raw.get("y_hat")) if round_money else raw.get("y_hat")
     if isinstance(y_hat, (int, float)) and y_hat <= 0:

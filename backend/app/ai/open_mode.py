@@ -255,7 +255,7 @@ def soft_facts_snapshot(
         }
         percent = interval_percent(facts.get("interval_level"))
         if percent is not None:
-            shown["interval_level"] = f"{percent / 100:.2f}"
+            shown["범위 수준"] = f"{percent}%"
         snapshot["prediction"] = shown
     base_screen = _base_screen_brief(facts)
     if base_screen:
