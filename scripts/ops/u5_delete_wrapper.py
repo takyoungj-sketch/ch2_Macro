@@ -15,7 +15,7 @@ import os
 import shlex
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 STAGES = ("본인확인완료", "삭제승인", "철회", "실행시작", "완료", "실패")
@@ -28,6 +28,8 @@ TRANSITIONS = {
 }
 REMOTE_ROOT = "/opt/ch2_Macro/backend"
 LEDGER_DIR = Path(r"D:\CH2_backup\deletion_ledger")
+KST = timezone(timedelta(hours=9))
+OPEN_OK = {"재적용 불필요(삭제 유지)", "커밋 확인"}
 _DESTINATION_FLAGS = ("--database-url", "--database", "--ip", "--host", "--destination")
 
 
@@ -264,19 +266,50 @@ def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
     }
 
 
-def reapply(ledger: Path, *, user_exists, run_delete) -> dict:
-    blocked = []
-    finished = []
+def _payload_dict(observed) -> dict | None:
+    if not isinstance(observed, dict):
+        return None
+    raw = observed.get("stdout")
+    if raw is None and ("ok" in observed or "reason" in observed or "committed" in observed):
+        return observed
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def reapply_accounts(ledger: Path, *, invoke, write_report) -> dict:
+    """복원 재적용. 장부 단계는 바꾸지 않는다."""
+    rows = []
     for item in reapply_targets(ledger):
-        if not user_exists(item["user_id"]):
-            finished.append({**item, "reason": "already_gone"})
+        if item["stage"] == "실행시작":
+            rows.append({**item, "class": "운영자 확인 필요", "committed": False})
             continue
-        result = run_delete(item)
-        if result.get("unclear") or not result.get("ok"):
-            blocked.append({**item, "reason": result.get("reason") or "refused"})
+        dry = _payload_dict(invoke(item, False))
+        if dry is None:
+            rows.append({**item, "class": "막힘", "committed": False})
+            continue
+        if dry.get("reason") == "absent":
+            rows.append({**item, "class": "재적용 불필요(삭제 유지)", "committed": False})
+            continue
+        if not (dry.get("ok") and dry.get("reason") == "ready"):
+            rows.append({**item, "class": "막힘", "committed": False})
+            continue
+        done = _payload_dict(invoke(item, True))
+        committed = bool(done and done.get("committed") is True)
+        if done and done.get("ok") and committed:
+            rows.append({**item, "class": "커밋 확인", "committed": True})
         else:
-            finished.append({**item, "reason": "reapplied"})
-    return {"open_service": not blocked, "blocked": blocked, "finished": finished}
+            rows.append({**item, "class": "막힘", "committed": committed})
+    try:
+        copied = bool(write_report(rows))
+    except Exception:
+        copied = False
+    open_service = copied and all(row["class"] in OPEN_OK for row in rows)
+    return {"open_service": open_service, "rows": rows, "copied": copied, "ok": open_service}
 
 
 def reapply_targets(ledger: Path) -> list[dict]:
@@ -341,20 +374,30 @@ def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=No
     except ValueError:
         return _print({"ok": False, "reason": "bad_transition"})
     if args.command == "reapply":
-        calls = []
+        entry = _entry(config, args.label)
 
-        def run_delete(item):
-            observed = (runner or _ssh)(_reapply_args(config, args.label, known, item))
-            calls.append(item["user_id"])
-            payload = json.loads(observed["stdout"]) if observed.get("stdout") else observed
-            if payload.get("reason") == "absent":
-                return {"ok": True, "reason": "already_gone"}
-            return payload
+        def invoke(item, execute):
+            remote = remote_command(
+                entry, args.label, receipt=item["receipt"], user_id=item["user_id"],
+                execute=execute, release=False, post_fp=args.post_fp, comment_fp=args.comment_fp,
+            )
+            return (runner or _ssh)(ssh_args(entry, known) + [remote])
 
-        result = reapply(ledger, user_exists=lambda user_id: True, run_delete=run_delete)
-        result["ok"] = bool(result["open_service"])
-        result["called_users"] = calls
-        return _print(result)
+        def write_report(rows):
+            stamp = datetime.now(KST).strftime("%Y%m%dT%H%M%S")
+            report = root / f"reapply_{stamp}.txt"
+            suffix = 0
+            while report.exists():
+                suffix += 1
+                report = root / f"reapply_{stamp}_{suffix}.txt"
+            lines = [
+                f"{row['receipt']}\t{row['user_id']}\t{row['class']}\t{str(bool(row['committed'])).lower()}"
+                for row in rows
+            ]
+            report.write_bytes(("\n".join(lines) + ("\n" if lines else "")).encode("utf-8"))
+            return write_copy(report, report.with_name(report.name + ".sha"), encrypt or _encrypt)
+
+        return _print(reapply_accounts(ledger, invoke=invoke, write_report=write_report))
     if args.command == "dry-run":
         return _print(prepare_delete(
             config, args.label, receipt=args.receipt, user_id=args.user, ledger=ledger,
@@ -394,12 +437,6 @@ def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=No
             encrypt=encrypt or _encrypt, script=script,
         ))
     return _print({"ok": False, "reason": "unknown_command"})
-
-
-def _reapply_args(config, label, known, item) -> list[str]:
-    entry = _entry(config, label)
-    remote = remote_command(entry, label, receipt=item["receipt"], user_id=item["user_id"], execute=False, release=False)
-    return ssh_args(entry, known) + [remote]
 
 
 def _ssh(args: list[str]) -> dict:
