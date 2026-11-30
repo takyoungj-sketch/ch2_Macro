@@ -196,7 +196,7 @@ def test_wrapper_writes_start_before_the_script_and_blocks_a_bad_copy(tmp_path):
 
     done = wrapper.execute_delete(
         config, "prod", receipt="R9", user_id=9, ledger=ledger, marker=marker,
-        known_hosts=known, runner=runner, encrypt=lambda raw: (_ for _ in ()).throw(OSError("copy")),
+        known_hosts=known, runner=runner, encrypt=lambda raw, dest: (_ for _ in ()).throw(OSError("copy")),
         script=script,
     )
     assert done["called"] and done["committed"] and done["copied"] is False
@@ -348,7 +348,12 @@ def _stage_line(receipt, user_id, stage, committed="false"):
     return f"{receipt}\t{user_id}\t2026-11-30T10:00:00+09:00\t{stage}\t{committed}"
 
 
-def _run_reapply(wrapper, tmp_path, monkeypatch, lines, responses, encrypt=lambda raw: raw):
+def _save_copy(raw, dest):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(raw)
+
+
+def _run_reapply(wrapper, tmp_path, monkeypatch, lines, responses, encrypt=None):
     import contextlib
     import io
 
@@ -377,7 +382,10 @@ def _run_reapply(wrapper, tmp_path, monkeypatch, lines, responses, encrypt=lambd
 
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        code = wrapper.main(["reapply", "--label", "prod"], runner=runner, encrypt=encrypt)
+        code = wrapper.main(
+            ["reapply", "--label", "prod"], runner=runner,
+            encrypt=encrypt or _save_copy, copy_root=tmp_path / "copies",
+        )
     return {
         "code": code,
         "body": json.loads(buf.getvalue()),
@@ -475,7 +483,7 @@ def test_reapply_leaves_a_withdrawn_user_out(tmp_path, monkeypatch):
 def test_reapply_blocks_when_the_copy_cannot_be_written(tmp_path, monkeypatch):
     wrapper = _wrapper()
 
-    def refuse(raw):
+    def refuse(raw, dest):
         raise OSError("copy")
 
     done = _run_reapply(wrapper, tmp_path, monkeypatch, [_stage_line("R1", 7, "완료", "true")], [
@@ -486,3 +494,109 @@ def test_reapply_blocks_when_the_copy_cannot_be_written(tmp_path, monkeypatch):
     assert done["body"]["open_service"] is False
     assert done["code"] != 0
     assert done["same_ledger"] is True
+
+
+def test_copy_check_stays_on_the_ledger_marker(tmp_path):
+    wrapper = _wrapper()
+    ledger = tmp_path / "ledger.txt"
+    ledger.write_bytes(b"ledger\n")
+    marker = tmp_path / "ledger.sha"
+    marker.write_text(wrapper.ledger_digest(ledger), encoding="utf-8")
+    (tmp_path / "reapply_20261130T120000.txt.sha").write_text("other\n", encoding="utf-8")
+    (tmp_path / "reapply_20261130T120000.txt.gpg").write_bytes(b"cipher")
+    assert wrapper.copy_matches(ledger, marker) is True
+
+
+def test_reapply_rejects_an_encrypt_that_writes_nothing(tmp_path, monkeypatch):
+    wrapper = _wrapper()
+
+    def noop(raw, dest):
+        return None
+
+    done = _run_reapply(wrapper, tmp_path, monkeypatch, [_stage_line("R1", 7, "완료", "true")], [
+        {"ok": True, "committed": False, "reason": "ready"},
+        {"ok": True, "committed": True, "reason": "deleted"},
+    ], encrypt=noop)
+    assert done["body"]["copied"] is False
+    assert done["body"]["open_service"] is False
+    assert done["code"] != 0
+    assert list((tmp_path / "copies").glob("*.gpg")) == []
+
+
+def test_reapply_rejects_an_encrypt_that_changes_the_ledger_copy(tmp_path, monkeypatch):
+    wrapper = _wrapper()
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    original = b"original-ledger-cipher"
+    (copies / "ledger.txt.gpg").write_bytes(original)
+
+    def clobber(raw, dest):
+        dest.write_bytes(b"report-cipher")
+        (dest.parent / "ledger.txt.gpg").write_bytes(b"changed-ledger-copy")
+
+    done = _run_reapply(wrapper, tmp_path, monkeypatch, [_stage_line("R1", 7, "완료", "true")], [
+        {"ok": True, "committed": False, "reason": "ready"},
+        {"ok": True, "committed": True, "reason": "deleted"},
+    ], encrypt=clobber)
+    assert done["body"]["copied"] is False
+    assert done["body"]["open_service"] is False
+    assert done["code"] != 0
+    assert (copies / "ledger.txt.gpg").read_bytes() != original
+
+
+def test_default_encrypt_writes_the_report_beside_the_ledger_copy(tmp_path, monkeypatch):
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+
+    gpg = r"C:\Program Files\Git\usr\bin\gpg.exe"
+    home = Path(tempfile.mkdtemp(prefix="u5gpg"))
+    drive = home.drive.rstrip(":").lower()
+    rest = home.as_posix().split(":", 1)[1]
+    monkeypatch.setenv("GNUPGHOME", f"/{drive}{rest}")
+    monkeypatch.setenv("PATH", str(Path(gpg).parent) + os.pathsep + os.environ.get("PATH", ""))
+    try:
+        made = subprocess.run(
+            [gpg, "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
+             "--quick-gen-key", "ch2-platform-backup-2026", "rsa2048", "encrypt", "0"],
+            capture_output=True,
+        )
+        assert made.returncode == 0, made.stderr.decode("utf-8", "replace")[-400:]
+        listed = subprocess.run(
+            [gpg, "--batch", "--with-colons", "--list-keys", "ch2-platform-backup-2026"],
+            check=True, capture_output=True, text=True,
+        )
+        fingerprint = next(line.split(":")[9] for line in listed.stdout.splitlines() if line.startswith("fpr:"))
+        subprocess.run(
+            [gpg, "--batch", "--import-ownertrust"],
+            input=f"{fingerprint}:6:\n", text=True, check=True, capture_output=True,
+        )
+        wrapper = _wrapper()
+        copies = tmp_path / "copies"
+        copies.mkdir()
+        ledger = tmp_path / "ledger.txt"
+        ledger.write_bytes(b"ledger-body\n")
+        assert wrapper.write_copy(ledger, tmp_path / "ledger.sha", wrapper._encrypt, copies / "ledger.txt.gpg")
+        ledger_gpg = (copies / "ledger.txt.gpg").read_bytes()
+        assert len(ledger_gpg) > 0
+        plain = subprocess.run(
+            [gpg, "--batch", "--decrypt", wrapper._gpg_path(copies / "ledger.txt.gpg")],
+            check=True, capture_output=True,
+        ).stdout
+        assert plain == b"ledger-body\n"
+        report = tmp_path / "reapply_20261130T120000.txt"
+        report.write_bytes("R1\t7\t커밋 확인\ttrue\n".encode("utf-8"))
+        assert wrapper.write_copy(
+            report, tmp_path / "reapply.sha", wrapper._encrypt,
+            copies / "reapply_20261130T120000.txt.gpg", ledger_gpg=copies / "ledger.txt.gpg",
+        )
+        assert (copies / "reapply_20261130T120000.txt.gpg").stat().st_size > 0
+        assert (copies / "ledger.txt.gpg").read_bytes() == ledger_gpg
+        report_plain = subprocess.run(
+            [gpg, "--batch", "--decrypt", wrapper._gpg_path(copies / "reapply_20261130T120000.txt.gpg")],
+            check=True, capture_output=True,
+        ).stdout
+        assert report_plain == report.read_bytes()
+    finally:
+        shutil.rmtree(home, ignore_errors=True)

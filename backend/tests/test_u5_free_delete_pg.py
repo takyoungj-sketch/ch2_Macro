@@ -573,9 +573,15 @@ def test_reapply_deletes_a_restored_user(db, tmp_path, monkeypatch):
 
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
+        copies = tmp_path / "copies"
+
+        def save(raw, dest):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw)
+
         code = wrapper.main(
             ["reapply", "--label", "TEST", "--post-fp", post_fp, "--comment-fp", comment_fp],
-            runner=runner, encrypt=lambda raw: raw,
+            runner=runner, encrypt=save, copy_root=copies,
         )
     body = json.loads(buf.getvalue())
     assert code == 0 and body["open_service"] is True
