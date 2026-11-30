@@ -137,14 +137,43 @@ def _upsert(conn, table, values):
     conn.execute(insert(table).values(**values).on_conflict_do_nothing())
 
 
+def _users_table(conn) -> bool:
+    if conn.dialect.name != "sqlite":
+        return True
+    row = conn.exec_driver_sql(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'"
+    ).first()
+    return row is not None
+
+
+def _lock_user(conn, user_id: int) -> None:
+    from sqlalchemy import text
+    sql = "SELECT id FROM users WHERE id=:id"
+    if conn.dialect.name != "sqlite":
+        sql += " FOR UPDATE"
+    row = conn.execute(text(sql), {"id": int(user_id)}).first()
+    if row is None:
+        raise HTTPException(401, "계정을 확인할 수 없습니다.")
+
+
 @contextmanager
-def locked(engine, user_id):
+def locked(engine, user_id, *, request_id=None):
+    """사용자 행을 먼저 잠근 뒤에만 AI 계정 행을 잠근다. 외부 HTTP 중에는 이 잠금을 잡지 않는다."""
     with engine.connect() as c:
         if c.dialect.name == "sqlite":
             c.exec_driver_sql("BEGIN IMMEDIATE")
         else:
             c.begin()
         try:
+            if _users_table(c) and int(user_id) != 0:
+                _lock_user(c, int(user_id))
+            elif _users_table(c) and int(user_id) == 0 and request_id:
+                key = c.execute(select(jobs.c.key).where(jobs.c.id == request_id)).scalar()
+                parent_id = str(key).split(":", 1)[1] if key and str(key).startswith("fn-daily:") else None
+                if parent_id:
+                    parent = c.execute(select(jobs.c.user_id).where(jobs.c.id == parent_id)).scalar()
+                    if parent is not None:
+                        _lock_user(c, int(parent))
             _upsert(c, accounts, {"user_id": user_id})
             c.execute(select(accounts).where(accounts.c.user_id == user_id).with_for_update()).first()
             yield c
@@ -188,7 +217,7 @@ def reserve(engine, grant, feature, units, key, digest, limit=None):
         raise HTTPException(403, detail={"code": "feature_not_in_plan", "message": "구독에 포함되지 않은 AI 기능입니다."})
     if not key or len(key) > 128 or not 1 <= units <= 500:
         raise HTTPException(400, detail={"code": "invalid_ai_request", "message": "유효한 작업 ID와 입력이 필요합니다."})
-    with locked(engine, grant.user_id) as c:
+    with locked(engine, grant.user_id, request_id=None) as c:
         existing = c.execute(select(jobs).where(jobs.c.user_id == grant.user_id,
                                               jobs.c.key == key)).mappings().first()
         if existing:
@@ -226,7 +255,7 @@ def reserve(engine, grant, feature, units, key, digest, limit=None):
 
 def finish(ticket, payload=None, *, error=None):
     """Result persistence and allowance settlement are one atomic transaction."""
-    with locked(ticket.engine, ticket.grant.user_id) as c:
+    with locked(ticket.engine, ticket.grant.user_id, request_id=ticket.id) as c:
         job = c.execute(select(jobs).where(jobs.c.id == ticket.id)).mappings().one()
         if job["status"] != "reserved":
             return
@@ -265,7 +294,7 @@ def release_abandoned(engine, request_id, operator, reason):
         raise ValueError("operator and reason required")
     with engine.connect() as c:
         job = c.execute(select(jobs).where(jobs.c.id == request_id)).mappings().one()
-    with locked(engine, job["user_id"]) as c:
+    with locked(engine, job["user_id"], request_id=request_id) as c:
         job = c.execute(select(jobs).where(jobs.c.id == request_id)).mappings().one()
         if job["status"] != "reserved" or utc(job["created_at"]) > now_utc()-timedelta(minutes=30):
             raise ValueError("only abandoned reservations older than 30 minutes can be released")
@@ -276,13 +305,26 @@ def release_abandoned(engine, request_id, operator, reason):
         c.execute(adjustments.insert().values(request_id=request_id, operator=operator, reason=reason, created_at=now_utc()))
 
 
+def _insert_call(conn, ticket, *, model, prompt_tokens, completion_tokens, cached_tokens, stage, status, usd):
+    job = conn.execute(select(jobs.c.status).where(jobs.c.id == ticket.id)).scalar()
+    if job != "reserved":
+        return False
+    conn.execute(calls.insert().values(id=str(uuid.uuid4()), request_id=ticket.id, stage=stage,
+        model=model, input_tokens=prompt_tokens, output_tokens=completion_tokens,
+        cached_tokens=cached_tokens, usd=usd, status=status, created_at=now_utc()))
+    return True
+
+
 def record_provider_failure(model, status="unknown"):
     ticket = _ticket.get()
-    if ticket:
-        with ticket.engine.begin() as c:
-            c.execute(calls.insert().values(id=str(uuid.uuid4()), request_id=ticket.id,
-                stage=provider_stage.get(), model=model, input_tokens=0, output_tokens=0,
-                cached_tokens=0, usd=None, status=status, created_at=now_utc()))
+    if not ticket:
+        return
+    try:
+        with locked(ticket.engine, ticket.grant.user_id, request_id=ticket.id) as c:
+            _insert_call(c, ticket, model=model, prompt_tokens=0, completion_tokens=0,
+                cached_tokens=0, stage=provider_stage.get(), status=status, usd=None)
+    except HTTPException:
+        return
 
 
 def record_provider(*, model, prompt_tokens, completion_tokens, cached_tokens=0, stage="generation"):
@@ -292,14 +334,16 @@ def record_provider(*, model, prompt_tokens, completion_tokens, cached_tokens=0,
     from app.ai.usage_log import prices_for
     known = any(k in model.lower() for k in ("gpt-5-mini", "gpt-5.4-mini", "gpt-4o-mini"))
     inp, out = prices_for(model)
-    # GPT-4o mini caches cost 50%; GPT-5 mini variants cost 10% of input.
     cached = min(max(0, cached_tokens), prompt_tokens)
     cached_price = inp * (.5 if "gpt-4o-mini" in model.lower() else .1)
     usd = ((prompt_tokens-cached)*inp+cached*cached_price+completion_tokens*out)/1e6 if known else None
-    with ticket.engine.begin() as c:
-        c.execute(calls.insert().values(id=str(uuid.uuid4()), request_id=ticket.id, stage=stage,
-            model=model, input_tokens=prompt_tokens, output_tokens=completion_tokens,
-            cached_tokens=cached, usd=usd, status="completed" if known else "cost_unknown", created_at=now_utc()))
+    try:
+        with locked(ticket.engine, ticket.grant.user_id, request_id=ticket.id) as c:
+            _insert_call(c, ticket, model=model, prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens, cached_tokens=cached, stage=stage,
+                status="completed" if known else "cost_unknown", usd=usd)
+    except HTTPException:
+        return
 
 
 def request_user(request):
@@ -310,16 +354,25 @@ def request_user(request):
     from sqlalchemy import text
     auth = request.headers.get("authorization", "")
     token = auth[7:].strip() if auth.lower().startswith("bearer ") else request.cookies.get(COOKIE_NAME, "")
-    payload = decode_access_token(token) if token else None
-    if not payload or not str(payload.get("sub", "")).isdigit():
+    if not token:
         return None
+    payload = decode_access_token(token)
+    if not payload or not str(payload.get("sub", "")).isdigit():
+        raise HTTPException(401, "계정을 확인할 수 없습니다.")
     factory = get_platform_session_factory()
     if factory is None:
         raise HTTPException(503, "AI 이용량 저장소를 사용할 수 없습니다.")
-    with factory() as db:
-        row = db.execute(text("SELECT id,email,nickname,role FROM users WHERE id=:id"),
-                         {"id": int(payload["sub"])}).mappings().first()
-        return CurrentUser(**dict(row)) if row else None
+    try:
+        with factory() as db:
+            row = db.execute(text("SELECT id,email,nickname,role FROM users WHERE id=:id"),
+                             {"id": int(payload["sub"])}).mappings().first()
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "회원 정보를 확인하지 못했습니다.")
+    if not row:
+        raise HTTPException(401, "계정을 확인할 수 없습니다.")
+    return CurrentUser(**dict(row))
 
 
 def grant_for_user(user):
