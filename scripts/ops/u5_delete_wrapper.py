@@ -28,6 +28,7 @@ TRANSITIONS = {
 }
 REMOTE_ROOT = "/opt/ch2_Macro/backend"
 LEDGER_DIR = Path(r"D:\CH2_backup\deletion_ledger")
+COPY_DIR = Path(r"G:\CH2_backup\deletion_ledger")
 KST = timezone(timedelta(hours=9))
 OPEN_OK = {"재적용 불필요(삭제 유지)", "커밋 확인"}
 _DESTINATION_FLAGS = ("--database-url", "--database", "--ip", "--host", "--destination")
@@ -149,12 +150,26 @@ def copy_matches(ledger: Path, marker: Path) -> bool:
     return marker.read_text(encoding="utf-8").strip() == ledger_digest(ledger)
 
 
-def write_copy(ledger: Path, marker: Path, encrypt) -> bool:
+def _stamp(path: Path):
+    if not path.exists():
+        return None
+    info = path.stat()
+    return (info.st_size, info.st_mtime_ns)
+
+
+def write_copy(source: Path, marker: Path, encrypt, dest: Path, *, ledger_gpg: Path | None = None) -> bool:
+    watch = None
+    if ledger_gpg is not None and ledger_gpg.resolve() != dest.resolve():
+        watch = _stamp(ledger_gpg)
     try:
-        encrypt(ledger.read_bytes())
+        encrypt(source.read_bytes(), dest)
     except Exception:
         return False
-    marker.write_text(ledger_digest(ledger), encoding="utf-8")
+    if not dest.is_file() or dest.stat().st_size <= 0:
+        return False
+    if watch is not None and _stamp(ledger_gpg) != watch:
+        return False
+    marker.write_text(ledger_digest(source), encoding="utf-8")
     return True
 
 
@@ -239,7 +254,8 @@ def prepare_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
 
 
 def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledger: Path,
-                   marker: Path, known_hosts: Path, runner, encrypt, script) -> dict:
+                   marker: Path, known_hosts: Path, runner, encrypt, script,
+                   gpg_path: Path | None = None) -> dict:
     prepared = prepare_delete(
         config, label, receipt=receipt, user_id=user_id, ledger=ledger, marker=marker,
         known_hosts=known_hosts, runner=runner, encrypt=encrypt,
@@ -256,7 +272,7 @@ def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
     committed = bool(result.get("committed"))
     stage = "완료" if result.get("ok") and committed else "실패"
     append_stage(ledger, receipt, user_id, stage, committed)
-    copied = write_copy(ledger, marker, encrypt)
+    copied = write_copy(ledger, marker, encrypt, gpg_path or (COPY_DIR / "ledger.txt.gpg"))
     return {
         "ok": bool(result.get("ok")),
         "reason": result.get("reason"),
@@ -338,7 +354,8 @@ def _print(result: dict) -> int:
     return 0 if result.get("ok") else 2
 
 
-def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=None) -> int:
+def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=None,
+         copy_root: Path | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if _refuse_destination(raw):
         return _print({"ok": False, "reason": "destination_argument", "committed": False})
@@ -354,6 +371,7 @@ def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=No
     parser.add_argument("--service-started-at", default="")
     args = parser.parse_args(raw)
     root = ledger_dir()
+    copies = Path(copy_root) if copy_root is not None else COPY_DIR
     config_path = Path(os.environ.get("U5_WRAPPER_CONFIG", "").strip() or (root / "wrapper.json"))
     ledger = root / "ledger.txt"
     marker = root / "ledger.sha"
@@ -395,7 +413,10 @@ def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=No
                 for row in rows
             ]
             report.write_bytes(("\n".join(lines) + ("\n" if lines else "")).encode("utf-8"))
-            return write_copy(report, report.with_name(report.name + ".sha"), encrypt or _encrypt)
+            return write_copy(
+                report, report.with_name(report.name + ".sha"), encrypt or _encrypt,
+                copies / f"{report.name}.gpg", ledger_gpg=copies / "ledger.txt.gpg",
+            )
 
         return _print(reapply_accounts(ledger, invoke=invoke, write_report=write_report))
     if args.command == "dry-run":
@@ -434,7 +455,7 @@ def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=No
         return _print(execute_delete(
             config, args.label, receipt=args.receipt, user_id=args.user, ledger=ledger,
             marker=marker, known_hosts=known, runner=runner or _ssh,
-            encrypt=encrypt or _encrypt, script=script,
+            encrypt=encrypt or _encrypt, script=script, gpg_path=copies / "ledger.txt.gpg",
         ))
     return _print({"ok": False, "reason": "unknown_command"})
 
@@ -449,11 +470,19 @@ def _keyscan(ip: str) -> str:
     return proc.stdout
 
 
-def _encrypt(raw: bytes) -> None:
-    dest = Path(r"G:\CH2_backup\deletion_ledger")
-    dest.mkdir(parents=True, exist_ok=True)
+def _gpg_path(path: Path) -> str:
+    resolved = path.resolve()
+    drive = resolved.drive.rstrip(":").lower()
+    if not drive:
+        return resolved.as_posix()
+    rest = resolved.as_posix().split(":", 1)[1]
+    return f"/{drive}{rest}"
+
+
+def _encrypt(raw: bytes, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        ["gpg", "--batch", "--yes", "-e", "-r", "ch2-platform-backup-2026", "--output", str(dest / "ledger.txt.gpg")],
+        ["gpg", "--batch", "--yes", "-e", "-r", "ch2-platform-backup-2026", "--output", _gpg_path(dest)],
         input=raw, check=True,
     )
 
