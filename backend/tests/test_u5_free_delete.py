@@ -206,12 +206,13 @@ def test_wrapper_writes_start_before_the_script_and_blocks_a_bad_copy(tmp_path):
         known_hosts=known, runner=runner,
     )
     assert again["reason"] == "copy_mismatch"
-    plan = wrapper.reapply(
+    plan = wrapper.reapply_accounts(
         ledger,
-        user_exists=lambda user_id: user_id == 9,
-        run_delete=lambda item: {"ok": False, "reason": "in_progress", "unclear": item["stage"] == "실행시작"},
+        invoke=lambda item, execute: {"ok": False, "reason": "in_progress", "committed": False},
+        write_report=lambda rows: True,
     )
     assert plan["open_service"] is False
+    assert plan["rows"][0]["class"] == "막힘"
 
 
 def _script():
@@ -341,3 +342,147 @@ def test_wrapper_cli_stays_on_the_mapped_host_and_blocks_withdrawal(tmp_path, mo
     marker.write_text(wrapper.ledger_digest(ledger), encoding="utf-8")
     assert wrapper.main(["execute", "--label", "prod", "--receipt", "R8", "--user", "8"], runner=runner, encrypt=lambda raw: None) == 2
     assert wrapper.main(["dry-run", "--label", "prod", "--receipt", "R0", "--user", "3"], runner=runner) == 2
+
+
+def _stage_line(receipt, user_id, stage, committed="false"):
+    return f"{receipt}\t{user_id}\t2026-11-30T10:00:00+09:00\t{stage}\t{committed}"
+
+
+def _run_reapply(wrapper, tmp_path, monkeypatch, lines, responses, encrypt=lambda raw: raw):
+    import contextlib
+    import io
+
+    ledger = tmp_path / "ledger.txt"
+    ledger.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    before = ledger.read_bytes()
+    config = {
+        "labels": {"prod": {
+            "ip": "203.0.113.10", "host_key_fingerprint": "SHA256:example-prod-fingerprint",
+            "machine_id_hash12": "exampleprod01", "database_name": "ch2_platform",
+        }},
+    }
+    (tmp_path / "wrapper.json").write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setenv("U5_LEDGER_DIR", str(tmp_path))
+    monkeypatch.setenv("U5_WRAPPER_CONFIG", str(tmp_path / "wrapper.json"))
+    pending = list(responses)
+    calls = []
+
+    def runner(args):
+        remote = args[-1]
+        calls.append(remote)
+        payload = pending.pop(0)
+        if isinstance(payload, dict) and "stdout" in payload and "ok" not in payload:
+            return payload
+        return {"stdout": json.dumps(payload)}
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = wrapper.main(["reapply", "--label", "prod"], runner=runner, encrypt=encrypt)
+    return {
+        "code": code,
+        "body": json.loads(buf.getvalue()),
+        "calls": calls,
+        "same_ledger": ledger.read_bytes() == before,
+        "report": next(tmp_path.glob("reapply_*.txt")).read_text(encoding="utf-8"),
+    }
+
+
+def test_reapply_opens_only_after_the_delete_commits(tmp_path, monkeypatch):
+    wrapper = _wrapper()
+    done = _run_reapply(wrapper, tmp_path, monkeypatch, [_stage_line("R1", 7, "완료", "true")], [
+        {"ok": True, "committed": False, "reason": "ready"},
+        {"ok": True, "committed": True, "reason": "deleted"},
+    ])
+    assert done["code"] == 0
+    assert done["body"]["open_service"] is True
+    assert done["body"]["rows"][0]["class"] == "커밋 확인"
+    assert "--execute" not in done["calls"][0] and "--execute" in done["calls"][1]
+    assert done["same_ledger"] is True
+    assert "R1\t7\t커밋 확인\ttrue" in done["report"]
+    assert (tmp_path / (next(tmp_path.glob("reapply_*.txt")).name + ".sha")).is_file()
+
+
+def test_reapply_blocks_when_execute_does_not_commit(tmp_path, monkeypatch):
+    wrapper = _wrapper()
+    done = _run_reapply(wrapper, tmp_path, monkeypatch, [_stage_line("R1", 7, "완료", "true")], [
+        {"ok": True, "committed": False, "reason": "ready"},
+        {"ok": True, "committed": False, "reason": "deleted"},
+    ])
+    assert done["code"] != 0
+    assert done["body"]["open_service"] is False
+    assert done["body"]["rows"][0]["class"] == "막힘"
+
+
+def test_reapply_skips_execute_when_the_user_is_already_gone(tmp_path, monkeypatch):
+    wrapper = _wrapper()
+    done = _run_reapply(wrapper, tmp_path, monkeypatch, [_stage_line("R1", 7, "완료", "true")], [
+        {"ok": False, "committed": False, "reason": "absent"},
+    ])
+    assert done["code"] == 0
+    assert done["body"]["open_service"] is True
+    assert done["calls"] and "--execute" not in done["calls"][0]
+    assert done["body"]["rows"][0]["class"] == "재적용 불필요(삭제 유지)"
+
+
+def test_reapply_blocks_when_s1_refuses(tmp_path, monkeypatch):
+    wrapper = _wrapper()
+    done = _run_reapply(wrapper, tmp_path, monkeypatch, [_stage_line("R1", 7, "완료", "true")], [
+        {"ok": False, "committed": False, "reason": "payment_trace"},
+    ])
+    assert done["code"] != 0
+    assert done["body"]["open_service"] is False
+    assert len(done["calls"]) == 1
+    assert done["body"]["rows"][0]["class"] == "막힘"
+
+
+def test_reapply_blocks_on_a_missing_or_broken_response(tmp_path, monkeypatch):
+    wrapper = _wrapper()
+    done = _run_reapply(wrapper, tmp_path, monkeypatch, [_stage_line("R1", 7, "완료", "true")], [
+        {"stdout": ""},
+    ])
+    assert done["code"] != 0
+    assert done["body"]["rows"][0]["class"] == "막힘"
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    done = _run_reapply(wrapper, broken, monkeypatch, [_stage_line("R1", 7, "완료", "true")], [
+        {"stdout": "not-json"},
+    ])
+    assert done["body"]["rows"][0]["class"] == "막힘"
+    assert done["body"]["open_service"] is False
+
+
+def test_reapply_asks_the_operator_when_only_the_start_was_recorded(tmp_path, monkeypatch):
+    wrapper = _wrapper()
+    done = _run_reapply(wrapper, tmp_path, monkeypatch, [_stage_line("R1", 7, "실행시작")], [])
+    assert done["calls"] == []
+    assert done["code"] != 0
+    assert done["body"]["open_service"] is False
+    assert done["body"]["rows"][0]["class"] == "운영자 확인 필요"
+    assert "운영자 확인 필요" in done["report"]
+
+
+def test_reapply_leaves_a_withdrawn_user_out(tmp_path, monkeypatch):
+    wrapper = _wrapper()
+    done = _run_reapply(wrapper, tmp_path, monkeypatch, [
+        _stage_line("R8", 8, "철회"),
+        _stage_line("R1", 7, "완료", "true"),
+    ], [{"ok": False, "committed": False, "reason": "absent"}])
+    assert [row["user_id"] for row in done["body"]["rows"]] == [7]
+    assert done["body"]["open_service"] is True
+    assert "R8" not in done["report"]
+
+
+def test_reapply_blocks_when_the_copy_cannot_be_written(tmp_path, monkeypatch):
+    wrapper = _wrapper()
+
+    def refuse(raw):
+        raise OSError("copy")
+
+    done = _run_reapply(wrapper, tmp_path, monkeypatch, [_stage_line("R1", 7, "완료", "true")], [
+        {"ok": True, "committed": False, "reason": "ready"},
+        {"ok": True, "committed": True, "reason": "deleted"},
+    ], encrypt=refuse)
+    assert done["body"]["rows"][0]["class"] == "커밋 확인"
+    assert done["body"]["open_service"] is False
+    assert done["code"] != 0
+    assert done["same_ledger"] is True

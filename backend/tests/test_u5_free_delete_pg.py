@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import threading
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
@@ -518,3 +519,72 @@ def test_wrong_database_name_refuses(db, tmp_path):
     )
     assert result["reason"] == "confirm_mismatch"
     assert _empty_fp() == post_fp
+
+
+def test_reapply_deletes_a_restored_user(db, tmp_path, monkeypatch):
+    import contextlib
+    import importlib.util
+    import io
+    import shlex
+
+    machine = _machine(tmp_path)
+    with db.begin() as conn:
+        _user(conn, 10)
+    post_fp, comment_fp = _fps(db, 10)
+    first = _run(db, 10, execute=True, post_fp=post_fp, comment_fp=comment_fp, machine=machine, receipt="R10")
+    assert first["committed"] is True and all(value == 0 for value in first["counts"].values())
+    with db.begin() as conn:
+        _user(conn, 10)
+    name = _dbname(db)
+    root = tmp_path / "ledger"
+    root.mkdir()
+    path = Path(__file__).resolve().parents[2] / "scripts" / "ops" / "u5_delete_wrapper.py"
+    spec = importlib.util.spec_from_file_location("u5_delete_wrapper_pg", path)
+    wrapper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wrapper)
+    ledger = root / "ledger.txt"
+    for stage, committed in (("본인확인완료", False), ("삭제승인", False), ("실행시작", False), ("완료", True)):
+        wrapper.append_stage(ledger, "R10", 10, stage, committed)
+    before = ledger.read_bytes()
+    config = {"labels": {"TEST": {
+        "ip": "203.0.113.10", "host_key_fingerprint": "SHA256:example-prod-fingerprint",
+        "machine_id_hash12": "exampleprod01", "database_name": name,
+    }}}
+    (root / "wrapper.json").write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setenv("U5_LEDGER_DIR", str(root))
+    monkeypatch.setenv("U5_WRAPPER_CONFIG", str(root / "wrapper.json"))
+    calls = []
+
+    def runner(args):
+        remote = args[-1]
+        calls.append(remote)
+        parts = shlex.split(remote.split("&&", 1)[1])
+
+        def flag(key):
+            return parts[parts.index(key) + 1]
+
+        result = delete_account(
+            db, user_id=int(flag("--user")), receipt=flag("--receipt"), label=flag("--label"),
+            database_name=name, phrase=flag("--phrase"), execute="--execute" in parts,
+            post_fp=flag("--post-fp"), comment_fp=flag("--comment-fp"),
+            machine_id_file=str(machine), now=NOW,
+        )
+        return {"stdout": json.dumps(result)}
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = wrapper.main(
+            ["reapply", "--label", "TEST", "--post-fp", post_fp, "--comment-fp", comment_fp],
+            runner=runner, encrypt=lambda raw: raw,
+        )
+    body = json.loads(buf.getvalue())
+    assert code == 0 and body["open_service"] is True
+    assert body["rows"][0]["class"] == "커밋 확인" and body["rows"][0]["committed"] is True
+    assert "--execute" not in calls[0] and "--execute" in calls[1]
+    assert ledger.read_bytes() == before
+    report = next(root.glob("reapply_*.txt")).read_text(encoding="utf-8")
+    assert "R10\t10\t커밋 확인\ttrue" in report
+    with db.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM users WHERE id=10")).scalar() == 0
+        for table in ("posts", "comments", "ai_allowance_accounts", "ai_allowance_requests"):
+            assert conn.execute(text(f"SELECT count(*) FROM {table} WHERE user_id=10")).scalar() == 0
