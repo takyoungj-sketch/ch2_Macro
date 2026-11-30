@@ -220,10 +220,8 @@ def needs_macro(
 
 
 def caller_access(request: Request) -> str:
-    """anonymous | login | macro. 플랫폼 DB를 못 읽으면 anonymous."""
+    """anonymous | login | macro | absent | db_error. 토큰이 없는데 DB가 없으면 anonymous."""
     factory = get_platform_session_factory()
-    if factory is None:
-        return "anonymous"
     token = request.cookies.get(COOKIE_NAME)
     if not token:
         auth = request.headers.get("authorization") or ""
@@ -231,6 +229,8 @@ def caller_access(request: Request) -> str:
             token = auth[7:].strip()
     if not token:
         return "anonymous"
+    if factory is None:
+        return "db_error"
     payload = decode_access_token(token)
     if not payload or not payload.get("sub"):
         return "anonymous"
@@ -245,7 +245,7 @@ def caller_access(request: Request) -> str:
             {"id": user_id},
         ).mappings().first()
         if row is None:
-            return "anonymous"
+            return "absent"
         user = CurrentUser(user_id, "", "", str(row["role"] or ""))
         access = resolve_access(db, user)
         request.state.ch2_access = access
@@ -253,7 +253,7 @@ def caller_access(request: Request) -> str:
             return "macro"
         return "login"
     except Exception:
-        return "anonymous"
+        return "db_error"
     finally:
         db.close()
 
@@ -315,6 +315,12 @@ async def product_gate_response(request: Request) -> JSONResponse | None:
     if not needs_macro(request.method, path, request.query_params, body):
         return None
     access = caller_access(request)
+    if access == "db_error":
+        return JSONResponse(status_code=503, content={
+            "detail": "회원 정보를 확인하지 못했습니다.", "code": "member_db_unavailable"})
+    if access == "absent":
+        return JSONResponse(status_code=401, content={
+            "detail": "계정을 확인할 수 없습니다.", "code": "account_missing", "detail_reason": "account_missing"})
     if access == "macro":
         return None
     if access == "login":

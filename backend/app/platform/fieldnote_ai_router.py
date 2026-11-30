@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.platform.db import get_platform_db
-from app.platform.deps import CurrentUser, get_optional_user
+from app.platform.deps import CurrentUser, get_user_if_presented
 from app.platform.fieldnote_ai_access import (
     FEATURES,
     daily_dollar_exceeds,
@@ -40,7 +40,7 @@ _kind_columns_ready = False
 
 @router.get("/allowance")
 def fieldnote_allowance(db: Session = Depends(get_platform_db),
-                        user: CurrentUser | None = Depends(get_optional_user)):
+                        user: CurrentUser | None = Depends(get_user_if_presented)):
     access = resolve_fieldnote_ai_access(db, user)
     if access.deny_code:
         raise_fieldnote_deny(access.deny_code)
@@ -197,7 +197,7 @@ async def ai_vision(
     body: AiProxyRequest,
     request: Request,
     db: Session = Depends(get_platform_db),
-    user: CurrentUser | None = Depends(get_optional_user),
+    user: CurrentUser | None = Depends(get_user_if_presented),
     x_device_id: str | None = Header(default=None, alias="X-Device-Id"),
     x_ai_kind: str | None = Header(default=None, alias="X-Ai-Kind"),
 ):
@@ -212,7 +212,7 @@ async def ai_sheet(
     body: AiProxyRequest,
     request: Request,
     db: Session = Depends(get_platform_db),
-    user: CurrentUser | None = Depends(get_optional_user),
+    user: CurrentUser | None = Depends(get_user_if_presented),
     x_device_id: str | None = Header(default=None, alias="X-Device-Id"),
     x_ai_kind: str | None = Header(default=None, alias="X-Ai-Kind"),
 ):
@@ -230,7 +230,7 @@ async def ai_sheet(
 
 @router.post("/write")
 async def ai_write(body: AiProxyRequest, request: Request, db: Session = Depends(get_platform_db),
-                   user: CurrentUser | None = Depends(get_optional_user),
+                   user: CurrentUser | None = Depends(get_user_if_presented),
                    x_device_id: str | None = Header(default=None, alias="X-Device-Id")):
     return await _proxy_openai(body, x_device_id, db, kind="long", user=user, feature="text_writing", request=request)
 

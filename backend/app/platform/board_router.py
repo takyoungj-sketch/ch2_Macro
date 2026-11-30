@@ -360,6 +360,22 @@ def get_post(
     }
 
 
+def _lock_writer(db: Session, user_id: int) -> None:
+    try:
+        row = db.execute(
+            text("SELECT id FROM users WHERE id=:id FOR UPDATE"),
+            {"id": user_id},
+        ).first()
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(503, "회원 정보를 확인하지 못했습니다.")
+    if row is None:
+        db.rollback()
+        raise HTTPException(401, "계정을 확인할 수 없습니다.")
+
+
 @router.post("/posts")
 def create_post(
     body: PostCreate,
@@ -367,6 +383,7 @@ def create_post(
     user: CurrentUser = Depends(require_user),
     db: Session = Depends(get_platform_db),
 ):
+    _lock_writer(db, user.id)
     pinned = bool(body.is_pinned) if user.role == "admin" else False
     content = body.body.strip()
     if body.want_reply is False:
@@ -413,6 +430,7 @@ def create_comment(
     user: CurrentUser = Depends(require_user),
     db: Session = Depends(get_platform_db),
 ):
+    _lock_writer(db, user.id)
     post = db.execute(
         text("SELECT id, user_id, is_secret FROM posts WHERE id=:id"),
         {"id": post_id},
@@ -464,6 +482,7 @@ def delete_comment(
     user: CurrentUser = Depends(require_user),
     db: Session = Depends(get_platform_db),
 ):
+    _lock_writer(db, user.id)
     row = db.execute(
         text("SELECT id, post_id, user_id FROM comments WHERE id=:id AND post_id=:pid"),
         {"id": comment_id, "pid": post_id},
@@ -489,6 +508,7 @@ def patch_comment(
     user: CurrentUser = Depends(require_user),
     db: Session = Depends(get_platform_db),
 ):
+    _lock_writer(db, user.id)
     row = db.execute(
         text(
             """
@@ -539,6 +559,7 @@ def delete_post(
     user: CurrentUser = Depends(require_user),
     db: Session = Depends(get_platform_db),
 ):
+    _lock_writer(db, user.id)
     row = db.execute(
         text("SELECT user_id FROM posts WHERE id=:id"),
         {"id": post_id},
@@ -559,6 +580,7 @@ def patch_post(
     user: CurrentUser = Depends(require_user),
     db: Session = Depends(get_platform_db),
 ):
+    _lock_writer(db, user.id)
     row = db.execute(
         text("SELECT user_id FROM posts WHERE id=:id"),
         {"id": post_id},

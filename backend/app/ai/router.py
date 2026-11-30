@@ -33,9 +33,25 @@ router = APIRouter(prefix="/ai", tags=["CH2 AI Assistant"])
 
 
 def _owner(request: Request, response: Response) -> str:
-    payload = decode_access_token(request.cookies.get(COOKIE_NAME, ""))
-    if payload and payload.get("sub"):
-        return f"user:{payload['sub']}"
+    from app.platform.deps import get_user_if_presented
+    from app.platform.db import get_platform_session_factory
+    factory = get_platform_session_factory()
+    token = request.cookies.get(COOKIE_NAME, "") or ""
+    auth = request.headers.get("authorization") or ""
+    if not token and auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+    if token:
+        if factory is None:
+            from fastapi import HTTPException
+            raise HTTPException(503, "회원 정보를 확인하지 못했습니다.")
+        db = factory()
+        try:
+            user = get_user_if_presented(request, db)
+        finally:
+            db.close()
+        if user is not None:
+            return f"user:{user.id}"
+        return "anonymous"
     # Local development has no signed-in user. A server-issued HttpOnly browser
     # cookie isolates those sessions without changing product access rules.
     browser = request.cookies.get("ch2_ai_browser", "")
