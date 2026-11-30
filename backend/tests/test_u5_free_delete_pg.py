@@ -7,6 +7,7 @@ import json
 import os
 import threading
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 import pytest
 from fastapi import HTTPException
@@ -25,7 +26,8 @@ PERIOD = datetime(2026, 11, 1, tzinfo=timezone.utc)
 @pytest.fixture(scope="module")
 def engine():
     url = os.environ.get("U5_TEST_DATABASE_URL", "")
-    if not url or "u5test" not in url:
+    name = urlparse(url).path.lstrip("/") if url else ""
+    if not name.startswith("ch2_platform_u5"):
         pytest.skip("U5_TEST_DATABASE_URL is not set")
     eng = create_engine(url)
     yield eng
@@ -99,14 +101,20 @@ def _job(conn, request_id, user_id, *, status="completed", created=YESTERDAY, ke
         "status": status, "created": created})
 
 
-def _phrase(user_id, receipt="R1"):
-    return f"삭제 {receipt} {user_id} lab ch2_platform_u5test"
+def _dbname(engine) -> str:
+    with engine.connect() as conn:
+        return str(conn.execute(text("SELECT current_database()")).scalar())
+
+
+def _phrase(user_id, database_name, receipt="R1"):
+    return f"삭제 {receipt} {user_id} TEST {database_name}"
 
 
 def _run(engine, user_id, *, execute, post_fp, comment_fp, machine, receipt="R1", now=NOW):
+    database_name = _dbname(engine)
     return delete_account(
-        engine, user_id=user_id, receipt=receipt, label="lab",
-        database_name="ch2_platform_u5test", phrase=_phrase(user_id, receipt),
+        engine, user_id=user_id, receipt=receipt, label="TEST",
+        database_name=database_name, phrase=_phrase(user_id, database_name, receipt),
         execute=execute, post_fp=post_fp, comment_fp=comment_fp,
         machine_id_file=str(machine), now=now,
     )
@@ -230,6 +238,7 @@ def test_ai_rows_of_the_account_go_and_shared_balance_stays(db, tmp_path):
             """
         ), {"created": YESTERDAY})
         _job(conn, "child-0", 0, status="completed", key="fn-daily:parent-10")
+        _job(conn, "same-key-20", 20, status="completed", key="fn-daily:parent-10")
         conn.execute(text("UPDATE ai_allowances SET used=3, policy='shared' WHERE user_id=0"))
         _job(conn, "other-20", 20, status="completed", key="keep")
     post_fp, comment_fp = _fps(db, 10)
@@ -240,7 +249,8 @@ def test_ai_rows_of_the_account_go_and_shared_balance_stays(db, tmp_path):
         assert conn.execute(text("SELECT count(*) FROM ai_provider_calls WHERE request_id='parent-10'")).scalar() == 0
         assert conn.execute(text("SELECT count(*) FROM ai_allowances WHERE user_id=0")).scalar() == 1
         assert conn.execute(text("SELECT count(*) FROM ai_allowance_accounts WHERE user_id=0")).scalar() == 1
-        assert conn.execute(text("SELECT count(*) FROM ai_allowance_requests WHERE user_id=20")).scalar() == 1
+        assert conn.execute(text("SELECT count(*) FROM ai_allowance_requests WHERE user_id=20")).scalar() == 2
+        assert conn.execute(text("SELECT count(*) FROM ai_allowance_requests WHERE id='same-key-20'")).scalar() == 1
 
 
 def test_today_request_or_call_refuses(db, tmp_path):
@@ -389,7 +399,7 @@ def test_restart_boundary_releases_only_old_reserved(db, tmp_path):
         _job(conn, "unk-15", 15, status="unknown", created=YESTERDAY, key="unk")
     young = release_stuck(
         db, 22, started, execute=True, operator="op", reason="restart",
-        phrase=_phrase(22), receipt="R1", label="lab", database_name="ch2_platform_u5test",
+        phrase=_phrase(22, _dbname(db)), receipt="R1", label="TEST", database_name=_dbname(db),
         machine_id_file=str(machine),
     )
     assert young["count"] == 0
@@ -397,7 +407,7 @@ def test_restart_boundary_releases_only_old_reserved(db, tmp_path):
     assert _run(db, 22, execute=True, post_fp=post_fp, comment_fp=comment_fp, machine=machine)["reason"] == "in_progress"
     unreadable = release_stuck(
         db, 23, None, execute=True, operator="op", reason="restart",
-        phrase=_phrase(23), receipt="R1", label="lab", database_name="ch2_platform_u5test",
+        phrase=_phrase(23, _dbname(db)), receipt="R1", label="TEST", database_name=_dbname(db),
         machine_id_file=str(machine),
     )
     assert unreadable["reason"] == "service_start_unreadable"
@@ -405,13 +415,13 @@ def test_restart_boundary_releases_only_old_reserved(db, tmp_path):
     assert _run(db, 23, execute=True, post_fp=post_fp, comment_fp=comment_fp, machine=machine)["reason"] == "in_progress"
     later = release_stuck(
         db, 24, started, execute=True, operator="op", reason="restart",
-        phrase=_phrase(24), receipt="R1", label="lab", database_name="ch2_platform_u5test",
+        phrase=_phrase(24, _dbname(db)), receipt="R1", label="TEST", database_name=_dbname(db),
         machine_id_file=str(machine),
     )
     assert later["count"] == 0
     unknown = release_stuck(
         db, 15, started, execute=True, operator="op", reason="restart",
-        phrase=_phrase(15), receipt="R1", label="lab", database_name="ch2_platform_u5test",
+        phrase=_phrase(15, _dbname(db)), receipt="R1", label="TEST", database_name=_dbname(db),
         machine_id_file=str(machine),
     )
     assert unknown["count"] == 0
@@ -419,7 +429,7 @@ def test_restart_boundary_releases_only_old_reserved(db, tmp_path):
         assert conn.execute(text("SELECT status FROM ai_allowance_requests WHERE id='unk-15'")).scalar() == "unknown"
     released = release_stuck(
         db, 23, started, execute=True, operator="op", reason="restart",
-        phrase=_phrase(23), receipt="R1", label="lab", database_name="ch2_platform_u5test",
+        phrase=_phrase(23, _dbname(db)), receipt="R1", label="TEST", database_name=_dbname(db),
         machine_id_file=str(machine),
     )
     assert released["committed"] is True and released["count"] == 1
@@ -503,7 +513,7 @@ def test_wrong_database_name_refuses(db, tmp_path):
     post_fp, comment_fp = _fps(db, 10)
     result = delete_account(
         db, user_id=10, receipt="R1", label="prod", database_name="ch2_platform",
-        phrase="삭제 R1 10 prod ch2_platform", execute=True, post_fp=post_fp,
+        phrase="삭제 R1 10 TEST ch2_platform", execute=True, post_fp=post_fp,
         comment_fp=comment_fp, machine_id_file=str(machine), now=NOW,
     )
     assert result["reason"] == "confirm_mismatch"

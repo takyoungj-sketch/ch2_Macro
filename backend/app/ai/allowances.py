@@ -349,11 +349,10 @@ def record_provider(*, model, prompt_tokens, completion_tokens, cached_tokens=0,
 def request_user(request):
     """Optional authenticated user without requiring platform DB in legacy/dev mode."""
     from app.platform.db import get_platform_session_factory
-    from app.platform.jwt_util import COOKIE_NAME, decode_access_token
-    from app.platform.deps import CurrentUser
+    from app.platform.jwt_util import decode_access_token
+    from app.platform.deps import CurrentUser, presented_token
     from sqlalchemy import text
-    auth = request.headers.get("authorization", "")
-    token = auth[7:].strip() if auth.lower().startswith("bearer ") else request.cookies.get(COOKIE_NAME, "")
+    token = presented_token(request)
     if not token:
         return None
     payload = decode_access_token(token)

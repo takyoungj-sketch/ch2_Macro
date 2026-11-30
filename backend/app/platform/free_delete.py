@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -15,6 +16,22 @@ ABANDON_AFTER = timedelta(minutes=30)
 
 def refuse(reason: str) -> dict:
     return {"ok": False, "reason": reason, "committed": False}
+
+
+def on_server() -> bool:
+    path = Path(__file__).resolve().as_posix()
+    return path == "/opt/ch2_Macro" or path.startswith("/opt/ch2_Macro/")
+
+
+def test_url_block(phrase: str) -> str | None:
+    """시험 URL은 서버 트리에서 거부하고, 확인 문구에 TEST가 있어야 한다."""
+    if not os.environ.get("U5_TEST_DATABASE_URL", "").strip():
+        return None
+    if on_server():
+        return "test_url_on_server"
+    if "TEST" not in (phrase or ""):
+        return "test_phrase_required"
+    return None
 
 
 def billing_gate(settings) -> str | None:
@@ -143,6 +160,9 @@ def preview(conn: Connection, user_id: int, *, now: datetime | None = None) -> d
 
 def _block_reason(conn, user_id: int, info: dict, *, phrase: str, receipt: str, label: str,
                   database_name: str, post_fp: str, comment_fp: str, machine_id_file: str) -> str | None:
+    blocked = test_url_block(phrase)
+    if blocked:
+        return blocked
     from app.config import settings
     paused = billing_gate(settings)
     if paused:
@@ -249,7 +269,7 @@ def _commit_delete(engine, base, *, user_id, receipt, label, database_name, phra
         child_ids = []
         for parent in parents:
             child_ids += [row[0] for row in conn.execute(text(
-                "SELECT id FROM ai_allowance_requests WHERE key = :key"
+                "SELECT id FROM ai_allowance_requests WHERE key = :key AND user_id = 0"
             ), {"key": f"fn-daily:{parent}"}).all()]
         request_ids = parents + child_ids
         if child_ids:
@@ -343,6 +363,9 @@ def stuck_requests(conn: Connection, user_id: int, started_at: datetime, *, now:
 def release_stuck(engine: Engine, user_id: int, started_at: datetime | None, *, execute: bool,
                   operator: str, reason: str, phrase: str, receipt: str, label: str,
                   database_name: str, machine_id_file: str) -> dict:
+    blocked = test_url_block(phrase)
+    if blocked:
+        return refuse(blocked)
     if started_at is None:
         return refuse("service_start_unreadable")
     from app.config import settings
