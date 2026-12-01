@@ -136,6 +136,6 @@ SSOT [`DECISIONS.md`](./DECISIONS.md) D-054 · [`PROFILE_NATIONAL_RANK_PLAN.md`]
 |---|---|---|---|
 | 8.1 | `backup_cleanup.sh list` 실행 | 서버·버킷 목록, `COMPLETE`, 정확히 3파일, 세트 시각, 후보 여부를 확인하고 T에게 보고 | |
 | 8.2 | 승인 | T가 후보 목록을 확인한 뒤 `응`을 직접 입력 | |
-| 8.3 | 동일 ID 삭제 | 승인된 동일 세트 ID만 `backup_cleanup.sh delete <세트ID...>`로 실행. 실행 전 목록을 다시 판정 | |
+| 8.3 | 위치별 동일 ID 삭제 | T가 승인한 위치별 후보에 대해 `backup_cleanup.sh delete server <세트ID...>` 또는 `backup_cleanup.sh delete bucket <세트ID...>`로 실행. 실행 전 해당 위치 목록을 다시 판정하며 반대 위치는 건드리지 않음 | |
 | 8.4 | 결과 기록 | 삭제 완료 건수와 잔여 후보를 기록하고, 이상·부분 삭제·목록 오류는 즉시 보고 | |
 | 8.5 | 시간 회피 | 매일 03:10 KST 전후 30분에는 실행하지 않음 | |

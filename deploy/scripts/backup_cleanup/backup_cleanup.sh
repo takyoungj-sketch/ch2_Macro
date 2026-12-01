@@ -63,21 +63,43 @@ PY
 }
 
 clock_ok() {
-  if [ "${PAY003_ASSUME_TIME_SYNC:-}" = 1 ]; then
-    return 0
+  if [ "${PAY003_ASSUME_TIME_SYNC+x}" = x ]; then
+    [ "$PAY003_ASSUME_TIME_SYNC" = 1 ] && fake_test_mode
+    return $?
   fi
   command -v timedatectl >/dev/null 2>&1 || return 1
   [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)" = yes ]
 }
 
 check_backup_lock() {
-  if [ "${PAY003_ASSUME_LOCK:-}" = 1 ]; then
-    return 0
+  if [ "${PAY003_ASSUME_LOCK+x}" = x ]; then
+    [ "$PAY003_ASSUME_LOCK" = 1 ] && fake_test_mode
+    return $?
   fi
   [ -n "$LOCK_FILE" ] && [ -e "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ] || return 1
   command -v flock >/dev/null 2>&1 || return 1
   exec 9>>"$LOCK_FILE"
   flock -n 9
+}
+
+fake_test_mode() {
+  [ "${PAY003_TEST_MODE:-}" = 1 ] || return 1
+  if [ "$SINK" = dir ]; then
+    [ -n "$SINK_DIR" ] || return 1
+    case "$SINK_DIR" in
+      */ch2/_agent_tmp/*|D:/ch2/_agent_tmp/*|D:\\ch2\\_agent_tmp\\*) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  if [ "$SINK" = aws ] && [ "${PAY003_FAKE_AWS:-}" = 1 ]; then
+    [ "$BUCKET" = fake ] || return 1
+    [ -n "${PAY003_FAKE_AWS_ROOT:-}" ] || return 1
+    case "$PAY003_FAKE_AWS_ROOT" in
+      */ch2/_agent_tmp/*|D:/ch2/_agent_tmp/*|D:\\ch2\\_agent_tmp\\*) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  return 1
 }
 
 parse_complete() {
@@ -124,8 +146,8 @@ validate_complete() {
 file_meta() {
   local path="$1" meta="$2" digest size expected_digest expected_size
   [ -f "$path" ] && [ ! -L "$path" ] || return 1
-  digest=$(sha256sum -- "$path" | awk '{print $1}')
-  size=$(wc -c < "$path" | tr -d ' ')
+  digest=$(sha256sum -- "$path" | awk '{print $1}') || return 1
+  size=$(wc -c < "$path" | tr -d ' ') || return 1
   IFS=$'\t' read -r expected_digest expected_size <<<"$meta"
   [ "$digest" = "$expected_digest" ] && [ "$size" = "$expected_size" ]
 }
@@ -139,15 +161,18 @@ server_protected() {
 }
 
 server_entries_exact() {
-  local dir="$1" name
+  local dir="$1" name entries count
+  entries=$(find "$dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort) || return 1
   while IFS= read -r name; do
     case "$name" in dump.gpg|config.gpg|COMPLETE) ;; *) return 1 ;; esac
-  done < <(find "$dir" -mindepth 1 -maxdepth 1 -printf '%f\n')
-  [ "$(find "$dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | wc -l | tr -d ' ')" = 3 ]
+  done <<<"$entries"
+  count=$(printf '%s\n' "$entries" | awk 'NF {n++} END {print n+0}') || return 1
+  [ "$count" = 3 ]
 }
 
 validate_server_set() {
   local id="$1" dir="$SERVER_SET_ROOT/$1" text meta_dump meta_config
+  local -a meta=()
   is_set_id "$id" || return 1
   [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
   server_entries_exact "$dir" || return 1
@@ -163,9 +188,12 @@ validate_server_set() {
 }
 
 server_inventory() {
-  local path name
+  local path name paths
   [ -d "$SERVER_SET_ROOT" ] && [ ! -L "$SERVER_SET_ROOT" ] || die "missing server root"
+  paths=$(find "$SERVER_SET_ROOT" -mindepth 1 -maxdepth 1 -printf '%p\n' | sort) \
+    || die "server listing failed"
   while IFS= read -r path; do
+    [ -n "$path" ] || continue
     name=$(basename -- "$path")
     [ ! -L "$path" ] || die "unexpected server symlink: $name"
     if server_protected "$name"; then
@@ -174,11 +202,16 @@ server_inventory() {
     is_set_id "$name" || die "unexpected server entry: $name"
     validate_server_set "$name" || die "invalid server set: $name"
     printf '%s\n' "$name"
-  done < <(find "$SERVER_SET_ROOT" -mindepth 1 -maxdepth 1 -printf '%p\n' | sort)
+  done <<<"$paths"
 }
 
 aws_objects_json() {
   aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "${S3_PREFIX}/" \
+    --region "$REGION" --output json
+}
+
+aws_set_objects_json() {
+  aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "${S3_PREFIX}/$1/" \
     --region "$REGION" --output json
 }
 
@@ -242,8 +275,7 @@ bucket_objects() {
   if [ "$SINK" = dir ]; then
     bucket_objects_local "$1"
   else
-    aws_objects_json | parse_object_rows |
-      awk -v p="${S3_PREFIX}/$1/" 'index($1,p)==1 {print}'
+    aws_set_objects_json "$1" | parse_object_rows
   fi
 }
 
@@ -268,6 +300,41 @@ bucket_sha() {
   fi
 }
 
+validate_bucket_current_rows() {
+  local id="$1" rows="$2" key size base="${S3_PREFIX}/$1/" count=0
+  declare -A seen=()
+  while IFS=$'\t' read -r key size; do
+    [ -n "$key" ] || continue
+    case "$key" in
+      "${base}dump.gpg"|\
+      "${base}config.gpg"|\
+      "${base}COMPLETE") ;;
+      *) return 1 ;;
+    esac
+    [ -z "${seen[$key]+x}" ] || return 1
+    seen["$key"]=1
+    count=$((count + 1))
+  done <<<"$rows"
+  [ "$count" = 3 ] || return 1
+  [ -n "${seen[${base}dump.gpg]+x}" ] &&
+    [ -n "${seen[${base}config.gpg]+x}" ] &&
+    [ -n "${seen[${base}COMPLETE]+x}" ]
+}
+
+validate_bucket_version_rows() {
+  local id="$1" version_rows="$2" kind key version prefix="${S3_PREFIX}/$1/"
+  while IFS=$'\t' read -r kind key version; do
+    [ -n "$key" ] || continue
+    case "$key" in
+      "${prefix}dump.gpg"|\
+      "${prefix}config.gpg"|\
+      "${prefix}COMPLETE") ;;
+      *) return 1 ;;
+    esac
+    [ -n "$version" ] || return 1
+  done <<<"$version_rows"
+}
+
 validate_bucket_set() {
   local id="$1" rows text base key size meta_dump meta_config expected_size
   local -a meta=()
@@ -279,6 +346,7 @@ validate_bucket_set() {
   meta_dump=${meta[0]}
   meta_config=${meta[1]}
   base="${S3_PREFIX}/${id}/"
+  validate_bucket_current_rows "$id" "$rows" || return 1
   [ "$(printf '%s\n' "$rows" | awk 'NF { n++ } END { print n+0 }')" = 3 ] || return 1
   while IFS=$'\t' read -r key size; do
     [ -n "$key" ] || continue
@@ -301,22 +369,13 @@ validate_bucket_set() {
 }
 
 validate_bucket_versions() {
-  local id="$1" row kind key version prefix="${S3_PREFIX}/$1/"
-  local version_rows=""
+  local id="$1" version_rows=""
   if [ "$SINK" = dir ]; then
     version_rows=$(bucket_versions_local "$id") || return 1
   else
     version_rows=$(aws_versions_json "$id" | parse_version_rows) || return 1
   fi
-  while IFS=$'\t' read -r kind key version; do
-    [ -n "$key" ] || continue
-    case "$key" in
-      "${prefix}dump.gpg"|\
-      "${prefix}config.gpg"|\
-      "${prefix}COMPLETE") ;;
-      *) return 1 ;;
-    esac
-  done <<<"$version_rows"
+  validate_bucket_version_rows "$id" "$version_rows"
 }
 
 bucket_inventory() {
@@ -373,17 +432,18 @@ for epoch, raw in sorted(rows, reverse=True):
 }
 
 candidate_ids() {
-  local location="$1" minimum="$2" age_days="$3" ids total index epoch id cutoff now
+  local location="$1" minimum="$2" age_days="$3" ids total index epoch id cutoff now ordered
   if [ "$location" = server ]; then
-    ids=$(server_inventory)
+    ids=$(server_inventory) || return 1
   else
-    ids=$(bucket_inventory)
+    ids=$(bucket_inventory) || return 1
   fi
   total=$(printf '%s\n' "$ids" | awk 'NF {n++} END {print n+0}')
   [ "$total" -ge "$minimum" ] || return 0
   now=$(date -u +%s)
   cutoff=$((now - age_days * 86400))
   index=0
+  ordered=$(printf '%s\n' "$ids" | ordered_ids) || return 1
   while IFS=$'\t' read -r epoch id; do
     if [ "$index" -lt "$minimum" ]; then
       index=$((index + 1))
@@ -393,13 +453,18 @@ candidate_ids() {
       printf '%s\n' "$id"
     fi
     index=$((index + 1))
-  done < <(printf '%s\n' "$ids" | ordered_ids)
+  done <<<"$ordered"
 }
 
 print_location() {
   local location="$1" minimum="$2" age_days="$3" ids candidates candidate id reason
-  if [ "$location" = server ]; then ids=$(server_inventory); else ids=$(bucket_inventory); fi
-  candidates=$(candidate_ids "$location" "$minimum" "$age_days")
+  if [ "$location" = server ]; then
+    ids=$(server_inventory) || die "server inventory failed"
+  else
+    ids=$(bucket_inventory) || die "bucket inventory failed"
+  fi
+  candidates=$(candidate_ids "$location" "$minimum" "$age_days") \
+    || die "$location candidate calculation failed"
   printf '%s\n' "$ids" | while IFS= read -r id; do
     [ -n "$id" ] || continue
     candidate=no
@@ -433,19 +498,26 @@ delete_bucket_set() {
     rmdir -- "$SINK_DIR/$S3_PREFIX/$id" || return 1
     return 0
   fi
-  objects=$(aws_objects_json) || return 1
+  objects=$(aws_set_objects_json "$id") || return 1
   object_rows=$(printf '%s' "$objects" | parse_object_rows) || return 1
+  validate_bucket_current_rows "$id" "$object_rows" || return 1
   while IFS=$'\t' read -r key _; do
     [ -n "$key" ] || continue
-    aws s3api delete-object --bucket "$BUCKET" --key "$key" --region "$REGION" >/dev/null
-  done < <(printf '%s\n' "$object_rows" | awk -v p="${S3_PREFIX}/$id/" 'index($1,p)==1 {print}')
+    if ! aws s3api delete-object --bucket "$BUCKET" --key "$key" \
+      --region "$REGION" >/dev/null; then
+      return 1
+    fi
+  done <<<"$object_rows"
   version_rows=$(aws_versions_json "$id" | parse_version_rows) || return 1
+  validate_bucket_version_rows "$id" "$version_rows" || return 1
   while IFS=$'\t' read -r kind key version; do
     [ -n "$key" ] || continue
-    aws s3api delete-object --bucket "$BUCKET" --key "$key" --version-id "$version" \
-      --region "$REGION" >/dev/null
+    if ! aws s3api delete-object --bucket "$BUCKET" --key "$key" \
+      --version-id "$version" --region "$REGION" >/dev/null; then
+      return 1
+    fi
   done <<<"$version_rows"
-  objects=$(aws_objects_json) || return 1
+  objects=$(aws_set_objects_json "$id") || return 1
   object_rows=$(printf '%s' "$objects" | parse_object_rows) || return 1
   [ -z "$(printf '%s\n' "$object_rows" | awk -v p="${S3_PREFIX}/$id/" 'index($1,p)==1 {print}')" ] || return 1
   version_rows=$(aws_versions_json "$id" | parse_version_rows) || return 1
@@ -453,7 +525,7 @@ delete_bucket_set() {
 }
 
 main() {
-  local command="${1:-list}" ids server_candidates bucket_candidates id
+  local command="${1:-list}" ids id candidates delete_location minimum age_days
   shift || true
   load_conf || die "cannot read configuration"
   apply_overrides
@@ -469,6 +541,14 @@ main() {
       print_location bucket 7 30
       ;;
     delete)
+      [ "$#" -gt 0 ] || die "delete requires location and set IDs"
+      delete_location="$1"
+      shift
+      case "$delete_location" in
+        server) minimum=3; age_days=14 ;;
+        bucket) minimum=7; age_days=30 ;;
+        *) die "usage: $0 delete [server|bucket] SET_ID ..." ;;
+      esac
       [ "$#" -gt 0 ] || die "delete requires set IDs"
       declare -A seen=()
       for id in "$@"; do
@@ -476,29 +556,31 @@ main() {
         [ -z "${seen[$id]+x}" ] || die "duplicate set ID: $id"
         seen["$id"]=1
       done
-      server_candidates=$(candidate_ids server 3 14)
-      bucket_candidates=$(candidate_ids bucket 7 30)
+      if ! candidates=$(candidate_ids "$delete_location" "$minimum" "$age_days"); then
+        die "$delete_location candidate calculation failed"
+      fi
       for id in "$@"; do
-        printf '%s\n' "$server_candidates" | grep -Fx "$id" >/dev/null \
-          || die "set is not a current server candidate: $id"
-        printf '%s\n' "$bucket_candidates" | grep -Fx "$id" >/dev/null \
-          || die "set is not a current bucket candidate: $id"
+        printf '%s\n' "$candidates" | grep -Fx "$id" >/dev/null \
+          || die "set is not a current $delete_location candidate: $id"
       done
       printf 'approved candidates:\n'
       printf '%s\n' "$@"
       for id in "$@"; do
-        if ! delete_server_set "$id"; then
-          printf 'stopped: server set %s remains or was partially removed\n' "$id" >&2
-          exit 1
-        fi
-        if ! delete_bucket_set "$id"; then
-          printf 'stopped: bucket set %s may be partially removed\n' "$id" >&2
-          exit 1
+        if [ "$delete_location" = server ]; then
+          if ! delete_server_set "$id"; then
+            printf 'stopped: server set %s remains or was partially removed\n' "$id" >&2
+            exit 1
+          fi
+        else
+          if ! delete_bucket_set "$id"; then
+            printf 'stopped: bucket set %s may be partially removed\n' "$id" >&2
+            exit 1
+          fi
         fi
         printf 'deleted %s\n' "$id"
       done
       ;;
-    *) die "usage: $0 [list|delete SET_ID ...]" ;;
+    *) die "usage: $0 [list|delete server|bucket SET_ID ...]" ;;
   esac
 }
 
