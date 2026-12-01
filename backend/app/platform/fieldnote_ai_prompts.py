@@ -65,7 +65,9 @@ def _system(mode: str) -> str:
 
 
 def _model() -> str:
-    return (settings.openai_model or "gpt-5-mini").strip() or "gpt-5-mini"
+    from app.ai.model_caps import model_for
+
+    return model_for("fieldnote_vision") or "gpt-5-mini"
 
 
 def _output_tokens(mode: str) -> int:
@@ -427,3 +429,164 @@ def _prepare_v2(body, feature: str, mode: str) -> PreparedCall:
     source = _limit_text(str(getattr(body, "source_text", None) or ""), _WRITE_CAP)
     _limit_user_input(source)
     return _finish(mode, source, [], feature)
+
+
+_KEEP_FIELDS = {
+    "objectkind",
+    "objectkindlabel",
+    "category",
+    "primaryname",
+    "summary",
+    "overview",
+    "attributes",
+    "attrs",
+    "alternates",
+    "uncertaintynote",
+    "nextcheck",
+    "reasoning",
+    "reason",
+    "evidence",
+}
+_SYNTH_CAP = 4
+_APP_SHOW = 12
+
+
+def _field_key(name: str) -> str:
+    return "".join(ch for ch in name.lower() if ch.isalnum())
+
+
+def _display_text(value) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list):
+        parts = [_display_text(item) for item in value]
+        return ", ".join(part for part in parts if part)
+    return ""
+
+
+def _attribute_label(item: dict) -> str:
+    for key in ("label", "name", "key", "id"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _attribute_value(item: dict) -> str:
+    value = item.get("value")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    text = item.get("text")
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+    return ""
+
+
+def _ready_attribute(item) -> bool:
+    return isinstance(item, dict) and bool(_attribute_label(item) and _attribute_value(item))
+
+
+def _feature_item(key: str, value) -> dict | None:
+    text = _display_text(value)
+    if not text:
+        return None
+    label = key.strip() or "특징"
+    return {"key": label, "label": label, "value": text}
+
+
+def _ready_copy(item: dict) -> dict:
+    label = _attribute_label(item)
+    key = item.get("key")
+    if not isinstance(key, str) or not key.strip():
+        key = item.get("id")
+    if not isinstance(key, str) or not key.strip():
+        key = label
+    return {"key": key.strip(), "label": label, "value": _attribute_value(item)}
+
+
+def normalize_photo_content(content: str) -> str:
+    """사진 JSON의 attributes만 앱이 그리는 배열로 맞춘다.
+
+    이미 맞는 배열은 항목을 고치거나 4개로 자르지 않는다. 앱은 12개까지 표시하고
+    빈 label은 버리므로, 문자열로만 온 항목의 label은 '특징'으로 둔다.
+    객체·문자열·평평한 키에서 새로 만들 때는 프롬프트 예시와 같이 4개까지다.
+    주소표와 문구 응답에는 호출하지 않는다. legacy와 format 2는 같은 응답 본문을 탄다.
+    """
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError:
+        return content
+    if not isinstance(parsed, dict):
+        return content
+    original = json.loads(content)
+    if "attributes" in parsed:
+        raw = parsed["attributes"]
+        from_attrs = False
+    elif "attrs" in parsed:
+        raw = parsed["attrs"]
+        from_attrs = True
+    else:
+        raw = None
+        from_attrs = False
+
+    flat: list[tuple[str, dict]] = []
+    for key, value in parsed.items():
+        if _field_key(key) in _KEEP_FIELDS:
+            continue
+        item = _feature_item(str(key), value)
+        if item is not None:
+            flat.append((key, item))
+
+    if isinstance(raw, list) and raw and all(_ready_attribute(item) for item in raw):
+        items = list(raw)
+        for key, item in flat:
+            if len(items) >= _APP_SHOW:
+                break
+            items.append(item)
+            parsed.pop(key, None)
+        if from_attrs:
+            parsed.pop("attrs", None)
+            parsed["attributes"] = items
+        elif items != raw:
+            parsed["attributes"] = items
+    else:
+        built: list[dict] = []
+
+        def add(item: dict | None) -> None:
+            if item is not None and len(built) < _SYNTH_CAP:
+                built.append(item)
+
+        if isinstance(raw, list):
+            for entry in raw:
+                if len(built) >= _SYNTH_CAP:
+                    break
+                if isinstance(entry, str):
+                    add(_feature_item("특징", entry))
+                elif _ready_attribute(entry):
+                    add(_ready_copy(entry))
+                elif isinstance(entry, dict):
+                    for key, value in entry.items():
+                        if key in {"key", "label", "value", "text", "name", "id"}:
+                            continue
+                        add(_feature_item(str(key), value))
+        elif isinstance(raw, dict):
+            for key, value in raw.items():
+                add(_feature_item(str(key), value))
+        elif isinstance(raw, str):
+            add(_feature_item("특징", raw))
+        for key, item in flat:
+            if len(built) >= _SYNTH_CAP:
+                break
+            built.append(item)
+            parsed.pop(key, None)
+        if from_attrs:
+            parsed.pop("attrs", None)
+        if raw is not None or built:
+            parsed["attributes"] = built
+    if parsed == original:
+        return content
+    return json.dumps(parsed, ensure_ascii=False)

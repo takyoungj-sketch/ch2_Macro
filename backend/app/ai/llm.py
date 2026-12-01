@@ -145,7 +145,12 @@ def polish_enabled() -> bool:
 
 
 def _model() -> str:
-    return (settings.openai_model or "gpt-4o-mini").strip()
+    from app.ai.model_caps import model_for
+
+    return model_for("macro_chat")
+
+
+last_call: dict[str, Any] = {}
 
 
 def _openai_chat(
@@ -155,11 +160,16 @@ def _openai_chat(
     temperature: float = 0.2,
     timeout: float = 45,
     json_response: bool = False,
+    purpose: str = "macro_chat",
 ) -> Optional[str]:
+    from app.ai.model_caps import chat_params, effort_for, model_for
+
     key = (settings.openai_api_key or "").strip()
     if not key:
         return None
-    model = _model()
+    model = model_for(purpose)
+    last_call.clear()
+    last_call.update({"requested_model": model, "error": "no_response"})
     body: dict[str, Any] = {
         "model": model,
         "messages": [
@@ -169,15 +179,13 @@ def _openai_chat(
     }
     if json_response:
         body["response_format"] = {"type": "json_object"}
-    reasoning_model = model.lower().startswith(("gpt-5", "o1", "o3", "o4"))
-    body["max_completion_tokens" if reasoning_model else "max_tokens"] = settings.ai_max_output_tokens
-    effort = (getattr(settings, "ai_reasoning_effort", "") or "").strip().lower()
-    if reasoning_model and effort in ("minimal", "low", "medium", "high"):
-        # 2026-11-10 측정: 출력 토큰 대부분이 숨은 추론이고 지연이 그에 비례한다.
-        body["reasoning_effort"] = effort
-    # gpt-5* 계열은 temperature 커스텀 미지원 (default 1만 허용)
-    if not model.lower().startswith("gpt-5"):
-        body["temperature"] = temperature
+    # 모델 표에 있는 파라미터만 보낸다. gpt-6는 gpt-5 판정에 걸리지 않는다.
+    body.update(chat_params(
+        model,
+        effort=effort_for(purpose),
+        temperature=temperature,
+        max_tokens=settings.ai_max_output_tokens,
+    ))
     req = Request(
         "https://api.openai.com/v1/chat/completions",
         data=json.dumps(body).encode("utf-8"),
@@ -197,17 +205,33 @@ def _openai_chat(
             data = json.loads(resp.read().decode("utf-8"))
         usage = data.get("usage") or {}
         details = usage.get("prompt_tokens_details") or {}
+        completion_details = usage.get("completion_tokens_details") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        cached_tokens = int(details.get("cached_tokens") or 0)
+        reasoning_tokens = int(completion_details.get("reasoning_tokens") or 0)
+        served = str(data.get("model") or "") or None
+        last_call.clear()
+        last_call.update({
+            "requested_model": model,
+            "served_model": served,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "cached_tokens": cached_tokens,
+            "reasoning_tokens": reasoning_tokens,
+        })
         record_provider(model=str(data.get("model") or model),
-            prompt_tokens=int(usage.get("prompt_tokens") or 0),
-            completion_tokens=int(usage.get("completion_tokens") or 0),
-            cached_tokens=int(details.get("cached_tokens") or 0), stage=provider_stage.get())
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens, stage=provider_stage.get())
         try:
             record_llm_call(
                 requested_model=model,
-                served_model=str(data.get("model") or "") or None,
-                prompt_tokens=int(usage.get("prompt_tokens") or 0),
-                completion_tokens=int(usage.get("completion_tokens") or 0),
-                cached_tokens=int(details.get("cached_tokens") or 0),
+                served_model=served,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cached_tokens=cached_tokens,
+                reasoning_tokens=reasoning_tokens,
             )
         except Exception:
             _LOG.warning("AI usage log failed", exc_info=True)
@@ -340,6 +364,7 @@ def synthesize_grounded_answer(
         system=system,
         user=json.dumps(user_content, ensure_ascii=False),
         temperature=0.25,
+        purpose="macro_explain",
     )
     if not synthesized:
         return None

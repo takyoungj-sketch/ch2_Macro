@@ -52,9 +52,19 @@ def fieldnote_allowance(db: Session = Depends(get_platform_db),
     return fieldnote_usage(db.get_bind(), user.id, access)
 
 
-def _uses_completion_tokens(model: str) -> bool:
-    m = (model or "").strip().lower()
-    return m.startswith("gpt-5") or m.startswith("o1") or m.startswith("o3") or m.startswith("o4")
+def build_openai_payload(model: str, messages, *, temperature: float, max_tokens: int, response_format) -> dict:
+    from app.ai.model_caps import chat_params, effort_for
+
+    payload: dict = {"model": model, "messages": messages}
+    if response_format:
+        payload["response_format"] = response_format
+    payload.update(chat_params(
+        model,
+        effort=effort_for("fieldnote_vision"),
+        temperature=temperature,
+        max_tokens=max_tokens,
+    ))
+    return payload
 
 
 class AiProxyRequest(BaseModel):
@@ -332,15 +342,13 @@ async def _proxy_openai(
     if ticket.replay is not None:
         return {**ticket.replay, "ch2_usage": _usage_body(db.get_bind(), grant, access)}
     model = prepared.model
-    payload: dict = {"model": model, "messages": prepared.messages}
-    if prepared.response_format:
-        payload["response_format"] = prepared.response_format
-    if _uses_completion_tokens(model):
-        payload["max_completion_tokens"] = prepared.max_tokens
-        payload["reasoning_effort"] = "low"
-    else:
-        payload["temperature"] = prepared.temperature
-        payload["max_tokens"] = prepared.max_tokens
+    payload = build_openai_payload(
+        model,
+        prepared.messages,
+        temperature=prepared.temperature,
+        max_tokens=prepared.max_tokens,
+        response_format=prepared.response_format,
+    )
     del max_tokens_default
     provider_recorded = False
     attempted = False
@@ -398,6 +406,11 @@ async def _proxy_openai(
                             raise ValueError()
                 except (ValueError, TypeError):
                     raise HTTPException(502, "AI 응답 형식을 확인하지 못했습니다. 다시 시도해 주세요.")
+            if feature == "photo_analysis_image" and isinstance(content, str):
+                from app.platform.fieldnote_ai_prompts import normalize_photo_content
+                message = (data.get("choices") or [{}])[0].get("message")
+                if isinstance(message, dict):
+                    message["content"] = normalize_photo_content(content)
             quota.finish(ticket, data)
             quota.finish(global_ticket, {"ok": True})
             data["ch2_usage"] = _usage_body(db.get_bind(), ticket.grant, access)

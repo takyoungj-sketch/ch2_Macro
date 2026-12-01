@@ -118,6 +118,15 @@ class Settings(BaseSettings):
     ai_max_output_tokens: int = Field(default=8000, ge=512, le=16000, validation_alias="AI_MAX_OUTPUT_TOKENS")
     #: gpt-5·o 계열 추론 강도(minimal|low|medium|high). 비우면 모델 기본값(medium).
     ai_reasoning_effort: str = Field(default="low", validation_alias="AI_REASONING_EFFORT")
+    #: 비어 있으면 OPENAI_MODEL / AI_REASONING_EFFORT 를 쓴다. 기본 모델은 여기서 바꾸지 않는다.
+    openai_model_macro_chat: str = Field(default="", validation_alias="OPENAI_MODEL_MACRO_CHAT")
+    openai_model_macro_explain: str = Field(default="", validation_alias="OPENAI_MODEL_MACRO_EXPLAIN")
+    openai_model_fieldnote_vision: str = Field(default="", validation_alias="OPENAI_MODEL_FIELDNOTE_VISION")
+    ai_reasoning_effort_macro_chat: str = Field(default="", validation_alias="AI_REASONING_EFFORT_MACRO_CHAT")
+    ai_reasoning_effort_macro_explain: str = Field(default="", validation_alias="AI_REASONING_EFFORT_MACRO_EXPLAIN")
+    ai_reasoning_effort_fieldnote_vision: str = Field(default="", validation_alias="AI_REASONING_EFFORT_FIELDNOTE_VISION")
+    ai_model_caps_override: str = Field(default="", validation_alias="AI_MODEL_CAPS_OVERRIDE")
+    ai_model_prices_override: str = Field(default="", validation_alias="AI_MODEL_PRICES_OVERRIDE")
     ai_paid_emergency_stop: bool = Field(default=False, validation_alias="AI_PAID_EMERGENCY_STOP")
     #: AI2 프로토콜 랩(`/api/lab/ai2/*`). 운영 기본 비활성. 켜도 관리자 전용.
     ai2_lab_enabled: bool = Field(default=False, validation_alias="AI2_LAB_ENABLED")

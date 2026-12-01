@@ -331,17 +331,15 @@ def record_provider(*, model, prompt_tokens, completion_tokens, cached_tokens=0,
     ticket = _ticket.get()
     if ticket is None:
         return
-    from app.ai.usage_log import prices_for
-    known = any(k in model.lower() for k in ("gpt-5-mini", "gpt-5.4-mini", "gpt-4o-mini"))
-    inp, out = prices_for(model)
+    from app.ai.model_caps import token_usd
     cached = min(max(0, cached_tokens), prompt_tokens)
-    cached_price = inp * (.5 if "gpt-4o-mini" in model.lower() else .1)
-    usd = ((prompt_tokens-cached)*inp+cached*cached_price+completion_tokens*out)/1e6 if known else None
+    usd = token_usd(model, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                    cached_tokens=cached, tier="standard")
     try:
         with locked(ticket.engine, ticket.grant.user_id, request_id=ticket.id) as c:
             _insert_call(c, ticket, model=model, prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens, cached_tokens=cached, stage=stage,
-                status="completed" if known else "cost_unknown", usd=usd)
+                status="completed" if usd is not None else "cost_unknown", usd=usd)
     except HTTPException:
         return
 

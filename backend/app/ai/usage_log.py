@@ -19,12 +19,7 @@ _LOG = logging.getLogger(__name__)
 _LOCK = threading.Lock()
 _META: ContextVar[dict[str, str]] = ContextVar("ai_usage_meta", default={})
 
-# requested/served 모델 부분일치. (input_usd, output_usd) per 1M tokens
-_MODEL_PRICES: dict[str, tuple[float, float]] = {
-    "gpt-5.4-mini": (0.75, 4.50),
-    "gpt-5-mini": (0.25, 2.00),
-    "gpt-4o-mini": (0.15, 0.60),
-}
+# 단가 표는 model_caps. 여기 남은 이름은 예전 장부와의 자리만 가리킨다.
 
 
 class AiQuotaExceeded(Exception):
@@ -53,18 +48,32 @@ def reset_usage_meta(token: Any) -> None:
 
 
 def prices_for(model: str) -> tuple[float, float]:
-    m = (model or "").lower()
-    for key, pair in _MODEL_PRICES.items():
-        if key in m:
-            return pair
-    return _MODEL_PRICES["gpt-5-mini"]
+    """월 한도 추정용. 표에 없으면 기존처럼 gpt-5-mini 일반 단가로 대체한다."""
+    from app.ai.model_caps import price_of
+
+    row = price_of(model, "standard") or price_of("gpt-5-mini", "standard")
+    return (row.input, row.output) if row else (0.25, 2.00)
 
 
-def estimate_usd(*, model: str, prompt_tokens: int, completion_tokens: int) -> float:
-    inn, out = prices_for(model)
-    return (max(0, prompt_tokens) / 1_000_000.0) * inn + (
-        max(0, completion_tokens) / 1_000_000.0
-    ) * out
+def estimate_usd(*, model: str, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> float:
+    from app.ai.model_caps import token_usd
+
+    priced = token_usd(
+        model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        cached_tokens=cached_tokens,
+        tier="standard",
+    )
+    if priced is not None:
+        return priced
+    return token_usd(
+        "gpt-5-mini",
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        cached_tokens=cached_tokens,
+        tier="standard",
+    ) or 0.0
 
 
 def _month_key(now: Optional[datetime] = None) -> str:
@@ -187,6 +196,7 @@ def record_llm_call(
     prompt_tokens: int,
     completion_tokens: int,
     cached_tokens: int = 0,
+    reasoning_tokens: int = 0,
 ) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     month = _month_key(now)
@@ -195,6 +205,7 @@ def record_llm_call(
         model=model_for_price,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
+        cached_tokens=cached_tokens,
     )
     krw = usd * float(settings.ai_usd_krw or 1400)
     meta = _META.get() or {}
@@ -206,6 +217,7 @@ def record_llm_call(
         "prompt_tokens": int(prompt_tokens or 0),
         "completion_tokens": int(completion_tokens or 0),
         "cached_tokens": int(cached_tokens or 0),
+        "reasoning_tokens": int(reasoning_tokens or 0),
         "usd": round(usd, 8),
         "krw": round(krw, 4),
         "route": meta.get("route") or "",
