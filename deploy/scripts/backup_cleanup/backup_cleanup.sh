@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# PAY003_TEST_MODE 시험에서만 _agent_tmp 아래 가짜 루트에
+# .backup_cleanup_test_root 표식을 만든다. /opt 경로와 실제 버킷에는 만들지 않는다.
 set -euo pipefail
 umask 077
 
@@ -82,22 +84,28 @@ check_backup_lock() {
   flock -n 9
 }
 
+test_root_with_marker() {
+  local root="$1" resolved marker
+  [ -n "$root" ] || return 1
+  resolved=$(realpath -e -- "$root") || return 1
+  [ -d "$resolved" ] || return 1
+  marker="$resolved/.backup_cleanup_test_root"
+  [ -f "$marker" ] && [ ! -L "$marker" ]
+}
+
 fake_test_mode() {
   [ "${PAY003_TEST_MODE:-}" = 1 ] || return 1
+  test_root_with_marker "$SERVER_SET_ROOT" || return 1
   if [ "$SINK" = dir ]; then
     [ -n "$SINK_DIR" ] || return 1
-    case "$SINK_DIR" in
-      */ch2/_agent_tmp/*|D:/ch2/_agent_tmp/*|D:\\ch2\\_agent_tmp\\*) return 0 ;;
-      *) return 1 ;;
-    esac
+    test_root_with_marker "$SINK_DIR" || return 1
+    return 0
   fi
   if [ "$SINK" = aws ] && [ "${PAY003_FAKE_AWS:-}" = 1 ]; then
     [ "$BUCKET" = fake ] || return 1
     [ -n "${PAY003_FAKE_AWS_ROOT:-}" ] || return 1
-    case "$PAY003_FAKE_AWS_ROOT" in
-      */ch2/_agent_tmp/*|D:/ch2/_agent_tmp/*|D:\\ch2\\_agent_tmp\\*) return 0 ;;
-      *) return 1 ;;
-    esac
+    test_root_with_marker "$PAY003_FAKE_AWS_ROOT" || return 1
+    return 0
   fi
   return 1
 }
@@ -154,7 +162,7 @@ file_meta() {
 
 server_protected() {
   case "$1" in
-    ledger|gnupg|STUCK|backup.lock|backup.lock.watch|lock.fifo|failping.*|ch2_platform_*.dump.gpg|run_*)
+    .backup_cleanup_test_root|ledger|gnupg|STUCK|backup.lock|backup.lock.watch|lock.fifo|failping.*|ch2_platform_*.dump.gpg|run_*)
       return 0 ;;
     *) return 1 ;;
   esac
@@ -390,6 +398,7 @@ bucket_inventory() {
     while IFS= read -r path; do
       id=$(basename -- "$path")
       [ -n "$id" ] || continue
+      [ "$id" = .backup_cleanup_test_root ] && continue
       [ -d "$path" ] && [ ! -L "$path" ] || die "unexpected bucket entry: $id"
       is_set_id "$id" || die "unexpected bucket set: $id"
       ids["$id"]=1

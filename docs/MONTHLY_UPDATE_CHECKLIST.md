@@ -139,3 +139,4 @@ SSOT [`DECISIONS.md`](./DECISIONS.md) D-054 · [`PROFILE_NATIONAL_RANK_PLAN.md`]
 | 8.3 | 위치별 동일 ID 삭제 | T가 승인한 위치별 후보에 대해 `backup_cleanup.sh delete server <세트ID...>` 또는 `backup_cleanup.sh delete bucket <세트ID...>`로 실행. 실행 전 해당 위치 목록을 다시 판정하며 반대 위치는 건드리지 않음 | |
 | 8.4 | 결과 기록 | 삭제 완료 건수와 잔여 후보를 기록하고, 이상·부분 삭제·목록 오류는 즉시 보고 | |
 | 8.5 | 시간 회피 | 매일 03:10 KST 전후 30분에는 실행하지 않음 | |
+| 8.6 | 시험 표식 | 시험 준비 때만 `_agent_tmp` 아래 가짜 서버·싱크 루트에 `.backup_cleanup_test_root`를 만들며, `/opt` 운영 경로와 실제 버킷에는 만들지 않음 | |
