@@ -1,3 +1,16 @@
+## 삭제·파일 안전 규칙 (INC-1130, 필수)
+
+1. 삭제 명령(Remove-Item, rm, del, rmdir, rd, git clean, git reset --hard, Format-*)은 절대 자동 실행하지 말고 반드시 승인 화면으로 올린다.
+2. PowerShell 자동 변수($home, $HOME, $PWD, $PSHOME, $Host, $_, $input, $args, $env:USERPROFILE)에 값을 대입하지 않는다. 임시 경로 변수는 $tmpDir처럼 새 이름을 쓴다.
+3. PowerShell 스크립트·한 줄 명령 맨 앞에 Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop' 를 둔다.
+4. 지우기 전에 대상 경로를 Resolve-Path로 풀어 화면에 출력하고, D:\ch2\_agent_tmp\<창이름>\ 안일 때만 지운다. 아니면 멈추고 T에게 묻는다.
+5. 경로 변수가 비었거나($null, '') 드라이브 루트·사용자 폴더(C:\Users\J)·저장소 루트이면 어떤 쓰기·삭제도 하지 않는다.
+6. 보호 대상은 절대 지우거나 옮기거나 권한을 바꾸지 않는다: C:\Users\J 전체, D:\CH2_backup·G:\CH2_backup 전체(keys, platform, 대장 백업, deletion_ledger 포함), D:\ch2\필드노트 키스토어, 배포 .pem, %APPDATA%\postgresql, E:\ 원천 CSV·파일 히스토리.
+7. 관리자 권한(Start-Process -Verb RunAs, sudo, 관리자 셸)을 쓰지 않는다. 필요하면 멈추고 T에게 요청한다.
+8. -Recurse -Force 조합은 _agent_tmp 안이 아니면 쓰지 않는다. 여러 파일을 지울 땐 먼저 -WhatIf로 목록을 보고한다.
+9. icacls·takeown·Set-Acl로 보관 폴더·키 파일의 삭제 거부 권한을 풀거나 바꾸지 않는다. 푸는 건 T만 한다. 거부 때문에 명령이 실패하면(종료 코드 0이어도 파일이 남아 있으면) 우회하지 말고 멈춘다.
+10. 실수로 지우거나 덮어썼다면 즉시 작업을 멈추고, 더 고치려 하지 말고 무엇을 했는지 그대로 T와 총괄에게 보고한다.
+
 # CH2 Macro — Cursor Agent 지침
 
 전역 Git·버전 정책: `~/.cursor/agent.md`  
