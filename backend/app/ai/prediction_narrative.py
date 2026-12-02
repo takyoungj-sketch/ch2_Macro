@@ -251,7 +251,12 @@ def build_prediction_narrative(
 
 
 def prediction_diagnostics_from_facts(facts: dict[str, Any], *, scope_label: str) -> dict[str, Any]:
-    note = prediction_hide_note(facts)
+    from app.ai.structured_context import accepted_bundle, display_facts
+
+    used_bundle = accepted_bundle(facts) is not None
+    if used_bundle:
+        facts = display_facts(accepted_bundle(facts))
+    note = prediction_hide_note(facts) or facts.get("amount_hide_note")
     diagnostics = {
         "n": facts.get("n"),
         "regression_n": facts.get("regression_n"),
@@ -271,4 +276,6 @@ def prediction_diagnostics_from_facts(facts: dict[str, Any], *, scope_label: str
     }
     if note:
         diagnostics["amount_hide_note"] = note
+    elif used_bundle and facts.get("unit_estimates"):
+        diagnostics["unit_estimates"] = facts.get("unit_estimates")
     return diagnostics

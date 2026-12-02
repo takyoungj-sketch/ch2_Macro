@@ -1,0 +1,206 @@
+"""AI-CTX-003 ②: 서명 있는 묶음만 근거로 등록하고, 없으면 기존 예측 근거를 유지한다."""
+
+import hashlib
+import json
+import re
+
+from app.ai.dialogue import _render, _screen, number_policy
+from app.ai.knowledge.product import UNIT_PRICE_DEFINITION, product_knowledge_pack
+from app.ai.open_mode import soft_facts_snapshot
+from app.ai.prediction_narrative import prediction_diagnostics_from_facts
+from app.ai.schemas import AiContext, AiDiagnosticPack
+from app.ai.structured_context import select_coefficients
+
+
+def _bundle(**overrides):
+    estimate = {
+        "verified_model_signature": "fit-a",
+        "y_hat": 1000.0, "pi_lower": 800.0, "pi_upper": 1200.0,
+        "ci_lower": 900.0, "ci_upper": 1100.0,
+        "interval_level": 0.8, "response_scale": "log",
+        "y_hat_suppressed": False, "extrapolation_level": 0,
+        "nonpositive_estimate": False, "negative_lower_bound": False,
+    }
+    body = {
+        "model": {"signature": "fit-a", "response_scale": "log", "dependent": "log(거래금액)", "transforms": ["연면적 로그"]},
+        "estimate": estimate,
+        "sample": {"n": 50, "n_vars": 4, "region": "대소읍", "period": "2021-2025", "price_base_year": 2025},
+        "fit": {"r_squared": 0.7124, "adj_r_squared": 0.6954, "f_p_value": 0.0004},
+        "validation": {
+            "train_mape": 18.42, "search_cv_mape": 22.1, "confirm_cv_mape": 24.05,
+            "search": {"requested_folds": 4, "completed_folds": 3, "evaluated_n": 40},
+            "confirm": {"requested_folds": 1, "completed_folds": 1, "evaluated_n": 8, "reason": "마지막 연도"},
+        },
+        "applicability": [{"name": "gross_area", "label": "연면적", "value": 180, "min": 40, "max": 800, "level": 0, "inside": True}],
+        "design": {
+            "intercept": "const",
+            "continuous_columns": [{"input_name": "gross_area", "column": "gross_area", "log_transformed": True}],
+            "categories": [{"kind": "zone_type", "entered": False, "reference": "일반", "coefficient_row": False}],
+        },
+        "coefficients": [
+            {"name": "const", "label": "절편", "estimate": 12.34, "std_err": 0.2, "t_value": 4.2, "p_value": 0.0002, "identifiable": True},
+            {"name": "gross_area", "label": "연면적", "estimate": 0.0000123, "std_err": 0.000001, "t_value": 2.2, "p_value": 0.034, "identifiable": True},
+        ],
+        "diagnostics": {"bias_pct": -3.2, "vif_ge_10": 1, "identification_warning": "일부 변수를 구분하기 어렵다"},
+        "unit_estimates": {
+            "nonpositive_estimate": False, "negative_lower_bound": False,
+            "areas": [{"basis": "land_area", "status": "ok", "area_m2": 20}, {"basis": "gross_area", "status": "missing", "area_m2": None}],
+            "values": [
+                {"basis": "land_area", "per": "m2", "stat": "estimate", "value": 50.0, "unit": "만원/㎡", "area_m2": 20},
+                {"basis": "land_area", "per": "pyeong", "stat": "estimate", "value": 165.3, "unit": "만원/평", "area_m2": 20},
+                {"basis": "land_area", "per": "m2", "stat": "pi_lower", "value": -6.2, "unit": "만원/㎡", "area_m2": 20},
+            ],
+        },
+    }
+    body.update(overrides)
+    return body
+
+
+def _card(bundle=None, **facts):
+    payload = {"y_hat": 1, "n": 10}
+    if bundle is not None:
+        payload["structured"] = bundle
+    payload.update(facts)
+    return _screen(AiContext(app="built", panel="PredictionCard", scope={"region_label": "대소읍", "asset_type": "commercial"}, facts=payload))
+
+
+def test_bundle_registers_screen_labels_and_keeps_signatures_out():
+    evidence = _card(_bundle())
+    joined = "\n".join(evidence.facts + evidence.notes)
+    assert "fit-a" not in joined
+    assert "verified_model_signature" not in joined
+    assert "반응 척도: 로그(semi-log)" in evidence.notes
+    assert "개별공시지가는 반응 척도와 관계없이 로그다." in evidence.notes
+    assert "자료 기간: 2021-2025" in evidence.notes
+    assert "가격 기준 연도 2025년" in "\n".join(evidence.facts)
+    assert "학습 MAPE 18.42%" in "\n".join(evidence.facts)
+    assert "탐색 CV-MAPE 22.10%" in "\n".join(evidence.facts)
+    assert "확인 CV-MAPE 24.05%" in "\n".join(evidence.facts)
+    assert "탐색 요청 폴드 4개" in "\n".join(evidence.facts)
+    assert "탐색 완료 폴드 3개" in "\n".join(evidence.facts)
+    assert "대지면적 기준 ㎡당 환산단가(일체) 50.0만원/㎡" in "\n".join(evidence.facts)
+    assert "대지면적 기준 평당 환산단가(일체) 165.3만원/평" in "\n".join(evidence.facts)
+    assert "대지면적 기준 ㎡당 환산단가(일체) 예측구간 하한 -6.2만원/㎡" in "\n".join(evidence.facts)
+    assert "연면적 입력이 없어 연면적 기준 환산단가(일체)는 없다" in evidence.notes
+    assert "용도지역 입력 없음" in evidence.notes
+    assert "용도지역 기준 범주: 일반" in evidence.notes
+    assert "절편 p: 0.001 미만" in evidence.facts
+    assert not any(fact.endswith(" p 0.001") for fact in evidence.facts)
+    assert "연면적 계수 1.23e-05" in "\n".join(evidence.facts)
+
+
+def test_exponential_coefficient_passes_number_policy():
+    evidence = _card(_bundle())
+    index = next(i for i, fact in enumerate(evidence.facts) if fact.startswith("연면적 계수"))
+    sources = {"current": evidence}
+    policy = number_policy("계수를 말해 줘", sources)
+    rendered = _render({"kind": "screen", "answer": f"연면적 계수는 {{{{current.f{index}}}}}이다."}, sources, policy=policy)
+    assert rendered is not None
+    assert "1.23e-05" in rendered[0]
+
+
+def test_rejected_bundle_does_not_fill_coefficients_or_validation():
+    missing = _bundle()
+    missing["model"]["signature"] = ""
+    evidence = _card(missing, confirm_cv_mape=99, coefficients=[{"name": "other", "estimate": 9}])
+    joined = "\n".join(evidence.facts)
+    assert "확인 CV-MAPE" not in joined
+    assert "other 계수" not in joined
+    mismatch = _bundle()
+    mismatch["estimate"]["verified_model_signature"] = "fit-b"
+    mismatch["validation"]["confirm_cv_mape"] = 1
+    evidence = _card(mismatch, confirm_cv_mape=99)
+    assert "확인 CV-MAPE" not in "\n".join(evidence.facts)
+
+
+def test_hidden_bundle_omits_amounts_and_unit_prices_on_every_path():
+    hidden = _bundle()
+    hidden["estimate"]["y_hat_suppressed"] = True
+    hidden["estimate"]["extrapolation_level"] = 4
+    hidden["estimate"]["response_scale"] = "log"
+    evidence = _card(hidden)
+    joined = "\n".join(evidence.facts + evidence.notes)
+    assert "모형 추정값" not in joined
+    assert "환산단가(일체) 50.0" not in joined
+    assert "165.3" not in joined
+    assert any("화면 표시: 추정금액 숨김" in note for note in evidence.notes)
+    context = AiContext(app="built", panel="PredictionCard", scope={"region_label": "대소읍"}, facts={"structured": hidden, "prediction": {"y_hat": 1000, "unit_estimates": hidden["unit_estimates"]}})
+    snapshot = soft_facts_snapshot(AiDiagnosticPack(bundle_id="prediction_explain", panel="PredictionCard", app="built", summary_lines=[], diagnostics={}, limitations=[]), scope_label="대소읍", context=context)
+    assert "prediction" not in snapshot
+    assert "unit_estimates" not in snapshot
+    assert "추정금액 숨김" in snapshot["prediction_hide"]
+    diagnostics = prediction_diagnostics_from_facts({"structured": hidden}, scope_label="대소읍")
+    assert diagnostics["y_hat"] is None
+    assert "unit_estimates" not in diagnostics
+    assert diagnostics["amount_hide_note"]
+
+
+def test_nested_prediction_dict_does_not_bypass_hiding():
+    context = AiContext(app="built", panel="PredictionCard", scope={"region_label": "대소읍"}, facts={
+        "prediction": {"y_hat": 1000, "pi_lower": 1, "unit_estimates": {"values": [{"value": 50}]}},
+        "y_hat_suppressed": True, "extrapolation_level": 4, "response_scale": "log",
+    })
+    snapshot = soft_facts_snapshot(AiDiagnosticPack(bundle_id="prediction_explain", panel="PredictionCard", app="built", summary_lines=[], diagnostics={}, limitations=[]), scope_label="대소읍", context=context)
+    assert "prediction" not in snapshot
+    assert snapshot["prediction_hide"]
+
+
+def test_coefficient_priority_keeps_design_columns_and_records_omission():
+    rows = [{"name": f"extra_{i}", "label": f"기타{i}", "estimate": i + 1, "p_value": 0.2, "identifiable": True} for i in range(45)]
+    rows.insert(10, {"name": "late", "label": "식별제한", "estimate": 3, "p_value": 0.2, "identifiable": False})
+    rows.append({"name": "const", "label": "절편", "estimate": 1, "p_value": 0.2, "identifiable": True})
+    rows.append({"name": "gross_area", "label": "연면적", "estimate": 2, "p_value": 0.2, "identifiable": True})
+    design = {"intercept": "const", "continuous_columns": [{"input_name": "gross_area", "column": "gross_area"}], "categories": []}
+    kept, omitted = select_coefficients(rows, design)
+    names = [row["name"] for row in kept]
+    assert names[0] == "const" and "gross_area" in names and "late" in names
+    assert omitted == len(rows) - 40
+    evidence = _card(_bundle(coefficients=rows, design=design))
+    assert f"계수 전체 {len(rows)}행 중 {omitted}행 생략" in evidence.notes
+    assert "절편 계수" in "\n".join(evidence.facts)
+    assert "연면적 계수" in "\n".join(evidence.facts)
+
+
+def test_applicability_rejects_amount_keys_and_zero_unit_price_stays():
+    bundle = _bundle(applicability=[{"name": "y_hat", "label": "추정금액", "value": 1000, "min": 0, "max": 1, "level": 0, "inside": True}])
+    bundle["unit_estimates"]["values"][0]["value"] = 0.0
+    evidence = _card(bundle)
+    assert "추정금액 입력값" not in "\n".join(evidence.facts)
+    assert "대지면적 기준 ㎡당 환산단가(일체) 0.0만원/㎡" in "\n".join(evidence.facts)
+
+
+def test_new_definition_is_a_fact_and_only_the_prediction_pack_changes():
+    text = UNIT_PRICE_DEFINITION
+    assert "먼저" not in text and "말하라" not in text and "제시하라" not in text
+    assert re.search(r"(말하|안내하|제시하)지 않는다", text) is None
+    assert "환산단가(일체)는 토지·건물 일체 추정금액을 그 면적으로 나눈 값이다." in text
+    same = {
+        "": "bf08345f88913e4a00e7290c0fe14584be7e24692b6056fd910377eb04a24767",
+        "RegressionCard": "a32872d4fd413d95e401f0fe47e162b1668aabca533d5164f11fed19448339df",
+        "RecommendationCard": "4766b5dd60037dfa5d74fdb05bb7a21a31e8cd8dc77371166a84abd3ad25f43d",
+    }
+    for panel, digest in same.items():
+        assert hashlib.sha256(product_knowledge_pack(app="built", panel=panel).encode()).hexdigest() == digest
+    prediction = hashlib.sha256(product_knowledge_pack(app="built", panel="PredictionCard").encode()).hexdigest()
+    assert prediction != "b35a5d594d6ca7297f902bf284e63dadd2e09d2a56badb2c87cdf9a74163b8a6"
+    assert "환산단가(일체)는 토지·건물 일체" in product_knowledge_pack(app="built", panel="PredictionCard")
+
+
+def test_prompt_lengths_for_coefficient_caps():
+    """재작성 메시지는 포함하지 않는다. 토크나이저가 없으면 글자 수다."""
+    def prompt(facts):
+        evidence = _card(**facts) if "structured" not in facts else _screen(AiContext(
+            app="built", panel="PredictionCard", scope={"region_label": "대소읍", "asset_type": "commercial"}, facts=facts,
+        ))
+        payload = {"question": "회귀계수 해석해줘", "product_knowledge": [product_knowledge_pack(app="built", panel="PredictionCard")], "sources": {"current": {"facts": evidence.facts, "notes": evidence.notes}}}
+        return len(json.dumps(payload, ensure_ascii=False))
+
+    base = {"y_hat": 1000, "pi_lower": 1, "pi_upper": 2, "ci_lower": 1, "ci_upper": 2, "n": 50, "response_scale": "log", "interval_level": 0.8}
+    sizes = {}
+    for count in (12, 40, 120):
+        rows = [{"name": "const", "label": "절편", "estimate": 1, "p_value": 0.2, "identifiable": True}]
+        rows += [{"name": f"v{i}", "label": f"변수{i}", "estimate": 0.1 * i, "p_value": 0.2, "identifiable": True} for i in range(count - 1)]
+        bundle = _bundle(coefficients=rows)
+        sizes[count] = {"flat": prompt(base), "bundle": prompt({"structured": bundle, **base})}
+    assert sizes[120]["bundle"] - sizes[40]["bundle"] < 400
+    assert sizes[40]["bundle"] > sizes[12]["bundle"]

@@ -87,7 +87,7 @@ def test_request_fields_use_screen_precision_and_pass_number_policy():
         duan_factor=1.0834,
         price_base_year=2024,
     )
-    assert "반응 척도: 로그-로그" in evidence.notes
+    assert "반응 척도: 로그-로그(log-log)" in evidence.notes
     assert "서버 경고: log-log 모형 — 면적·금액 log, 연식·더미는 선형" in evidence.notes
     assert _fact(evidence, "조정 R² ") == "조정 R² 0.695"
     assert _fact(evidence, "연면적 입력값 ") == "연면적 입력값 120.4㎡"

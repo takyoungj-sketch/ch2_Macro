@@ -793,7 +793,7 @@ def _regional_regression(result: ScreenEvidence, raw: dict) -> None:
         _prediction(result, prediction, "만원/㎡")
 
 
-_SCALE_KO = {"linear": "선형", "log": "로그", "loglog": "로그-로그"}
+_SCALE_KO = {"linear": "선형", "log": "로그(semi-log)", "loglog": "로그-로그(log-log)"}
 _CONT_UNITS = {
     "gross_area": "㎡", "land_area": "㎡", "building_age": "년",
     "road_code": "m", "assessed_land_price": "원/㎡",
@@ -878,6 +878,12 @@ def _prediction_sign(raw: dict) -> str | None:
 def _prediction(result: ScreenEvidence, raw: dict, unit: str) -> None:
     result.context["화면"] = "조건별 추정"
     result.notes.append(f"추정값은 열린 회귀모형에 입력 조건을 넣은 결과다. 단위는 {unit}이다.")
+    from app.ai.structured_context import accepted_bundle, register_prediction_bundle
+
+    bundle = accepted_bundle(raw) if unit == "만원" else None
+    if bundle is not None:
+        register_prediction_bundle(result, bundle)
+        return
     # 복합 예측만 화면과 같이 만원 정수로 넘긴다. 토지 지역회귀의 만원/㎡는 그대로 둔다.
     round_money = unit == "만원"
     hidden = round_money and prediction_amounts_hidden(raw)

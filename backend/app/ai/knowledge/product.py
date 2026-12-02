@@ -63,7 +63,14 @@ PREDICTION_INTERVAL_LEVEL = """
 - 수준을 바꿔도 추정값, 회귀계수, 결정계수, MAPE·CV-MAPE, 모형 추천 순위는 바뀌지 않는다. 바뀌는 것은 범위의 폭뿐이다
 - 구간이 넓다고 나쁜 모형이 아니고, 좁다고 좋은 모형이 아니다. 폭과 실제 적중률을 함께 본다. 같은 조건의 부동산도 거래 당사자 사정, 입지 미세차, 관리상태, 거래 동기로 가격이 달라지고, 그 설명되지 않는 변동이 예측범위에 담긴다
 - 읽는 법: (1) 범위는 모형이 맞고 오차가 일정하다고 가정한 통계 범위이며 거래가를 보증하지 않는다. 감정평가가 아니다. (2) 수준은 모형의 이론적 포함 비율이며 실제 적중률을 보증하지 않는다. 모형의 가정이 맞다면, 70%는 비슷한 거래 10건 중 약 3건, 80%는 비슷한 거래 10건 중 약 2건, 95%는 비슷한 거래 20건 중 약 1건이 범위 밖일 수 있다. 반드시 그 건수가 벗어난다고 단정하지 않는다. 수준을 낮추는 것은 정확도를 올리는 일이 아니다. (3) 평균 추정범위와 개별 예측범위는 각각 수준을 붙여 구분한다. 평균 범위는 평균 시세의 불확실성, 개별 범위는 거래 한 건의 가격대. 개별 범위가 훨씬 넓은 것이 정상이다. (4) 표본이 작거나(20건 안팎) 외삽이면 범위의 신뢰도가 떨어진다. (5) log 모형은 추정값이 범위의 가운데가 아닐 수 있다. (6) 쌍둥이 통합은 표본을 늘리지만 범위가 항상 좁아지는 것은 아니다
-- 금액이 높은 물건에서 예측범위가 실제 가격 변동성을 충분히 반영하지 못할 수 있습니다. 이 한계는 근거 항목 '반응 척도: 선형'일 때 해당하고, 로그·로그-로그에는 해당하지 않습니다. 같은 자료의 로그 모형 결과와 비교하면 이 차이를 볼 수 있다. 일부 사례를 모든 선형 모형의 성질로 일반화할 수 없다
+- 금액이 높은 물건에서 예측범위가 실제 가격 변동성을 충분히 반영하지 못할 수 있습니다. 이 한계는 근거 항목 '반응 척도: 선형'일 때 해당하고, 로그(semi-log)·로그-로그(log-log)에는 해당하지 않습니다. 같은 자료의 로그 모형 결과와 비교하면 이 차이를 볼 수 있다. 일부 사례를 모든 선형 모형의 성질로 일반화할 수 없다
+"""
+
+UNIT_PRICE_DEFINITION = """
+환산단가(일체):
+- 환산단가(일체)는 토지·건물 일체 추정금액을 그 면적으로 나눈 값이다. 토지 단가, 건물 단가, 간이 토지 배분단가, 개별 물건의 적정가와 다른 값이다.
+- 적용 범위는 입력값과 그 적합에 쓴 자료의 최소·최대를 견준 것이다.
+- 개별공시지가는 반응 척도와 관계없이 로그로 적합에 들어간다.
 """
 
 RESIDUAL_DIAGNOSTICS = """
@@ -790,6 +797,7 @@ def product_knowledge_pack(*, app: str = "built", panel: str = "") -> str:
         parts.append(REGRESSION_LOGIC.strip())
         if panel == "PredictionCard":
             parts.append(PREDICTION_INTERVAL_LEVEL.strip())
+            parts.append(UNIT_PRICE_DEFINITION.strip())
         if panel in _CH2_VALIDATION_PANELS:
             parts.append(CH2_VALIDATION_METRICS.strip())
         parts.append(RESIDUAL_DIAGNOSTICS.strip())
@@ -911,6 +919,7 @@ def product_knowledge_excerpt(*, app: str, panel: str, message: str) -> str:
         ]
         if panel == "PredictionCard":
             blocks.insert(2, PREDICTION_INTERVAL_LEVEL.strip())
+            blocks.insert(3, UNIT_PRICE_DEFINITION.strip())
         if panel in _CH2_VALIDATION_PANELS:
             blocks.insert(2, CH2_VALIDATION_METRICS.strip())
         return "\n\n".join(blocks)

@@ -250,8 +250,35 @@ def soft_facts_snapshot(
     if facts.get("list_n") is not None:
         snapshot["list_n"] = facts.get("list_n")
     prediction = facts.get("prediction")
-    if isinstance(prediction, dict):
-        snapshot["prediction"] = prediction
+    from app.ai.structured_context import accepted_bundle, display_facts, structured_bundle
+
+    if panel == "PredictionCard" and structured_bundle(facts) is not None and accepted_bundle(facts) is None:
+        snapshot["coefficients"] = []
+        for key in ("mape", "cv_mape", "hold_mape", "r_squared", "adj_r_squared"):
+            snapshot["stats"].pop(key, None)
+    bundle = accepted_bundle(facts)
+    if bundle is not None:
+        shown = display_facts(bundle)
+        if shown.get("amount_hide_note"):
+            snapshot["prediction_hide"] = shown["amount_hide_note"]
+        else:
+            amounts = {
+                key: screen_round_manwon(shown.get(key))
+                for key in ("y_hat", "pi_lower", "pi_upper", "ci_lower", "ci_upper")
+                if shown.get(key) is not None
+            }
+            percent = interval_percent(shown.get("interval_level"))
+            if percent is not None:
+                amounts["범위 수준"] = f"{percent}%"
+            if amounts:
+                snapshot["prediction"] = amounts
+            if shown.get("unit_estimates"):
+                snapshot["unit_estimates"] = shown["unit_estimates"]
+    elif isinstance(prediction, dict):
+        if prediction_amounts_hidden(prediction) or prediction_amounts_hidden(facts):
+            snapshot["prediction_hide"] = prediction_hide_note(facts) or prediction_hide_note(prediction)
+        else:
+            snapshot["prediction"] = prediction
     elif panel == "PredictionCard" and facts.get("y_hat") is not None:
         note = prediction_hide_note(facts) if prediction_amounts_hidden(facts) else None
         if note:
