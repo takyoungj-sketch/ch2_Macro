@@ -20,7 +20,16 @@ fi
 
 echo "==> sync hub static files"
 sudo mkdir -p "$HUB_DEST"
-sudo rsync -a --delete --exclude board --exclude admin "$HUB_SRC/" "$HUB_DEST/"
+# learn/stats 의 생성 스크립트와 바이트코드는 git에 남기되 공개 허브에는 복사하지 않는다.
+# --delete-excluded 는 쓰지 않는다. 이미 공개된 파일은 배포 절차에서 공개 폴더 밖으로 옮긴다.
+sudo rsync -a --delete \
+  --exclude board \
+  --exclude admin \
+  --exclude 'learn/stats/*.py' \
+  --exclude 'learn/stats/**/*.py' \
+  --exclude 'learn/stats/__pycache__/' \
+  --exclude 'learn/stats/**/__pycache__/' \
+  "$HUB_SRC/" "$HUB_DEST/"
 if [[ -d "$REPO_ROOT/deploy/board/public" ]]; then
   echo "==> sync board UI into hub /board/"
   sudo mkdir -p "$HUB_DEST/board"
