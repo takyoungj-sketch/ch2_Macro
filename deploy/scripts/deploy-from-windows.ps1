@@ -5,6 +5,9 @@
 #   .\deploy\scripts\deploy-from-windows.ps1 -Scope built -SkipPush   # push 이미 한 경우
 #   .\deploy\scripts\deploy-from-windows.ps1 -Scope rent -AllowCommit <HEAD 전체 해시>
 #
+# This script creates a server-side predeploy backup before any selected file is
+# overwritten. It never removes old backups and does not perform rollback.
+#
 # 배포 전 점검 (built, 2026-11-11):
 #   1) 범위 밖 의존 점검 — built 패키지가 import하는 범위 밖 backend/pipeline 파일이 서버와
 #      다르면(줄바꿈 무시 sha256) 멈춘다. 의도한 경우 -AllowDrift. 건너뛰기 -SkipPreflight.
@@ -21,6 +24,7 @@ param(
   [string]$AllowCommit = ""
 )
 
+Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 . (Join-Path $PSScriptRoot "deploy-origin-guard.ps1")
@@ -63,6 +67,265 @@ function Get-NormalizedSha256([string]$Path) {
   foreach ($b in $bytes) { if ($b -ne 13) { $clean.Add($b) } }
   $sha = [System.Security.Cryptography.SHA256]::Create()
   return (-join ($sha.ComputeHash($clean.ToArray()) | ForEach-Object { $_.ToString("x2") }))
+}
+
+function Get-RemoteBackupPaths([string]$SelectedScope) {
+  $paths = [System.Collections.Generic.List[string]]::new()
+  switch ($SelectedScope) {
+    "built" {
+      @(
+        "backend/app/built", "backend/app/recommendation", "backend/app/ai",
+        "backend/app/map", "backend/app/config.py", "backend/app/main.py",
+        "backend/app/region_sido.py", "backend/app/region_canonical.py",
+        "backend/app/region_scope.py", "backend/app/collective/schemas.py",
+        "pipeline/region_canonical.py", "shared", "frontend-built/tsconfig.json",
+        "frontend-built/vite.config.ts", "frontend-built/src"
+      ) | ForEach-Object { [void]$paths.Add($_) }
+    }
+    "land" {
+      @(
+        "backend/app", "shared", "frontend/tsconfig.json",
+        "frontend/vite.config.ts", "frontend/src"
+      ) | ForEach-Object { [void]$paths.Add($_) }
+    }
+    "collective" {
+      @(
+        "backend/app/collective", "backend/app/collective_commercial",
+        "backend/app/collective2", "backend/app/ai", "backend/app/config.py",
+        "backend/app/main.py", "backend/app/feature_gates.py",
+        "backend/app/product_gate.py", "backend/app/map/vworld_client.py",
+        "shared", "frontend-collective/tsconfig.json",
+        "frontend-collective/vite.config.ts", "frontend-collective/src"
+      ) | ForEach-Object { [void]$paths.Add($_) }
+    }
+    "profile" {
+      @(
+        "backend/app", "shared", "frontend-profile/package.json",
+        "frontend-profile/package-lock.json", "frontend-profile/tsconfig.json",
+        "frontend-profile/vite.config.ts", "frontend-profile/tailwind.config.js",
+        "frontend-profile/postcss.config.js", "frontend-profile/index.html",
+        "frontend-profile/src", "deploy/templates", "deploy/macro-gateway",
+        "deploy/scripts"
+      ) | ForEach-Object { [void]$paths.Add($_) }
+    }
+    "lab" {
+      @(
+        "backend/app/qa_audit", "backend/app/parcel_lab",
+        "backend/app/regional_profile", "backend/app/insight",
+        "backend/app/macro_ts", "backend/app/ai", "backend/app/config.py",
+        "backend/app/main.py", "shared", "docs/lab",
+        "frontend-lab/package.json", "frontend-lab/package-lock.json",
+        "frontend-lab/tsconfig.json", "frontend-lab/vite.config.ts",
+        "frontend-lab/tailwind.config.js", "frontend-lab/postcss.config.js",
+        "frontend-lab/index.html", "frontend-lab/src",
+        "frontend-built/tsconfig.json", "frontend-built/vite.config.ts",
+        "frontend-built/src", "frontend-rent/src", "deploy/templates",
+        "deploy/scripts/setup-ch2-lab-auth.sh",
+        "deploy/scripts/vps_apply_scope.sh"
+      ) | ForEach-Object { [void]$paths.Add($_) }
+    }
+    "rent" {
+      @(
+        "backend/app/rent", "backend/app/config.py", "backend/app/main.py",
+        "backend/app/ai/knowledge", "backend/app/ai/bundles/extractors.py",
+        "backend/app/ai/bundles/registry.py", "backend/app/ai/panel_capabilities.py",
+        "backend/app/ai/stats_kb.py", "shared",
+        "frontend-rent/package.json", "frontend-rent/package-lock.json",
+        "frontend-rent/tsconfig.json", "frontend-rent/vite.config.ts",
+        "frontend-rent/tailwind.config.js", "frontend-rent/postcss.config.js",
+        "frontend-rent/index.html", "frontend-rent/src",
+        "deploy/templates", "deploy/macro-gateway", "deploy/scripts"
+      ) | ForEach-Object { [void]$paths.Add($_) }
+    }
+    "insight" {
+      @(
+        "backend/app/insight", "backend/app/macro_ts",
+        "backend/app/regional_profile", "backend/app/ai",
+        "backend/app/config.py", "backend/app/main.py", "shared",
+        "frontend-insight/package.json", "frontend-insight/package-lock.json",
+        "frontend-insight/tsconfig.json", "frontend-insight/vite.config.ts",
+        "frontend-insight/tailwind.config.js", "frontend-insight/postcss.config.js",
+        "frontend-insight/index.html", "frontend-insight/src",
+        "docs/lab/land_road_jimok_ratio_public.json",
+        "docs/lab/macro_annual_scale_screen.json",
+        "docs/lab/sangkwon_apt_yield.json", "deploy/templates",
+        "deploy/macro-gateway", "deploy/scripts"
+      ) | ForEach-Object { [void]$paths.Add($_) }
+    }
+    "all" {
+      @(
+        "backend/app", "shared", "pipeline/region_canonical.py",
+        "frontend/tsconfig.json", "frontend/vite.config.ts",
+        "frontend/tailwind.config.js", "frontend/src",
+        "frontend-built/tsconfig.json", "frontend-built/vite.config.ts",
+        "frontend-built/src", "frontend-collective/tsconfig.json",
+        "frontend-collective/vite.config.ts", "frontend-collective/tailwind.config.js",
+        "frontend-collective/src", "frontend-profile/package.json",
+        "frontend-profile/package-lock.json", "frontend-profile/tsconfig.json",
+        "frontend-profile/vite.config.ts", "frontend-profile/tailwind.config.js",
+        "frontend-profile/postcss.config.js", "frontend-profile/index.html",
+        "frontend-profile/src", "frontend-rent/package.json",
+        "frontend-rent/tsconfig.json", "frontend-rent/vite.config.ts",
+        "frontend-rent/tailwind.config.js", "frontend-rent/postcss.config.js",
+        "frontend-rent/index.html", "frontend-rent/src",
+        "frontend-lab/package.json", "frontend-lab/package-lock.json",
+        "frontend-lab/tsconfig.json", "frontend-lab/vite.config.ts",
+        "frontend-lab/tailwind.config.js", "frontend-lab/postcss.config.js",
+        "frontend-lab/index.html", "frontend-lab/src",
+        "frontend-insight/package.json", "frontend-insight/package-lock.json",
+        "frontend-insight/tsconfig.json", "frontend-insight/vite.config.ts",
+        "frontend-insight/tailwind.config.js", "frontend-insight/postcss.config.js",
+        "frontend-insight/index.html", "frontend-insight/src",
+        "deploy/macro-gateway", "deploy/hub", "deploy/scripts",
+        "deploy/templates"
+      ) | ForEach-Object { [void]$paths.Add($_) }
+    }
+  }
+  return @($paths)
+}
+
+function Invoke-Pay003AHashGuard {
+  $localRoot = Join-Path $RepoRoot "deploy/scripts/platform_backup"
+  if (-not (Test-Path -LiteralPath $localRoot -PathType Container)) {
+    throw "PAY-003-A 보호 확인 실패: 로컬 platform_backup 폴더가 없습니다."
+  }
+  $localFiles = @(Get-ChildItem -LiteralPath $localRoot -File -Recurse)
+  if ($localFiles.Count -eq 0) {
+    throw "PAY-003-A 보호 확인 실패: 로컬 platform_backup 파일이 0개입니다."
+  }
+
+  $localHashes = @{}
+  $remoteLines = [System.Collections.Generic.List[string]]::new()
+  [void]$remoteLines.Add("set -euo pipefail")
+  [void]$remoteLines.Add("ROOT='/opt/ch2_Macro'")
+  foreach ($file in $localFiles) {
+    $relative = $file.FullName.Substring($localRoot.Length + 1).Replace("\", "/")
+    $remotePath = "deploy/scripts/platform_backup/$relative"
+    $localHashes[$remotePath] = Get-NormalizedSha256 $file.FullName
+    [void]$remoteLines.Add("path='$remotePath'")
+    [void]$remoteLines.Add("if [ ! -f `"`$ROOT/`$path`" ]; then echo `"MISSING `$path`"; else printf `"%s %s\n`" `$(tr -d '\r' < `"`$ROOT/`$path`" | sha256sum | cut -d' ' -f1) `"$path`"; fi")
+  }
+
+  Write-Host "==> PAY-003-A platform_backup SHA-256 guard (read-only)"
+  $remoteOutput = @($remoteLines -join "`n" | & ssh -i $Key $VpsHost "bash -s")
+  if ($LASTEXITCODE -ne 0) {
+    throw "PAY-003-A 보호 확인 실패: 서버 해시 조회가 실패했습니다."
+  }
+
+  $remoteHashes = @{}
+  foreach ($line in $remoteOutput) {
+    $text = "$line".Trim()
+    if ($text -like "MISSING *") {
+      throw "PAY-003-A 보호 확인 실패: 서버 파일 없음 — $($text.Substring(8))"
+    }
+    $parts = $text.Split(" ", 2)
+    if ($parts.Count -ne 2 -or $parts[0] -notmatch "^[0-9a-f]{64}$") {
+      throw "PAY-003-A 보호 확인 실패: 서버 해시 응답을 해석하지 못했습니다."
+    }
+    $remoteHashes[$parts[1]] = $parts[0]
+  }
+  foreach ($remotePath in $localHashes.Keys) {
+    if (-not $remoteHashes.ContainsKey($remotePath) -or $remoteHashes[$remotePath] -ne $localHashes[$remotePath]) {
+      throw "PAY-003-A 보호 확인 실패: SHA-256 불일치 — $remotePath"
+    }
+  }
+  Write-Host "PAY-003-A 보호 확인 통과: $($localFiles.Count)개 파일 일치"
+}
+
+function Invoke-RemotePredeployBackup([string]$SelectedScope) {
+  $remotePaths = @(Get-RemoteBackupPaths $SelectedScope)
+  if ($remotePaths.Count -eq 0) {
+    throw "predeploy 보관 실패: 선택 범위의 보관 경로가 0개입니다."
+  }
+  $pathLines = ($remotePaths | ForEach-Object { "  '$_'" }) -join "`n"
+  $deploymentName = "scope-$SelectedScope"
+  $backupScript = @'
+set -euo pipefail
+ROOT='/opt/ch2_Macro'
+DEPLOYMENT_NAME='__DEPLOYMENT_NAME__'
+STAMP=$(date -u +%Y%m%d_%H%M)
+BACKUP="$ROOT/deploy_backup/${STAMP}_${DEPLOYMENT_NAME}_predeploy"
+if [ -e "$BACKUP" ]; then
+  echo "predeploy backup already exists: $BACKUP" >&2
+  exit 1
+fi
+scope_paths=(
+'@
+  $backupScript += $pathLines
+  $backupScript += @'
+)
+files=()
+declare -A seen=()
+add_file() {
+  local absolute="$1"
+  local relative="${absolute#$ROOT/}"
+  case "$relative" in
+    deploy_backup/*|logs/*|data/*) return 0 ;;
+  esac
+  if [[ -z "${seen[$relative]+x}" ]]; then
+    seen["$relative"]=1
+    files+=("$relative")
+  fi
+}
+for relative in "${scope_paths[@]}"; do
+  absolute="$ROOT/$relative"
+  if [ -f "$absolute" ]; then
+    add_file "$absolute"
+  elif [ -d "$absolute" ]; then
+    while IFS= read -r -d '' file; do
+      add_file "$file"
+    done < <(find "$absolute" -type f -print0)
+  fi
+done
+for required in backend/.env DEPLOYED_COMMIT; do
+  if [ ! -f "$ROOT/$required" ]; then
+    echo "required predeploy backup file missing: $ROOT/$required" >&2
+    exit 1
+  fi
+  add_file "$ROOT/$required"
+done
+if [ "${#files[@]}" -eq 0 ]; then
+  echo "predeploy backup refused: file count is zero" >&2
+  exit 1
+fi
+required_bytes=0
+for relative in "${files[@]}"; do
+  size=$(stat -c '%s' "$ROOT/$relative")
+  required_bytes=$((required_bytes + size + 4096))
+done
+available_bytes=$(df -Pk "$ROOT" | awk 'NR == 2 { print $4 * 1024 }')
+if [ -z "$available_bytes" ] || [ "$available_bytes" -lt "$required_bytes" ]; then
+  echo "predeploy backup refused: insufficient disk space (need ${required_bytes} bytes, have ${available_bytes:-unknown})" >&2
+  exit 1
+fi
+mkdir "$BACKUP"
+copied=0
+for relative in "${files[@]}"; do
+  destination="$BACKUP/$(dirname "$relative")"
+  mkdir -p "$destination"
+  cp -p -- "$ROOT/$relative" "$BACKUP/$relative"
+  copied=$((copied + 1))
+done
+if [ "$copied" -ne "${#files[@]}" ] || [ "$copied" -eq 0 ]; then
+  echo "predeploy backup refused: copied file count mismatch" >&2
+  exit 1
+fi
+echo "BACKUP_PATH=$BACKUP"
+echo "BACKUP_FILES=$copied"
+echo "ROLLBACK: restore files from $BACKUP to $ROOT, then restart the service; do not delete older backups automatically."
+'@
+  $backupScript = $backupScript.Replace("__DEPLOYMENT_NAME__", $deploymentName)
+  Write-Host "==> server predeploy backup (scope=$SelectedScope; before any overwrite)"
+  $backupOutput = @($backupScript | & ssh -i $Key $VpsHost "bash -s")
+  if ($LASTEXITCODE -ne 0) {
+    throw "predeploy 보관 실패: 서버 파일을 덮어쓰지 않았습니다."
+  }
+  $backupOutput | ForEach-Object { Write-Host "$_" }
+  $markers = @($backupOutput | Where-Object { "$_".StartsWith("BACKUP_PATH=") })
+  if ($markers.Count -ne 1) {
+    throw "predeploy 보관 실패: 보관 경로 표식을 확인하지 못했습니다."
+  }
+  return $markers[0].Substring("BACKUP_PATH=".Length)
 }
 
 function Invoke-DependencyPreflight([string[]]$Covered, [string[]]$Start) {
@@ -133,6 +396,11 @@ try {
     Write-Host "==> preflight: built dependency closure"
     Invoke-DependencyPreflight -Covered $BuiltCovered -Start $BuiltClosureStart
   }
+
+  if ($Scope -in @("profile", "rent", "insight", "all")) {
+    Invoke-Pay003AHashGuard
+  }
+  $backupPath = Invoke-RemotePredeployBackup -SelectedScope $Scope
 
   Write-Host "==> scp to VPS (scope=$Scope)"
   if ($Scope -eq "profile" -or $Scope -eq "rent" -or $Scope -eq "lab" -or $Scope -eq "insight" -or $Scope -eq "all") {
@@ -243,8 +511,26 @@ TOKEN=$(grep '^API_TOKEN=' "$ENV" | cut -d= -f2- | tr -d '\r')
 HDR=(-H "X-Api-Token: $TOKEN")
 
 echo "==> health"
-curl -sf http://127.0.0.1:8000/health | head -c 200
-echo
+health_ok=0
+health_deadline=$((SECONDS + 60))
+while (( SECONDS <= health_deadline )); do
+  if curl -sf --max-time 5 http://127.0.0.1:8000/health >/tmp/ch2_health_response.json; then
+    cat /tmp/ch2_health_response.json | head -c 200
+    echo
+    health_ok=1
+    break
+  fi
+  echo "health not ready; retrying in 3s"
+  if (( SECONDS >= health_deadline )); then
+    break
+  fi
+  sleep 3
+done
+if (( health_ok != 1 )); then
+  echo "FAIL: health did not become normal within 60 seconds"
+  echo "ROLLBACK: restore files from __BACKUP_PATH__ to /opt/ch2_Macro, restore backend/.env from __BACKUP_PATH__/backend/.env, then restart the service"
+  exit 1
+fi
 
 echo "==> land regions search"
 N=$(curl -sf "${HDR[@]}" "http://127.0.0.1:8000/api/free/v2/regions?search=%EA%B0%80%EA%B2%BD%EB%8F%99&limit=5" | python3 -c "import sys,json; d=json.load(sys.stdin); print(len(d) if isinstance(d,list) else len(d.get('items',[])))")
@@ -303,6 +589,7 @@ if code == "401" and detail == expected:
 raise SystemExit(f"FAIL: expected 401 {expected!r}, got {code} detail={detail!r}")
 PY
 '@
+    $verifyBash = $verifyBash.Replace("__BACKUP_PATH__", $backupPath)
     $verifyBash | & ssh -i $Key $VpsHost "tr -d '\r' | bash"
     if ($LASTEXITCODE -ne 0) { throw "VPS smoke verify failed" }
   }
