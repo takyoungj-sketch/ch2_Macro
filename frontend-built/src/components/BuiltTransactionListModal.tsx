@@ -23,6 +23,10 @@ import BuiltTransactionAggregate from "./BuiltTransactionAggregate";
 import BuiltTransactionTable from "./BuiltTransactionTable";
 import { AllocationDetailDialog, AllocationReferenceDialog } from "./AllocationUi";
 import DraggableModalShell from "./DraggableModalShell";
+import {
+  nextSelectedTransactionId,
+  toggleTransactionReview,
+} from "../utils/transactionReviewState";
 
 async function txExportErrorMessage(err: unknown): Promise<string> {
   const ax = err as { response?: { data?: Blob | { detail?: string } } };
@@ -70,6 +74,9 @@ export default function BuiltTransactionListModal({
   const [rowOverrides, setRowOverrides] = useState<Record<number, RowOverride>>({});
   const [refOpen, setRefOpen] = useState(false);
   const [detailId, setDetailId] = useState<number | null>(null);
+  const [selectedRowId, setSelectedRowId] = useState<number | null>(null);
+  const [reviewedRowIds, setReviewedRowIds] = useState<Set<number>>(() => new Set());
+  const [reviewedOnly, setReviewedOnly] = useState(false);
   const [txView, setTxView] = useState<"list" | "aggregate">("list");
   const [externalFilters, setExternalFilters] = useState<BuiltTxDrillDownFilters | undefined>(undefined);
   const [externalToken, setExternalToken] = useState(0);
@@ -80,11 +87,18 @@ export default function BuiltTransactionListModal({
       setAllocation(false);
       setRefOpen(false);
       setDetailId(null);
+      setSelectedRowId(null);
+      setReviewedRowIds(new Set());
+      setReviewedOnly(false);
       setTxView("list");
       setBands(defaultBands());
       setRowOverrides({});
     }
   }, [open, exportParams]);
+
+  useEffect(() => {
+    if (reviewedOnly && reviewedRowIds.size === 0) setReviewedOnly(false);
+  }, [reviewedOnly, reviewedRowIds]);
 
   const txQ = useQuery({
     queryKey: ["built-tx-modal-all", exportParams],
@@ -158,6 +172,21 @@ export default function BuiltTransactionListModal({
                 )}
               </p>
               <div className="flex flex-wrap items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  aria-pressed={reviewedOnly}
+                  disabled={reviewedRowIds.size === 0}
+                  onClick={() => setReviewedOnly((value) => !value)}
+                  className={clsx(
+                    "shrink-0 px-2.5 py-1 rounded border text-[11px] font-medium whitespace-nowrap",
+                    reviewedOnly
+                      ? "border-amber-600 bg-amber-600 text-white"
+                      : "border-slate-200 text-slate-700 bg-white hover:bg-slate-50",
+                    reviewedRowIds.size === 0 && "opacity-50 cursor-not-allowed",
+                  )}
+                >
+                  검토한 것만 보기 · 검토 {reviewedRowIds.size}건
+                </button>
                 {items.length > 0 && (
                   <span className="inline-flex items-center gap-0.5">
                     <div
@@ -259,6 +288,11 @@ export default function BuiltTransactionListModal({
                     rowOverrides={rowOverrides}
                     onOpenAllocation={setDetailId}
                     activeRowId={detailId}
+                    selectedRowId={selectedRowId}
+                    onSelectRow={(id) => setSelectedRowId((current) => nextSelectedTransactionId(current, id))}
+                    reviewedRowIds={reviewedRowIds}
+                    onToggleReviewed={(id) => setReviewedRowIds((current) => toggleTransactionReview(current, id))}
+                    reviewedOnly={reviewedOnly}
                     externalSelectFilters={externalFilters}
                     externalFilterToken={externalToken}
                   />

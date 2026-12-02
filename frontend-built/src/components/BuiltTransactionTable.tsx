@@ -22,6 +22,7 @@ import {
   type BandMap,
   type RowOverride,
 } from "../utils/allocationCost";
+import { filterReviewedTransactions } from "../utils/transactionReviewState";
 
 const PAGE_SIZE = 25;
 
@@ -262,6 +263,11 @@ export default function BuiltTransactionTable({
   rowOverrides,
   onOpenAllocation,
   activeRowId = null,
+  selectedRowId = null,
+  onSelectRow,
+  reviewedRowIds = new Set<number>(),
+  onToggleReviewed,
+  reviewedOnly = false,
   externalSelectFilters,
   externalFilterToken = 0,
 }: {
@@ -274,6 +280,11 @@ export default function BuiltTransactionTable({
   rowOverrides?: Record<number, RowOverride>;
   onOpenAllocation?: (id: number) => void;
   activeRowId?: number | null;
+  selectedRowId?: number | null;
+  onSelectRow?: (id: number) => void;
+  reviewedRowIds?: ReadonlySet<number>;
+  onToggleReviewed?: (id: number) => void;
+  reviewedOnly?: boolean;
   externalSelectFilters?: Partial<Record<BuiltTxSortKey, Set<string>>>;
   /** 값이 바뀌면 externalSelectFilters를 목록 필터에 적용한다. */
   externalFilterToken?: number;
@@ -341,7 +352,7 @@ export default function BuiltTransactionTable({
     Object.values(textFilters).filter((v) => v?.trim()).length;
 
   const processed = useMemo(() => {
-    let rows = [...items];
+    let rows = filterReviewedTransactions(items, reviewedRowIds, reviewedOnly);
 
     for (const col of SELECT_COLS) {
       const sel = selectFilters[col.key];
@@ -373,7 +384,19 @@ export default function BuiltTransactionTable({
     };
     rows.sort((a, b) => compareValues(sortOf(a), sortOf(b), sortDir));
     return rows;
-  }, [items, SELECT_COLS, TEXT_COLS, selectFilters, textFilters, sortKey, sortDir, bands, rowOverrides]);
+  }, [
+    items,
+    reviewedRowIds,
+    reviewedOnly,
+    SELECT_COLS,
+    TEXT_COLS,
+    selectFilters,
+    textFilters,
+    sortKey,
+    sortDir,
+    bands,
+    rowOverrides,
+  ]);
 
   const totalPages = Math.max(1, Math.ceil(processed.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -471,6 +494,9 @@ export default function BuiltTransactionTable({
         <table className={clsx("w-full text-[11px] border-collapse modal-inner-table", allocation ? "min-w-[1280px]" : "min-w-[1100px]")}>
           <thead className="sticky top-0 z-10">
             <tr className="bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+              <th className="border px-1 py-1 font-medium text-center w-10 min-w-10">
+                검토
+              </th>
               {COLS.map((col) => {
                 const filterOn = isFilterActive(col.key);
                 return (
@@ -636,7 +662,7 @@ export default function BuiltTransactionTable({
             {pageRows.length === 0 ? (
               <tr>
                 <td
-                  colSpan={COLS.length}
+                  colSpan={COLS.length + 1}
                   className="border px-2 py-6 text-center text-slate-400 align-top h-40"
                 >
                   {activeFilterCount > 0
@@ -652,11 +678,39 @@ export default function BuiltTransactionTable({
                 return (
                   <tr
                     key={r.id}
+                    tabIndex={onSelectRow ? 0 : undefined}
+                    aria-selected={selectedRowId === r.id}
+                    onClick={(e) => {
+                      const target = e.target as HTMLElement;
+                      if (target.closest("button,a,input,select,textarea,[role='button']")) return;
+                      onSelectRow?.(r.id);
+                    }}
+                    onKeyDown={(e) => {
+                      if ((e.key === "Enter" || e.key === " ") && onSelectRow) {
+                        e.preventDefault();
+                        onSelectRow(r.id);
+                      }
+                    }}
                     className={clsx(
-                      "hover:bg-slate-50/50 dark:hover:bg-slate-800/40",
-                      r.id === activeRowId && "bg-sky-200/90 hover:bg-sky-200/90 dark:bg-sky-800/60 dark:hover:bg-sky-800/60",
+                      "hover:bg-slate-50/50 dark:hover:bg-slate-800/40 cursor-pointer",
+                      r.id === selectedRowId
+                        ? "bg-indigo-200/90 hover:bg-indigo-200/90 dark:bg-indigo-800/60 dark:hover:bg-indigo-800/60"
+                        : r.id === activeRowId
+                          ? "bg-sky-200/90 hover:bg-sky-200/90 dark:bg-sky-800/60 dark:hover:bg-sky-800/60"
+                          : reviewedRowIds.has(r.id) &&
+                            "bg-amber-50/90 hover:bg-amber-100/80 dark:bg-amber-950/30 dark:hover:bg-amber-950/50",
                     )}
                   >
+                    <td className="border px-1 py-1 text-center">
+                      <input
+                        type="checkbox"
+                        checked={reviewedRowIds.has(r.id)}
+                        onChange={() => onToggleReviewed?.(r.id)}
+                        onClick={(e) => e.stopPropagation()}
+                        aria-label={`거래 ${r.id} 검토함 ${reviewedRowIds.has(r.id) ? "해제" : "추가"}`}
+                        className="accent-amber-600 w-3 h-3"
+                      />
+                    </td>
                     {showAssetCol && (
                       <td className="border px-2 py-1 whitespace-nowrap">
                         {ASSET_LABELS[r.asset_type] ?? r.asset_type}
