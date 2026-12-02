@@ -209,7 +209,7 @@ function Invoke-Pay003AHashGuard {
   }
 
   Write-Host "==> PAY-003-A platform_backup SHA-256 guard (read-only)"
-  $remoteOutput = @($remoteLines -join "`n" | & ssh -i $Key $VpsHost "bash -s")
+  $remoteOutput = @($remoteLines -join "`n" | & ssh -i $Key $VpsHost "tr -d '\r' | bash")
   if ($LASTEXITCODE -ne 0) {
     throw "PAY-003-A 보호 확인 실패: 서버 해시 조회가 실패했습니다."
   }
@@ -344,7 +344,7 @@ echo "ROLLBACK: restore files from $BACKUP to $ROOT, then restart the service; d
 '@
   $backupScript = $backupScript.Replace("__DEPLOYMENT_NAME__", $deploymentName)
   Write-Host "==> server predeploy backup (scope=$SelectedScope; before any overwrite)"
-  $backupOutput = @($backupScript | & ssh -i $Key $VpsHost "bash -s")
+  $backupOutput = @($backupScript | & ssh -i $Key $VpsHost "tr -d '\r' | bash")
   if ($LASTEXITCODE -ne 0) {
     throw "predeploy 보관 실패: 서버 파일을 덮어쓰지 않았습니다."
   }
