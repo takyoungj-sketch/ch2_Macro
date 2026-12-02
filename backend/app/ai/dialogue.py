@@ -131,6 +131,9 @@ class ScreenEvidence:
     identifiers: list[str] = field(default_factory=list)
     values: dict[int, str] = field(default_factory=dict)
     text_fact_ids: set[int] = field(default_factory=set)
+    #: 예측 카드에서 계수·적합도·검증·단가로 등록한 근거. 다른 적합의 보충을 이 태그로 뺀다.
+    computed_fact_ids: set[int] = field(default_factory=set)
+    computed_note_ids: set[int] = field(default_factory=set)
     #: 이 화면에만 있는 관측 표지어(용도지역명 등). 미참조 숫자와 같은 문장이면 관측 주장으로 본다.
     observation_terms: list[str] = field(default_factory=list)
     base: Any = None
@@ -1018,18 +1021,6 @@ def _sources(message: str, current: ScreenEvidence, previous: ScreenEvidence | N
             **({"previous": previous} if previous else {})}
 
 
-_COMPUTED_PREDICTION = (
-    "계수", "표준오차", "CV-MAPE", "학습 MAPE", "결정계수", "조정 R²", "F 검정",
-    "요청 폴드", "완료 폴드", "평가 건수", "평가 연도", "검증 사유", "환산단가", "식별 불가",
-)
-
-
-def _computed_prediction_text(text: str) -> bool:
-    if any(marker in text for marker in _COMPUTED_PREDICTION):
-        return True
-    return " p:" in text or bool(re.search(r"(?:^|\s)[tp]\s+\d", text))
-
-
 def _without_computed_prediction(evidence: ScreenEvidence | None) -> ScreenEvidence | None:
     """PredictionCard의 계수·적합도·검증·단가만 뺀 사본. 다른 패널은 그대로 둔다."""
     if evidence is None or evidence.context.get("panel") != "PredictionCard":
@@ -1038,7 +1029,7 @@ def _without_computed_prediction(evidence: ScreenEvidence | None) -> ScreenEvide
     values: dict[int, str] = {}
     text_ids: set[int] = set()
     for index, fact in enumerate(evidence.facts):
-        if _computed_prediction_text(fact):
+        if index in evidence.computed_fact_ids:
             continue
         new_index = len(facts)
         facts.append(fact)
@@ -1046,12 +1037,15 @@ def _without_computed_prediction(evidence: ScreenEvidence | None) -> ScreenEvide
             values[new_index] = evidence.values[index]
         if index in evidence.text_fact_ids:
             text_ids.add(new_index)
+    notes = [note for index, note in enumerate(evidence.notes) if index not in evidence.computed_note_ids]
     return replace(
         evidence,
         facts=facts,
         values=values,
         text_fact_ids=text_ids,
-        notes=[note for note in evidence.notes if not _computed_prediction_text(note)],
+        notes=notes,
+        computed_fact_ids=set(),
+        computed_note_ids=set(),
     )
 
 

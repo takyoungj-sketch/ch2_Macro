@@ -318,3 +318,60 @@ def test_evaluation_years_are_registered_only_when_present():
     assert "탐색 완료 평가 연도 2023년" in joined
     assert "확인 요청 평가 연도" not in joined
 
+
+def test_server_unit_rejects_a_contradictory_row():
+    bundle = _bundle()
+    bundle["unit_estimates"]["values"].append({
+        "basis": "land_area", "per": "m2", "stat": "pi_upper", "value": 52.0, "unit": "만원/평", "area_m2": 20,
+    })
+    bundle["unit_estimates"]["values"].append({
+        "basis": "land_area", "per": "m2", "stat": "ci_lower", "value": 51.0, "area_m2": 20,
+    })
+    evidence = _card(bundle)
+    joined = "\n".join(evidence.facts)
+    assert "50.0만원/㎡" in joined
+    assert "165.3만원/평" in joined
+    assert "51.0만원/㎡" in joined
+    assert "52.0만원/평" not in joined
+    view = normalize_prediction({"structured": bundle})
+    rendered = json.dumps(view.unit_estimates, ensure_ascii=False)
+    assert "52.0" not in rendered and "만원/평" in rendered
+    diagnostics = prediction_diagnostics_from_facts({"structured": bundle}, scope_label="대소읍")
+    snapshot = _snapshot({"structured": bundle})
+    assert "52.0" not in json.dumps(diagnostics, ensure_ascii=False)
+    assert "52.0" not in json.dumps(snapshot, ensure_ascii=False)
+
+
+def test_rejected_history_drops_signed_exponential_and_inequality_facts():
+    other = _bundle()
+    other["coefficients"][1]["t_value"] = -9.88e-05
+    other["coefficients"][1]["p_value"] = 0.0002
+    rejected = _bundle()
+    rejected["model"]["signature"] = ""
+    current = _screen(AiContext(
+        app="built", panel="PredictionCard", scope={"region_label": "대소읍"},
+        facts={"structured": rejected, "y_hat": 1000},
+    ))
+    previous = _screen(AiContext(app="built", panel="PredictionCard", scope={"region_label": "대소읍"}, facts={"structured": other}))
+    quiet = suppress_rejected_prediction_history(current, previous, "이 추정 알려줘")
+    quiet_text = "\n".join(quiet.facts)
+    assert "-9.88e-05" not in quiet_text
+    assert "0.001 미만" not in quiet_text
+    assert "확인 CV-MAPE 24.05%" not in quiet_text
+    asked = suppress_rejected_prediction_history(current, previous, "아까 그 분석의 t값은?")
+    asked_text = "\n".join(asked.facts)
+    assert "-9.88e-05" in asked_text
+    assert "0.001 미만" in asked_text
+
+
+def test_array_basis_skips_the_row_only():
+    bundle = _bundle()
+    bundle["unit_estimates"]["values"].append({
+        "basis": ["land_area"], "per": "m2", "stat": "estimate", "value": 77, "unit": "만원/㎡",
+    })
+    bundle["unit_estimates"]["areas"].append({"basis": ["gross_area"], "status": "ok", "area_m2": 10})
+    evidence = _card(bundle)
+    assert "77" not in "\n".join(evidence.facts)
+    assert "50.0만원/㎡" in "\n".join(evidence.facts)
+    normalize_prediction({"structured": bundle, "unit_estimates": {"values": {"basis": ["land_area"]}}})
+

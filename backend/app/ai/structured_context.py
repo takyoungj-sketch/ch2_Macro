@@ -47,6 +47,7 @@ _KIND_KO = {
 }
 _BASIS_KO = {"land_area": "대지면적", "gross_area": "연면적"}
 _PER_KO = {"m2": "㎡당", "pyeong": "평당"}
+_PER_UNIT = {"m2": "만원/㎡", "pyeong": "만원/평"}
 _STAT_KO = {
     "estimate": "환산단가(일체)",
     "pi_lower": "환산단가(일체) 예측구간 하한",
@@ -174,7 +175,7 @@ def normalize_prediction(facts: dict | None) -> PredictionView:
         view.source = "bundle"
         view.bundle = accepted
         view.amounts = {} if hidden else _amount_map(estimate)
-        view.unit_estimates = None if hidden else _public_units(accepted.get("unit_estimates"))
+        view.unit_estimates = None if hidden else _safe_units(accepted.get("unit_estimates"))
         view.interval_level = _number(estimate.get("interval_level"))
         view.n = _whole(sample.get("n"))
         view.adj_r_squared = _number(fit.get("adj_r_squared"))
@@ -244,6 +245,13 @@ def display_facts(bundle: dict) -> dict:
     return view
 
 
+def _safe_units(raw: Any) -> dict | None:
+    try:
+        return _public_units(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def _public_units(raw: Any) -> dict | None:
     if not isinstance(raw, dict):
         return None
@@ -255,17 +263,22 @@ def _public_units(raw: Any) -> dict | None:
     ok = {row["basis"] for row in areas if row["status"] == "ok"}
     values = []
     for row in _items(raw.get("values")):
-        if not isinstance(row, dict):
+        try:
+            if not isinstance(row, dict):
+                continue
+            basis, per, stat = row.get("basis"), row.get("per"), row.get("stat")
+            value = _number(row.get("value"))
+            if not _member(basis, _BASIS_KO) or basis not in ok or not _member(per, _PER_KO) or not _member(stat, _STAT_KO) or value is None:
+                continue
+            if "unit" in row and row.get("unit") != _PER_UNIT[per]:
+                continue
+            values.append({
+                "basis": basis, "per": per, "stat": stat, "value": value,
+                "unit": _PER_UNIT[per],
+                "area_m2": _number(row.get("area_m2")),
+            })
+        except TypeError:
             continue
-        basis, per, stat = row.get("basis"), row.get("per"), row.get("stat")
-        value = _number(row.get("value"))
-        if basis not in ok or not _member(per, _PER_KO) or not _member(stat, _STAT_KO) or value is None:
-            continue
-        values.append({
-            "basis": basis, "per": per, "stat": stat, "value": value,
-            "unit": row.get("unit") if isinstance(row.get("unit"), str) else "",
-            "area_m2": _number(row.get("area_m2")),
-        })
     if not areas and not values:
         return None
     return {"areas": areas, "values": values}
@@ -378,9 +391,29 @@ def _sample(result: Any, sample: dict) -> None:
         result.number("가격 기준 연도", year, "년")
 
 
+def _mark_fact(result: Any) -> None:
+    ids = getattr(result, "computed_fact_ids", None)
+    if ids is not None and result.facts:
+        ids.add(len(result.facts) - 1)
+
+
+def _computed_number(result: Any, *args: Any, **kwargs: Any) -> None:
+    before = len(result.facts)
+    result.number(*args, **kwargs)
+    if len(result.facts) > before:
+        _mark_fact(result)
+
+
+def _mark_note(result: Any, text: str) -> None:
+    ids = getattr(result, "computed_note_ids", None)
+    if ids is not None:
+        ids.add(len(result.notes))
+    result.notes.append(text)
+
+
 def _fit(result: Any, fit: dict) -> None:
-    result.number("결정계수 R²", _number(fit.get("r_squared")), digits=3)
-    result.number("조정 R²", _number(fit.get("adj_r_squared")), digits=3)
+    _computed_number(result, "결정계수 R²", _number(fit.get("r_squared")), digits=3)
+    _computed_number(result, "조정 R²", _number(fit.get("adj_r_squared")), digits=3)
     _probability(result, "F 검정 p", _number(fit.get("f_p_value")))
 
 
@@ -390,25 +423,25 @@ def _validation(result: Any, validation: dict) -> None:
     _percent(result, "확인 CV-MAPE", validation, "confirm_cv_mape")
     for key, label in (("search", "탐색"), ("confirm", "확인")):
         phase = validation.get(key) if isinstance(validation.get(key), dict) else {}
-        result.number(f"{label} 요청 폴드", _whole(phase.get("requested_folds")), "개")
-        result.number(f"{label} 완료 폴드", _whole(phase.get("completed_folds")), "개")
-        result.number(f"{label} 평가 건수", _whole(phase.get("evaluated_n")), "건")
+        _computed_number(result, f"{label} 요청 폴드", _whole(phase.get("requested_folds")), "개")
+        _computed_number(result, f"{label} 완료 폴드", _whole(phase.get("completed_folds")), "개")
+        _computed_number(result, f"{label} 평가 건수", _whole(phase.get("evaluated_n")), "건")
         _year_facts(result, f"{label} 요청 평가 연도", phase.get("requested_years"))
         _year_facts(result, f"{label} 완료 평가 연도", phase.get("completed_years"))
         reason = _text(phase.get("reason"))
         if reason:
-            result.notes.append(f"{label} 검증 사유: {reason[:400]}")
+            _mark_note(result, f"{label} 검증 사유: {reason[:400]}")
 
 
 def _year_facts(result: Any, label: str, raw: Any) -> None:
     if isinstance(raw, list):
         for year in [_whole(item) for item in raw]:
             if year is not None:
-                result.number(label, year, "년")
+                _computed_number(result, label, year, "년")
         return
     year = _whole(raw)
     if year is not None:
-        result.number(label, year, "년")
+        _computed_number(result, label, year, "년")
 
 
 def _percent(result: Any, label: str, payload: dict, key: str) -> None:
@@ -416,9 +449,9 @@ def _percent(result: Any, label: str, payload: dict, key: str) -> None:
         return
     value = _number(payload.get(key))
     if value is None:
-        result.notes.append(f"{label}는 없다")
+        _mark_note(result, f"{label}는 없다")
         return
-    result.number(label, value, "%", digits=2)
+    _computed_number(result, label, value, "%", digits=2)
 
 
 def _applicability(result: Any, raw: Any) -> None:
@@ -465,9 +498,9 @@ def _coefficients(result: Any, raw: Any, design: dict) -> None:
             _shown_number(result, f"{label} t", _number(row.get("t_value")), format_statistic)
         _probability(result, f"{label} p", _number(row.get("p_value")))
         if row.get("identifiable") is False:
-            result.notes.append(f"{label} 식별 불가")
+            _mark_note(result, f"{label} 식별 불가")
     if omitted:
-        result.notes.append(f"계수 전체 {len(rows)}행 중 {omitted}행 생략")
+        _mark_note(result, f"계수 전체 {len(rows)}행 중 {omitted}행 생략")
 
 
 def _shown_number(result: Any, label: str, value: float | None, formatter) -> None:
@@ -475,18 +508,21 @@ def _shown_number(result: Any, label: str, value: float | None, formatter) -> No
         return
     shown = formatter(value)
     if "e" in shown.lower():
-        result.number(label, float(shown))
+        _computed_number(result, label, float(shown))
         return
-    result.number(label, float(shown), digits=len(shown.split(".")[1]) if "." in shown else 0)
+    _computed_number(result, label, float(shown), digits=len(shown.split(".")[1]) if "." in shown else 0)
 
 
 def _probability(result: Any, label: str, value: float | None) -> None:
     if value is None or value < 0 or value > 1:
         return
     if value < 0.001:
+        before = len(result.facts)
         result.text(label, "0.001 미만")
+        if len(result.facts) > before:
+            _mark_fact(result)
         return
-    result.number(label, value, digits=3)
+    _computed_number(result, label, value, digits=3)
 
 
 def _diagnostics(result: Any, diagnostics: dict) -> None:
@@ -517,7 +553,7 @@ def _estimate(result: Any, estimate: dict) -> None:
 
 
 def _units(result: Any, raw: Any) -> None:
-    public = _public_units(raw)
+    public = _safe_units(raw)
     if public is None:
         return
     for area in public["areas"]:
@@ -532,8 +568,8 @@ def _units(result: Any, raw: Any) -> None:
             "non_representable": f"{basis} 기준 환산단가(일체)는 표현할 수 있는 범위를 넘는다",
         }.get(status)
         if reason:
-            result.notes.append(reason)
+            _mark_note(result, reason)
     for row in public["values"]:
         basis = _BASIS_KO[row["basis"]]
         label = f"{basis} 기준 {_PER_KO[row['per']]} {_STAT_KO[row['stat']]}"
-        result.number(label, _number(row.get("value")), row.get("unit") or "", digits=1)
+        _computed_number(result, label, _number(row.get("value")), row.get("unit") or "", digits=1)
