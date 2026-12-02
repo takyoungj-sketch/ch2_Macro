@@ -104,7 +104,8 @@ def test_explain_and_knowledge_follow_the_selected_level():
     assert "모형의 가정이 맞다면" in PREDICTION_INTERVAL_LEVEL
     assert "10건 중 약 2건" in PREDICTION_INTERVAL_LEVEL
     assert "범위 밖일 수 있다" in PREDICTION_INTERVAL_LEVEL
-    assert "없는 값을 95로 채우지 않는다" in PREDICTION_INTERVAL_LEVEL
+    assert "그 항목이 없으면 수준 숫자는 근거에 없다" in PREDICTION_INTERVAL_LEVEL
+    assert "채우지 않는다" not in PREDICTION_INTERVAL_LEVEL
     assert "폭과 실제 적중률을 함께 본다" in PREDICTION_INTERVAL_LEVEL
     assert "충분히 반영하지 못할 수 있습니다" in PREDICTION_INTERVAL_LEVEL
     assert "가능성이 높다" not in PREDICTION_INTERVAL_LEVEL
@@ -112,7 +113,7 @@ def test_explain_and_knowledge_follow_the_selected_level():
 
 
 def test_interval_guidance_stays_on_the_prediction_panel():
-    marker = "없는 값을 95로 채우지 않는다"
+    marker = "그 항목이 없으면 수준 숫자는 근거에 없다"
     assert marker in product_knowledge_pack(app="built", panel="PredictionCard")
     assert marker in product_knowledge_excerpt(
         app="built", panel="PredictionCard", message="안녕하세요",
