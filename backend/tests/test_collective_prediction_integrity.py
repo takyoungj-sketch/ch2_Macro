@@ -104,3 +104,25 @@ def test_prediction_interval_level_changes_only_ranges_and_is_returned():
     for bad in (0.50, 0.90, 1.0):
         with pytest.raises(ValidationError):
             CollectiveRegressionPredictRequest(**req.model_dump(), interval_level=bad)
+
+
+def test_omitted_prediction_interval_matches_explicit_95_without_changing_fit():
+    df, req = fixture()
+    inputs = CollectiveRegressionPredictInputs(exclusive_area=85, building_age=10)
+    _, _, _, before = engine._run_regression_core(df, req)
+    omitted = engine.predict_regression(
+        df,
+        CollectiveRegressionPredictRequest(**req.model_dump()),
+        inputs,
+    )
+    explicit = engine.predict_regression(
+        df,
+        CollectiveRegressionPredictRequest(**req.model_dump(), interval_level=0.95),
+        inputs,
+    )
+    for key in ("y_hat", "ci_lower", "ci_upper", "pi_lower", "pi_upper", "interval_level"):
+        assert omitted[key] == pytest.approx(explicit[key])
+    _, _, _, after = engine._run_regression_core(df, req)
+    assert before.analysis.model_signature == after.analysis.model_signature
+    assert before.r_squared == pytest.approx(after.r_squared)
+    assert before.coefficients == after.coefficients

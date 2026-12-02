@@ -27,6 +27,7 @@ import {
 } from "../utils/analysisGates";
 import { RESIDENTIAL_REGRESSION_HELP } from "../utils/residentialAnalysisHelp";
 import AnalysisHelpPanel from "./AnalysisHelpPanel";
+import CollectiveIntervalHelp from "./CollectiveIntervalHelp";
 import RegressionSampleHint from "./RegressionSampleHint";
 import {
   collectiveIntervalReading,
@@ -45,6 +46,7 @@ import {
   type AiScreenAction,
 } from "@ch2/ai-assistant/aiActions";
 import { buildCollectiveRegressionContext } from "../api/aiContext";
+import { collectiveWarningText } from "../utils/collectiveHelpPresentation";
 import { CollectiveRegressionResults } from "./CollectiveRegressionResults";
 import CollectiveModelRecommend from "./CollectiveModelRecommend";
 import type { FloorMode } from "../utils/collectiveRegressionTypes";
@@ -62,6 +64,7 @@ function fmtInt(v: number | null | undefined) {
 
 const INTERVAL_LEVELS = [0.7, 0.8, 0.95] as const;
 type IntervalLevel = (typeof INTERVAL_LEVELS)[number];
+type PredictionWithSignature = CollectiveRegressionPredictResponse & { inputSignature: string };
 
 type RegressionVars = {
   exclusive_area: boolean;
@@ -112,7 +115,7 @@ function defaultPredictInputs(
   };
 }
 
-function PredictPanel({
+export function PredictPanel({
   opts,
   vars,
   floorMode,
@@ -427,13 +430,11 @@ function PredictPanel({
                     {Math.round(level * 100)}
                   </button>
                 ))}
-                <span
-                  className="cursor-help text-[10px] text-slate-500 dark:text-slate-400"
-                  title="범위 수준을 바꿔도 추정값과 모형 정확도는 그대로이고, 범위의 폭만 달라집니다. 처음 선택은 80%입니다."
-                  aria-label="범위 수준 도움말"
-                >
-                  (?)
-                </span>
+                <CollectiveIntervalHelp
+                  explain={RESIDENTIAL_REGRESSION_HELP}
+                  level={appliedIntervalLevel}
+                  unit="거래"
+                />
               </div>
             </div>
             <div className="text-lg font-bold text-slate-800 dark:text-slate-100">{fmtInt(result.y_hat)}만원</div>
@@ -465,7 +466,7 @@ function PredictPanel({
           {result.model_type === "linear" && <p className="text-[10px] text-amber-700 dark:text-amber-300">{LINEAR_INTERVAL_WARNING}</p>}
           {result.warnings.map((w) => (
             <p key={w} className="text-[10px] text-amber-700 dark:text-amber-300">
-              {w}
+              {collectiveWarningText(w)}
             </p>
           ))}
           <p className="text-[10px] text-slate-500 dark:text-slate-400">회귀모형의 통계적 참고값이며 감정평가액이 아닙니다.</p>
@@ -473,6 +474,7 @@ function PredictPanel({
             <summary className="cursor-pointer text-[10px] text-slate-500 dark:text-slate-400">범위를 읽는 법 · 상세 주의사항</summary>
             <ul className="mt-1 list-disc space-y-1 pl-4 text-[10px] text-slate-500 dark:text-slate-400">
               {collectiveIntervalReading("거래").map((item) => <li key={item}>{item}</li>)}
+              {result.warnings.map((w) => <li key={`server-${w}`}>{collectiveWarningText(w)}</li>)}
             </ul>
           </details>
         </div>
@@ -579,7 +581,6 @@ export default function BuildingRegressionPanel({
     requestSignature,
     inputs: predictInputs,
     model: regM.data?.analysis?.model_signature,
-    intervalLevel,
   });
 
   const cohortKeySig = keys.join("|");
@@ -636,7 +637,6 @@ export default function BuildingRegressionPanel({
         requestSignature,
         inputs: predictInputs,
         model: regM.data?.analysis?.model_signature,
-        intervalLevel: level,
       });
       const body = {
         ...regressionBody,
@@ -651,6 +651,10 @@ export default function BuildingRegressionPanel({
       return { ...data, inputSignature: signature };
     },
   });
+  const [lastPrediction, setLastPrediction] = useState<PredictionWithSignature>();
+  useEffect(() => {
+    if (predictM.data) setLastPrediction(predictM.data);
+  }, [predictM.data]);
 
   // 입력·적합 모형이 바뀌면 이전 요청의 오류와 진행 상태도 무효화한다.
   const resetPrediction = predictM.reset;
@@ -907,7 +911,13 @@ export default function BuildingRegressionPanel({
           setIndividualOpen={setIndividualOpen}
           pending={predictM.isPending}
           disabled={conditionsChanged || regM.isPending}
-          result={!conditionsChanged && !regM.isPending && predictM.data?.inputSignature === predictionSignature ? predictM.data : undefined}
+          result={
+            !conditionsChanged &&
+            !regM.isPending &&
+            lastPrediction?.inputSignature === predictionSignature
+              ? lastPrediction
+              : undefined
+          }
           error={
             predictM.isError
               ? String(

@@ -653,6 +653,59 @@ def test_price_intervals_level_changes_only_ranges_and_request_rejects_other_lev
             RegionalRegressionPredictRequest(**base, interval_level=bad)
 
 
+def test_omitted_prediction_interval_matches_explicit_95_without_changing_fit(monkeypatch):
+    n = 64
+    frame = pd.DataFrame(
+        {
+            "building_key": [f"b{i}" for i in range(n)],
+            "display_name": [f"단지{i}" for i in range(n)],
+            "addr1": "서울특별시",
+            "addr2": "종로구",
+            "addr3": "",
+            "addr4": "청운동",
+            "median": 800.0 + np.arange(n) * 3.0,
+            "match_tier": "A",
+            "households": 100.0 + np.arange(n),
+            "n_tx": 8,
+            "asset_type": "apartment",
+        }
+    )
+    req = RegionalRegressionRunRequest(
+        addr1="서울특별시",
+        addr2="종로구",
+        asset_type="apartment",
+        model_type="linear",
+        variables=RegionalRegressionVariables(
+            households=True,
+            max_floor=False,
+            building_age=False,
+            parking=False,
+            structure=False,
+            builder=False,
+            asset_type_dummy=False,
+            assessed_land_price=False,
+        ),
+    )
+    monkeypatch.setattr(engine, "load_danji_frame", lambda conn, request: (frame.copy(), {}))
+    before = engine.run_regional_regression(None, req, with_recommendation=False)
+    inputs = RegionalRegressionPredictInputs(households=120)
+    omitted = engine.predict_regional(
+        None,
+        RegionalRegressionPredictRequest(**req.model_dump()),
+        inputs,
+    )
+    explicit = engine.predict_regional(
+        None,
+        RegionalRegressionPredictRequest(**req.model_dump(), interval_level=0.95),
+        inputs,
+    )
+    for key in ("y_hat", "ci_lower", "ci_upper", "pi_lower", "pi_upper", "interval_level"):
+        assert omitted[key] == pytest.approx(explicit[key])
+    after = engine.run_regional_regression(None, req, with_recommendation=False)
+    assert before.r_squared == pytest.approx(after.r_squared)
+    assert before.coefficients == after.coefficients
+
+
 def test_ri_leaf_matches_addr5_for_groups_and_extension():
     ri = "충청북도|청주시|내판리"
     other = "충청북도|청주시|연동면"

@@ -77,3 +77,9 @@ export function collectiveIntervalHelp(
     notes: ["범위 수준은 버튼 선택값보다 서버 응답을 우선해 표시합니다."],
   };
 }
+
+export function collectiveWarningText(text: string): string {
+  return text
+    .replace(/극단 외삽/g, "학습 자료 범위를 크게 벗어난 입력")
+    .replace(/외삽/g, "학습 자료 범위 밖 입력");
+}

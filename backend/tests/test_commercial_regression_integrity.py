@@ -137,6 +137,30 @@ def test_prediction_interval_level_changes_only_ranges_and_is_returned():
             CommercialRegressionPredictRequest(**req.model_dump(), interval_level=bad)
 
 
+def test_omitted_prediction_interval_matches_explicit_95_without_changing_fit():
+    df, req = sample(), request()
+    inputs = CommercialRegressionPredictInputs(gross_area=85, building_age=10)
+    _, _, _, before = engine._run_regression_core(df, req, is_shop=True)
+    omitted = engine.predict_commercial_regression(
+        df,
+        CommercialRegressionPredictRequest(**req.model_dump()),
+        inputs,
+        is_shop=True,
+    )
+    explicit = engine.predict_commercial_regression(
+        df,
+        CommercialRegressionPredictRequest(**req.model_dump(), interval_level=0.95),
+        inputs,
+        is_shop=True,
+    )
+    for key in ("y_hat", "ci_lower", "ci_upper", "pi_lower", "pi_upper", "interval_level"):
+        assert omitted[key] == pytest.approx(explicit[key])
+    _, _, _, after = engine._run_regression_core(df, req, is_shop=True)
+    assert before.analysis.model_signature == after.analysis.model_signature
+    assert before.r_squared == pytest.approx(after.r_squared)
+    assert before.coefficients == after.coefficients
+
+
 def test_prediction_requires_same_model_after_data_refresh():
     from fastapi import HTTPException
     df, req = sample(), request()

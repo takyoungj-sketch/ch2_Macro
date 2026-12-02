@@ -41,6 +41,7 @@ import { parseResidentialAssetKinds } from "../utils/residentialAssetTypes";
 import { countSignificantCoefficients } from "../utils/collectiveRegressionFormat";
 import { APT_TWIN_REGION_HELP } from "../utils/residentialAnalysisHelp";
 import { FLAT_SIDO_ADDR2_TOKEN } from "../utils/flatSidoRegion";
+import CollectiveIntervalHelp from "./CollectiveIntervalHelp";
 
 type Props = {
   addr1: string;
@@ -63,6 +64,7 @@ function regressionKinds(assetType: string) {
 const VIRTUAL_KEY = "__virtual__";
 const INTERVAL_LEVELS = [0.7, 0.8, 0.95] as const;
 type IntervalLevel = (typeof INTERVAL_LEVELS)[number];
+type RegionalPredictionWithSignature = Awaited<ReturnType<typeof predictRegionalRegression>> & { inputSignature: string };
 
 function emptyPredictInputs(): RegionalRegressionPredictInputs {
   return {};
@@ -580,7 +582,6 @@ export default function RegionalRegressionModal(props: Props) {
     request: currentRequest,
     inputs,
     model: data?.analysis?.model_signature,
-    intervalLevel,
   });
   const predM = useMutation({
     mutationFn: async ({ req, requestedLevel }: { req: RegionalRegressionRunRequest; requestedLevel?: IntervalLevel }) => {
@@ -590,7 +591,6 @@ export default function RegionalRegressionModal(props: Props) {
         request: req,
         inputs,
         model: data?.analysis?.model_signature,
-        intervalLevel: level,
       });
       return {
         ...await predictRegionalRegression({
@@ -603,11 +603,15 @@ export default function RegionalRegressionModal(props: Props) {
       };
     },
   });
+  const [lastPrediction, setLastPrediction] = useState<RegionalPredictionWithSignature>();
+  useEffect(() => {
+    if (predM.data) setLastPrediction(predM.data);
+  }, [predM.data]);
   // 입력·적합 모형이 바뀌면 이전 요청의 오류와 진행 상태도 무효화한다.
   const resetPrediction = predM.reset;
   useEffect(() => { resetPrediction(); }, [predictionSignature, resetPrediction]);
   const currentPrediction = !conditionsChanged && !runShown.isPending
-    && predM.data?.inputSignature === predictionSignature ? predM.data : undefined;
+    && lastPrediction?.inputSignature === predictionSignature ? lastPrediction : undefined;
   const appliedPredictionLevel = currentPrediction?.interval_level ?? intervalLevel;
   const picked = pickKey !== VIRTUAL_KEY ? data?.fitted.find((r) => fittedKey(r) === pickKey) : undefined;
   const regionalAiContext = useMemo(() => {
@@ -1282,13 +1286,11 @@ export default function RegionalRegressionModal(props: Props) {
                               {Math.round(level * 100)}
                             </button>
                           ))}
-                          <span
-                            className="cursor-help text-[10px] text-slate-500 dark:text-slate-400"
-                            title="범위 수준을 바꿔도 추정값과 모형 정확도는 그대로이고, 범위의 폭만 달라집니다. 처음 선택은 80%입니다."
-                            aria-label="범위 수준 도움말"
-                          >
-                            (?)
-                          </span>
+                          <CollectiveIntervalHelp
+                            explain={APT_TWIN_REGION_HELP}
+                            level={appliedPredictionLevel}
+                            unit="단지"
+                          />
                         </div>
                       </div>
                       <div className="text-lg font-bold text-slate-800 dark:text-slate-100 tabular-nums">
@@ -1307,7 +1309,7 @@ export default function RegionalRegressionModal(props: Props) {
                         {currentPrediction.pi_lower != null && currentPrediction.pi_upper != null && (
                           <details open={individualOpen} onToggle={(event) => setIndividualOpen(event.currentTarget.open)}>
                             <summary className="cursor-pointer text-slate-500 dark:text-slate-400">
-                              개별 단지 중앙단가 예측범위 보기
+                              개별 단지 중앙단가 예측범위 보기 (평균 범위보다 넓습니다)
                             </summary>
                             <div className="pt-1">
                               <StatisticalEstimateRangeRow kind="individual" subject="단지" level={appliedPredictionLevel} compact>
