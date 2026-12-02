@@ -788,35 +788,101 @@ def _regional_regression(result: ScreenEvidence, raw: dict) -> None:
         _prediction(result, prediction, "만원/㎡")
 
 
+_SCALE_KO = {"linear": "선형", "log": "로그", "loglog": "로그-로그"}
+_CONT_UNITS = {
+    "gross_area": "㎡", "land_area": "㎡", "building_age": "년",
+    "road_code": "m", "assessed_land_price": "원/㎡",
+}
+_AMOUNT_KEYS = (
+    ("y_hat", "모형 추정값"), ("pi_lower", "예측구간 하한"), ("pi_upper", "예측구간 상한"),
+    ("ci_lower", "신뢰구간 하한"), ("ci_upper", "신뢰구간 상한"),
+)
+
+
+def _whole_number(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        return None
+    if float(value) != int(value):
+        return None
+    return int(value)
+
+
+def _prediction_amounts_hidden(raw: dict) -> bool:
+    """PredictPanel의 hidden과 같다. 화면이 금액을 숨기면 숫자 근거도 없다."""
+    if raw.get("y_hat_suppressed") is True:
+        return True
+    level = _whole_number(raw.get("extrapolation_level"))
+    return level is not None and level >= 4 and raw.get("response_scale") == "log"
+
+
+def _prediction_screen_fields(result: ScreenEvidence, raw: dict) -> None:
+    """요청에 이미 있는 예측 필드를 화면 정밀도로 근거에 남긴다."""
+    scale = raw.get("response_scale")
+    if isinstance(scale, str) and scale in _SCALE_KO:
+        result.notes.append(f"반응 척도: {_SCALE_KO[scale]}")
+    result.number("조정 R²", raw.get("adj_r_squared"), digits=3)
+    for row in _rows(raw.get("continuous_assessments"))[:12]:
+        label = str(row.get("label") or row.get("name") or "입력").strip()[:40]
+        if not label:
+            continue
+        unit = _CONT_UNITS.get(str(row.get("name") or ""), "")
+        result.number(f"{label} 입력값", row.get("value"), unit)
+        result.number(f"{label} 학습 범위 하한", screen_round_manwon(row.get("min")), unit)
+        result.number(f"{label} 학습 범위 상한", screen_round_manwon(row.get("max")), unit)
+        level = _whole_number(row.get("level"))
+        if level is not None:
+            result.number(f"{label} 외삽 수준", level)
+    warnings = raw.get("warnings")
+    if isinstance(warnings, list):
+        for text in warnings[:12]:
+            if isinstance(text, str) and text.strip():
+                result.notes.append(f"서버 경고: {text.strip()[:400]}")
+    extrap = _whole_number(raw.get("extrapolation_level"))
+    if extrap is not None:
+        result.notes.append(f"외삽 수준: {extrap}")
+    duan = raw.get("duan_factor")
+    if isinstance(duan, (int, float)) and not isinstance(duan, bool) and math.isfinite(float(duan)):
+        result.number("Duan 보정계수", float(duan), digits=3)
+    year = _whole_number(raw.get("price_base_year"))
+    if year is not None:
+        result.number("가격 기준 연도", year, "년")
+
+
 def _prediction(result: ScreenEvidence, raw: dict, unit: str) -> None:
     result.context["화면"] = "조건별 추정"
     result.notes.append(f"추정값은 열린 회귀모형에 입력 조건을 넣은 결과다. 단위는 {unit}이다.")
     # 복합 예측만 화면과 같이 만원 정수로 넘긴다. 토지 지역회귀의 만원/㎡는 그대로 둔다.
     round_money = unit == "만원"
-    for key, label in (
-        ("y_hat", "모형 추정값"), ("pi_lower", "예측구간 하한"), ("pi_upper", "예측구간 상한"),
-        ("ci_lower", "신뢰구간 하한"), ("ci_upper", "신뢰구간 상한"),
-    ):
-        value = raw.get(key)
-        if round_money:
-            value = screen_round_manwon(value)
-        result.number(label, value, unit)
+    hidden = round_money and _prediction_amounts_hidden(raw)
+    if hidden:
+        level = _whole_number(raw.get("extrapolation_level"))
+        reason = f", 사유: 외삽 수준 {level}" if level is not None else ""
+        result.notes.append(f"화면 표시: 추정금액 숨김{reason}")
+    else:
+        for key, label in _AMOUNT_KEYS:
+            value = raw.get(key)
+            if round_money:
+                value = screen_round_manwon(value)
+            result.number(label, value, unit)
     if round_money:
         # 글 근거로 넣으면 {{current.fN}} 인용이 빈칸이 되고, 0.80만 있으면 모델이 쓴 80%는 근거 없는 숫자가 된다.
         percent = interval_percent(raw.get("interval_level"))
         if percent is not None:
             result.number("범위 수준", percent, "%")
             result.context["범위 수준"] = f"{percent}%"
+        _prediction_screen_fields(result, raw)
     result.number("적합 표본", raw.get("regression_n") if raw.get("regression_n") is not None else raw.get("n"), "건")
+    if hidden:
+        return
     y_hat = screen_round_manwon(raw.get("y_hat")) if round_money else raw.get("y_hat")
-    if isinstance(y_hat, (int, float)) and y_hat <= 0:
+    if isinstance(y_hat, (int, float)) and not isinstance(y_hat, bool) and y_hat <= 0:
         # B-01: 음수·0 추정을 「추정금액」으로 단정하지 않는다.
         result.notes.append(
             "모형 추정값이 0 이하다. 선형식 계산 결과이며 실제 거래금액이 아니다. "
             "이 값을 추정금액·가격으로 단정해 말하지 말고, 선형식이 이 입력 조건에 맞지 않는다는 신호로 "
             "설명한다(표본 범위 안에서도 나올 수 있다). 외삽이라고 단정하지 않는다."
         )
-    elif any(isinstance(raw.get(k), (int, float)) and raw[k] < 0 for k in ("ci_lower", "pi_lower")):
+    elif any(isinstance(raw.get(k), (int, float)) and not isinstance(raw.get(k), bool) and raw[k] < 0 for k in ("ci_lower", "pi_lower")):
         result.notes.append("구간 하한이 0 미만이다. 금액의 하한이 아니라 선형식 구간 계산의 값으로 설명한다.")
 
 

@@ -43,9 +43,23 @@ REGRESSION_LOGIC = """
 - 기초 정의(Adj R²·VIF·p 등)는 UI 지표 옆 ? 팝업 — AI는 이번 결과 해석에 집중
 """
 
+CH2_VALIDATION_METRICS = """
+CH2 검증 지표:
+- 학습 MAPE는 적합에 쓴 거래의 원척도 절대백분율오차 평균이다. 실제 금액이나 예측이 유한하지 않거나 실제 금액이 0인 거래는 평균에서 빠진다. 로그·로그-로그는 역변환한 금액에 그 적합의 Duan 보정을 곱한 예측으로 계산한다.
+- 탐색 CV-MAPE는 화면 표기 탐색 CV-MAPE, CV-MAPE, 탐색 CS-MAPE와 같은 지표다. 후보 비교에 쓰는 과거 연도 학습·다음 연도 평가의 롤링 검증이다. 마지막 연도 확인이 켜져 있고 계약연도가 3개 이상이면 마지막 연도는 탐색에서 빠진다. 연도가 3개 미만이면 확인 값은 없고 탐색은 그 롤링을 그대로 쓴다. 연도가 2개 미만이거나 계약연도가 없으면 두 값 모두 없다. 지표는 거래별 절대오차율을 모아 평균한 값이며 연도별 MAPE의 단순평균이 아니다. 로그 계열은 각 폴드의 학습 잔차로만 Duan 보정을 한다. 평가 해의 거래 중 예측이 유한하지 않거나 실제 금액이 0인 거래가 있으면 그 해는 평균에 들어가지 않는다.
+- 확인 CV-MAPE는 같은 롤링 계산의 마지막 연도 단일 홀드아웃이다. 그보다 이른 연도로 학습하고 마지막 연도 거래만 평가한다. 연도나 표본이 부족하거나 적합·예측이 실패하면 값이 없다. Twin은 채점만 같은 내 지역 거래로 제한하는 마스크를 쓸 수 있고, 학습은 그 연도보다 앞선 행 전체다.
+"""
+
+_CH2_VALIDATION_PANELS = frozenset({
+    "RegressionCard",
+    "RecommendationCard",
+    "ModelSelectionCard",
+    "PredictionCard",
+})
+
 PREDICTION_INTERVAL_LEVEL = """
 예측범위 수준(예측 패널만):
-- 예측범위 수준은 응답 facts의 interval_level만 읽는다. 값이 0.70·0.80·0.95일 때만 70·80·95라고 말한다. 필드가 없거나 비어 있으면 숫자 수준을 말하지 말고, 표시된 범위의 수준 정보를 확인할 수 없다고 한다. 범위의 금액은 그대로 인용한다. 없는 값을 95로 채우지 않는다
+- 예측 화면의 범위 수준은 근거 항목 '범위 수준 N%'에 있다. N은 70·80·95 중 하나다. 그 항목이 없으면 수준 숫자는 근거에 없다. 범위의 금액은 근거에 있는 값이다. 없는 값을 95로 채우지 않는다
 - 수준을 바꿔도 추정값, 회귀계수, 결정계수, MAPE·CV-MAPE, 모형 추천 순위는 바뀌지 않는다. 바뀌는 것은 범위의 폭뿐이다
 - 구간이 넓다고 나쁜 모형이 아니고, 좁다고 좋은 모형이 아니다. 폭과 실제 적중률을 함께 본다. 같은 조건의 부동산도 거래 당사자 사정, 입지 미세차, 관리상태, 거래 동기로 가격이 달라지고, 그 설명되지 않는 변동이 예측범위에 담긴다
 - 읽는 법: (1) 범위는 모형이 맞고 오차가 일정하다고 가정한 통계 범위이며 거래가를 보증하지 않는다. 감정평가가 아니다. (2) 수준은 모형의 이론적 포함 비율이며 실제 적중률을 보증하지 않는다. 모형의 가정이 맞다면, 70%는 비슷한 거래 10건 중 약 3건, 80%는 비슷한 거래 10건 중 약 2건, 95%는 비슷한 거래 20건 중 약 1건이 범위 밖일 수 있다. 반드시 그 건수가 벗어난다고 단정하지 않는다. 수준을 낮추는 것은 정확도를 올리는 일이 아니다. (3) 평균 추정범위와 개별 예측범위는 각각 수준을 붙여 구분한다. 평균 범위는 평균 시세의 불확실성, 개별 범위는 거래 한 건의 가격대. 개별 범위가 훨씬 넓은 것이 정상이다. (4) 표본이 작거나(20건 안팎) 외삽이면 범위의 신뢰도가 떨어진다. (5) log 모형은 추정값이 범위의 가운데가 아닐 수 있다. (6) 쌍둥이 통합은 표본을 늘리지만 범위가 항상 좁아지는 것은 아니다
@@ -777,6 +791,8 @@ def product_knowledge_pack(*, app: str = "built", panel: str = "") -> str:
         parts.append(REGRESSION_LOGIC.strip())
         if panel == "PredictionCard":
             parts.append(PREDICTION_INTERVAL_LEVEL.strip())
+        if panel in _CH2_VALIDATION_PANELS:
+            parts.append(CH2_VALIDATION_METRICS.strip())
         parts.append(RESIDUAL_DIAGNOSTICS.strip())
         parts.append(NESTED_ADMIN_SCOPE.strip())
         if panel in ("RecommendationCard", "ModelSelectionCard"):
@@ -896,6 +912,8 @@ def product_knowledge_excerpt(*, app: str, panel: str, message: str) -> str:
         ]
         if panel == "PredictionCard":
             blocks.insert(2, PREDICTION_INTERVAL_LEVEL.strip())
+        if panel in _CH2_VALIDATION_PANELS:
+            blocks.insert(2, CH2_VALIDATION_METRICS.strip())
         return "\n\n".join(blocks)
     if is_howto_ui_question(message):
         return "\n\n".join(
