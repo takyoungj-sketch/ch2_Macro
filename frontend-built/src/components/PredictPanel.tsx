@@ -344,7 +344,7 @@ export default function PredictPanel({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-          <div role="group" aria-label="예측범위 수준" className="flex rounded border border-slate-200 dark:border-slate-600">
+          {!basicPresentation && <div role="group" aria-label="예측범위 수준" className="flex rounded border border-slate-200 dark:border-slate-600">
             {INTERVAL_LEVEL_CHOICES.map((choice) => (
               <button
                 key={choice}
@@ -359,7 +359,7 @@ export default function PredictPanel({
                 {Math.round(choice * 100)}%
               </button>
             ))}
-          </div>
+          </div>}
           <AnalysisHelpPanel explain={currentPrediction?.explain ?? BUILT_PREDICTION_HELP} />
           <PublishAiContext context={aiPredictionContext} />
           <button
@@ -372,7 +372,7 @@ export default function PredictPanel({
           </button>
         </div>
       </div>
-      <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">{INTERVAL_LEVEL_SCOPE_NOTE}</p>
+      {!basicPresentation && <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">{INTERVAL_LEVEL_SCOPE_NOTE}</p>}
 
       <div className="flex flex-nowrap items-end gap-2 text-xs overflow-x-auto pb-0.5">
         {selected ? (
@@ -547,7 +547,8 @@ export default function PredictPanel({
         const shownLevel = currentPrediction.interval_level ?? intervalLevel;
         if (basicPresentation) return <BasicPredictionResult
           result={currentPrediction} hidden={hidden} badge={badge} guidance={extrapGuidance} warnings={otherWarnings}
-          intervalLevel={shownLevel}
+          intervalLevel={intervalLevel}
+          onIntervalLevelChange={setIntervalLevel}
           limited={Boolean(selected.analysis?.provision?.identification_limited || (selected.analysis?.design_rank != null && selected.analysis.design_rank < selected.analysis.coefficient_n))}
         />;
         return (
