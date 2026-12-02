@@ -128,3 +128,56 @@
 - model: gpt-6.1-terra
 
 지금 범위 수준은 80%입니다.
+
+## 보완 v1
+
+기준: 보완 v1. 구현자는 답변을 평가하지 않는다. 모델 gpt-6.1-terra, effort low, `answer_land`. 브랜치 작업 트리. 호출 5회. 원본 JSON: `D:\ch2\_agent_tmp\cursor-ai\compare-supplement.json`.
+
+로그 문맥은 v1 비교와 같은 facts다. 선형 문맥은 `response_scale`만 `linear`이고 `warnings`는 비었다. 나머지 숫자는 같다.
+
+### S1. 지금 범위 수준이 몇 %야? (log)
+
+- validation: none
+- llm_calls: 1
+- model: gpt-6.1-terra
+- error_code: provider_unavailable
+
+AI 서비스의 응답을 받지 못했습니다. 잠시 뒤 다시 시도해 주세요.
+
+### 2. 지금 회귀식의 결과에 대해 해석바람 (log)
+
+- validation: pass
+- llm_calls: 1
+- model: gpt-6.1-terra
+- error_code: null
+
+대소읍 상업업무 거래 회귀에 연면적 180㎡ 등의 조건을 입력한 결과, 추정 금액은 70625만원입니다. 비슷한 조건의 개별 거래에 대한 80% 예측구간은 38645만원~102606만원이며, 같은 조건의 평균 금액에 대한 80% 신뢰구간은 61640만원~79611만원입니다.
+
+모형은 50건을 사용했고 조정 결정계수는 0.695입니다. 이는 모형의 표본 내 설명 정도를 나타내며, 개별 거래를 맞힐 확률은 아닙니다. 연면적 입력값은 학습 범위 안에 있지만, 추정값과 구간은 개별 부동산의 적정가격이나 실제 거래가를 보장하지 않습니다.
+
+### 7. 지금 회귀식을 평가해줘. 실제 활용가능한지? (log)
+
+- validation: none
+- llm_calls: 1
+- model: gpt-6.1-terra
+- error_code: provider_unavailable
+
+AI 서비스의 응답을 받지 못했습니다. 잠시 뒤 다시 시도해 주세요.
+
+### wide-log. 범위가 너무 넓은데? (log)
+
+- validation: none
+- llm_calls: 1
+- model: gpt-6.1-terra
+- error_code: provider_unavailable
+
+AI 서비스의 응답을 받지 못했습니다. 잠시 뒤 다시 시도해 주세요.
+
+### wide-linear. 범위가 너무 넓은데? (linear)
+
+- validation: pass
+- llm_calls: 1
+- model: gpt-6.1-terra
+- error_code: null
+
+네, 개별 거래의 예측범위가 38645만원부터 102606만원까지로 넓습니다. 같은 조건의 부동산도 입지의 미세한 차이, 관리 상태나 거래 사정에 따라 가격이 달라질 수 있어 그 변동이 범위에 반영됩니다. 평균 추정범위인 61640만원~79611만원와는 구분해서 봐야 합니다. 범위 수준을 낮추면 폭은 좁아지지만 정확도가 높아지는 것은 아니며, 어느 범위도 실제 거래가를 보증하지 않습니다.

@@ -128,3 +128,80 @@ CH2 검증 지표:
 「없는 값을 95로 채우지 않는다」는 기존 테스트가 잠가 둔 문장이고, 빈 수준을 95로 만들지 않는다는 사실이다. 답변 순서를 정하지 않는다.
 
 같은 상수의 뒤쪽 문장과, 화면에 금액이 보일 때의 B-01 「단정해 말하지 말고」는 이번 라운드에서 추가한 문장이 아니다. 그대로 남아 있다.
+
+## 보완 v1
+
+기준: 보완 v1. 이 절은 보완 커밋에 함께 있다. push, merge, 배포는 하지 않았다.
+
+`PREDICTION_INTERVAL_LEVEL`만 바꿨다. 66행은 사실 문장으로 고치고, 67행은 삭제했다. 64·65행에 같은 사실(설명되지 않는 변동, 수준을 낮춰도 정확도가 오르지 않음)이 있다.
+
+바꾸기 전:
+
+```
+- 선형 모형(response_scale이 linear)은 금액이 높은 물건에서 예측범위가 실제 가격 변동성을 충분히 반영하지 못할 수 있습니다. 로그 모형도 함께 확인하라고 말한다. log·loglog에는 이 문장을 붙이지 않는다. 일부 사례를 모든 선형 모형의 성질로 단정하지 않는다
+- 폭이 넓다는 말에는 설명되지 않는 가격 변동을 먼저 말하고, 그다음 수준을 낮추는 것이 정확도를 올리지 않는다고 설명한다
+```
+
+바꾼 뒤:
+
+```
+- 금액이 높은 물건에서 예측범위가 실제 가격 변동성을 충분히 반영하지 못할 수 있습니다. 이 한계는 근거 항목 '반응 척도: 선형'일 때 해당하고, 로그·로그-로그에는 해당하지 않습니다. 같은 자료의 로그 모형 결과와 비교하면 이 차이를 볼 수 있다. 일부 사례를 모든 선형 모형의 성질로 일반화할 수 없다
+```
+
+상수 안에 `interval_level`, `response_scale`, 「말한다」, 「먼저」, 「그다음」, 「붙이지 않는다」는 없다. 시험 `test_prediction_interval_level_has_no_raw_keys_or_answer_orders`가 이것을 잠근다. 기존 시험이 잠근 「충분히 반영하지 못할 수 있습니다」는 사실 문장에 그대로 두었다. 서사 시험의 문장은 `prediction_narrative.py`에 있어 이 상수와 따로다.
+
+같은 범위의 백엔드 시험: 207 passed, 5 skipped.
+
+지식 해시. `PREDICTION_INTERVAL_LEVEL`을 붙이는 곳은 `product_knowledge_pack`의 PredictionCard 분기와 `product_knowledge_excerpt`의 PredictionCard 분기다. 측정한 팩 해시에서 PredictionCard만 바뀌었다.
+
+| 대상 | 이전 | 이후 |
+| --- | --- | --- |
+| built PredictionCard 팩 | `adb5fd9d0c6c8a8d320e76525993e2574e8de3d0aba77ee29d67ec0f2de7b3d8` | `40def89976955df4dd67a9a26c6021f1b9f12e02bd0a5a57e8972dee87df30fa` |
+| 그 외 측정 패널 11개 | v1 이후 표와 같음 | 같음 |
+
+방법론 질문 「로그로그 역변환 방법론」excerpt에서 문장 「반응 척도: 선형」은 PredictionCard에만 있다. RegressionCard와 RecommendationCard excerpt 해시는 서로 같고 그 문장이 없다.
+
+비교 원문은 `tasks/AI-CTX-002/COMPARE.md`의 「보완 v1」절이다. 호출 5회. 질문 2와 선형 「범위가 너무 넓은데?」는 validation pass다. S1, 질문 7, 로그 「범위가 너무 넓은데?」는 HTTP 503, `error_code` provider_unavailable, 답은 「AI 서비스의 응답을 받지 못했습니다.」이다. 상한이 5회라 다시 호출하지 않았다.
+
+공용 저장소 `ingest_opus.py`는 종료 코드 2, 「push 거부 + 미커밋 파일 존재; rebase 없이 중단」이다. 로컬 main은 origin/main보다 7커밋 앞서 있고 8커밋 뒤다. 미커밋으로 보인 경로는 `tasks/AI-CTX-001/`, `tasks/AI-CTX-002/`, `tasks/IMP-UI-001/REVIEW.md`, `tasks/IMP-UI-001/REVIEW_재검수1.md`이다. rebase와 push는 하지 않았고 그 파일은 고치지 않았다.
+
+이 브랜치는 origin/main보다 IMP-UI-001 병합 3커밋이 뒤에 있다. 그 커밋은 이 파일과 diff가 없어 이 브랜치에 병합하지 않았다.
+
+### 부록. 다음에 볼 문장
+
+이번 커밋은 아래를 고치지 않았다. 행 번호는 보완 후 `backend/app/ai/knowledge/product.py`다.
+
+답 방식·순서 지시:
+
+| 행 | 들어 있는 곳 | 문장 | 팩 |
+| --- | --- | --- | --- |
+| 40 | REGRESSION_LOGIC | 「현재 시세」「지금 가격」이라고 단정하지 말 것. … 좁히라고 안내한다 | built 전 패널. 방법론 excerpt |
+| 41 | REGRESSION_LOGIC | 켜져 있다고 설명하지 말 것 | 같음 |
+| 82 | RESIDUAL_DIAGNOSTICS | BP만 보고 「금액대에 따라 오차가 다르다」고 말하지 말 것 | built 전 패널. 방법론 excerpt |
+| 84 | RESIDUAL_DIAGNOSTICS | 예측 정확도로 인용하지 말 것. … 우열로 말하지 말 것 | 같음 |
+| 92 | NESTED_ADMIN_SCOPE | 「같은 식을 넓혔다」「같은 모형을 확대했다」고 설명하지 말 것 | built 전 패널 |
+| 97 | NESTED_ADMIN_SCOPE | 단계 간 우열로 판정하지 말 것. … 유효하다고 말한다 | built 전 패널 |
+| 100 | NESTED_ADMIN_SCOPE | 화면은 초점을 먼저 보여 준다 | built 전 패널. 화면 동작 서술 |
+| 107 | RECOMMEND_LOGIC | 기대오차라고 말하지 말고, 연도와 건수, 확인 CV를 같이 말한다 | RecommendationCard, ModelSelectionCard, profile |
+| 109 | RECOMMEND_LOGIC | 「이 패널에서는 Twin을 못 본다」고 하지 말고 Profile로 보내지 않는다 | 같음 |
+| 119 | RECOMMEND_LOGIC | 탐색이 식을 몰래 덮었다고 설명하지 말 것 | 같음 |
+| 143 | SANGKWON_REB | NOI 금액을 역산하지 말 것 | rent 팩. 상권 excerpt |
+| 155 | SANGKWON_REB | (1−공실)을 곱하지 말 것 | 같음 |
+| 203 | DOMAIN built | 상업만의 적합도와 우열을 단정하지 말 것 | built 전 패널 |
+| 210 | DOMAIN collective | 포함됐다고 말하지 않는다. previous_conditions의 수치를 최신 결과로 설명하지 않는다 | collective 팩 |
+| 248 | NEGATIVE land | 가격지수·시세를 말하지 않음 | land 팩 |
+| 252 | NEGATIVE land | 몰래 뺀 표본처럼 말하지 않음 | land 팩 |
+| 288 | NEGATIVE profile | 같은 창처럼 말하지 않음 | profile 팩 |
+| 406 | format_nested_scope_answer | 화면은 초점을 먼저 보여 줍니다 | 기본 팩 밖. 중첩 질문 답변 |
+| 459 | UI_HOWTO | 숫자를 보는 순서 … 이것을 먼저 안내 | 모든 앱·패널 팩 |
+| 548 | format_howto_answer | 그다음에 회귀·코호트를 쓰면 됩니다 | 기본 팩 밖. howto excerpt |
+| 712 | built_upper_scope 카드 | 모형 차이를 먼저 설명할 것 | built에서 panel이 있을 때. 빈 패널 해시에는 없음 |
+
+근거에 없는 원본 키를 가리키며 말을 정하는 문장:
+
+| 행 | 키 | 문장 | 팩 |
+| --- | --- | --- | --- |
+| 41 | time_adjust | 요청 time_adjust. 켜져 있다고 설명하지 말 것 | built 전 패널 |
+| 109 | facts.stage2, twin_experiments, inspect_pool, research | 있으면 그 숫자를 인용한다. 「이 패널에서는 Twin을 못 본다」고 하지 말고 | RecommendationCard, ModelSelectionCard, profile |
+| 165 | LIMITATIONS의 validation, cv_diagnostics, observation_unit, reason_code, requested_folds, completed_folds, eligible_n, evaluated_n, insufficient_sample 등 | mape가 없다고 표본 부족으로 추측하거나 학습 오차를 검증 오차로 바꾸지 않는다 | 모든 앱·패널 팩 |
+| 210 | previous_conditions | 수치를 최신 결과로 설명하지 않는다 | collective 팩 |

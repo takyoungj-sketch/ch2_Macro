@@ -1,7 +1,11 @@
 """AI-CTX-002: 예측 화면이 숨긴 금액은 근거에서 빼고, 요청에 있는 필드는 같은 정밀도로 남긴다."""
 
 from app.ai.dialogue import _render, _screen, number_policy
-from app.ai.knowledge.product import CH2_VALIDATION_METRICS, product_knowledge_pack
+from app.ai.knowledge.product import (
+    CH2_VALIDATION_METRICS,
+    PREDICTION_INTERVAL_LEVEL,
+    product_knowledge_pack,
+)
 from app.ai.schemas import AiContext
 
 
@@ -141,3 +145,11 @@ def test_validation_metric_definition_is_only_on_mape_panels():
         ("insight", "InsightReport"),
     ):
         assert marker not in product_knowledge_pack(app=app, panel=panel)
+
+
+def test_prediction_interval_level_has_no_raw_keys_or_answer_orders():
+    text = PREDICTION_INTERVAL_LEVEL
+    assert "interval_level" not in text
+    assert "response_scale" not in text
+    for token in ("말한다", "먼저", "그다음", "붙이지 않는다"):
+        assert token not in text
