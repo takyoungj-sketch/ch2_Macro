@@ -7,6 +7,13 @@ export const INTERVAL_LEVEL_CHOICES = [0.7, 0.8, 0.95] as const;
 
 export type IntervalLevelChoice = (typeof INTERVAL_LEVEL_CHOICES)[number];
 
+export function resolveIntervalLevel(
+  responseLevel: number | null | undefined,
+  selectedLevel: IntervalLevelChoice,
+): number {
+  return responseLevel ?? selectedLevel;
+}
+
 export function withIntervalLevel(
   body: RegressionPredictRequest,
   level: IntervalLevelChoice,
