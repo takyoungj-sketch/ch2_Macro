@@ -758,7 +758,7 @@ class InputDesignMap(BaseModel):
 
 class UnitAreaStatus(BaseModel):
     basis: Literal["land_area", "gross_area"]
-    status: Literal["ok", "missing", "non_positive", "non_finite"]
+    status: Literal["ok", "missing", "non_positive", "non_finite", "non_representable"]
     area_m2: Optional[float] = None
 
 

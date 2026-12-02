@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -32,7 +33,7 @@ def _value(result, basis, per, stat):
 
 
 def test_unit_price_example_and_sign_flags():
-    assert PYEONG_M2 == 400 / 121
+    assert PYEONG_M2 == Fraction(400, 121)
     result = build_unit_estimates(
         hidden=False, amounts=_amounts(), land_area=20.0, gross_area=None,
         nonpositive_estimate=False, negative_lower_bound=False,
@@ -205,6 +206,73 @@ def test_verified_signature_is_set_only_when_the_check_passes(monkeypatch):
 def test_one_decimal_uses_a_single_rounding_after_the_division():
     screen = 1000
     area = 20
-    raw = screen * (400 / 121) / area
-    assert math.floor(raw * 10 + 0.5) / 10 == 165.3
+    raw = Fraction(screen) * Fraction(400, 121) / area
+    assert math.floor(float(raw * 10 + Fraction(1, 2))) / 10 == 165.3
     assert screen / area == 50.0
+
+
+def _dict_value(result, basis, per, stat):
+    return next(item["value"] for item in result["values"] if item["basis"] == basis and item["per"] == per and item["stat"] == stat)
+
+
+def test_exact_half_tenths_round_toward_positive_on_both_units():
+    # 7/1.12 = 6.25 → 6.3. -7/1.12 = -6.25.
+    # floor(x*10+0.5)/10 이라 -62.5+0.5=-62, 결과는 -6.2이다.
+    # 21/1.12 = 18.75 → 18.8. -21/1.12 = -18.75 → -18.7. 35/1.12 = 31.25 → 31.3.
+    square = build_unit_estimates(
+        hidden=False,
+        amounts={"estimate": 7, "pi_lower": -7, "pi_upper": 21, "ci_lower": -21, "ci_upper": 35},
+        land_area=1.12, gross_area=None,
+        nonpositive_estimate=False, negative_lower_bound=True,
+    )
+    assert _dict_value(square, "land_area", "m2", "estimate") == 6.3
+    assert _dict_value(square, "land_area", "m2", "pi_lower") == -6.2
+    assert _dict_value(square, "land_area", "m2", "pi_upper") == 18.8
+    assert _dict_value(square, "land_area", "m2", "ci_lower") == -18.7
+    assert _dict_value(square, "land_area", "m2", "ci_upper") == 31.3
+
+    # 121*(400/121)/64 = 6.25 → 6.3. -121 → -6.2. 363 → 18.75 → 18.8. -363 → -18.7. 605 → 31.25 → 31.3.
+    pyeong = build_unit_estimates(
+        hidden=False,
+        amounts={"estimate": 121, "pi_lower": -121, "pi_upper": 363, "ci_lower": -363, "ci_upper": 605},
+        land_area=64, gross_area=None,
+        nonpositive_estimate=False, negative_lower_bound=True,
+    )
+    assert _dict_value(pyeong, "land_area", "pyeong", "estimate") == 6.3
+    assert _dict_value(pyeong, "land_area", "pyeong", "pi_lower") == -6.2
+    assert _dict_value(pyeong, "land_area", "pyeong", "pi_upper") == 18.8
+    assert _dict_value(pyeong, "land_area", "pyeong", "ci_lower") == -18.7
+    assert _dict_value(pyeong, "land_area", "pyeong", "ci_upper") == 31.3
+
+
+def test_unrepresentable_area_does_not_drop_the_other_area_or_raise():
+    huge = 87654321.49
+    result = build_unit_estimates(
+        hidden=False, amounts=_amounts(estimate=huge, pi_lower=huge, pi_upper=huge, ci_lower=huge, ci_upper=huge),
+        land_area=1e-300, gross_area=1e-309,
+        nonpositive_estimate=False, negative_lower_bound=False,
+    )
+    assert [item["status"] for item in result["areas"]] == ["non_representable", "non_representable"]
+    assert result["values"] == []
+    kept = build_unit_estimates(
+        hidden=False, amounts=_amounts(estimate=huge, pi_lower=huge, pi_upper=huge, ci_lower=huge, ci_upper=huge),
+        land_area=1e-300, gross_area=20,
+        nonpositive_estimate=False, negative_lower_bound=False,
+    )
+    assert kept["areas"][0]["status"] == "non_representable"
+    assert kept["areas"][1]["status"] == "ok"
+    assert _dict_value(kept, "gross_area", "m2", "estimate") == 4382716.1
+    assert all(item["basis"] == "gross_area" for item in kept["values"])
+
+
+def test_tiny_gross_area_keeps_the_prediction_response(monkeypatch):
+    _patch(monkeypatch, _frame())
+    out = eng.predict_regression(None, _request("linear", gross_area=1e-309, land_area=120.0))
+    assert math.isfinite(out.y_hat)
+    assert out.unit_estimates is not None
+    gross = next(item for item in out.unit_estimates.areas if item.basis == "gross_area")
+    land = next(item for item in out.unit_estimates.areas if item.basis == "land_area")
+    assert gross.status == "non_representable"
+    assert land.status == "ok"
+    assert all(item.basis != "gross_area" for item in out.unit_estimates.values)
+    assert any(item.basis == "land_area" for item in out.unit_estimates.values)
