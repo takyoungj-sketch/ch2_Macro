@@ -5,6 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
+import pytest
+from pydantic import ValidationError
 
 from app.collective.regional_regression import engine
 from app.collective.regional_regression.engine import (
@@ -32,6 +34,7 @@ from app.collective.regional_regression.engine import (
 )
 from app.collective.regional_regression.schemas import (
     RegionalRegressionPredictInputs,
+    RegionalRegressionPredictRequest,
     RegionalRegressionRunRequest,
     RegionalRegressionVariables,
 )
@@ -614,6 +617,40 @@ def test_price_intervals_pi_wider_than_mean_ci():
     )
     assert ci_lo is not None and ci_hi is not None and pi_lo is not None and pi_hi is not None
     assert pi_lo < ci_lo <= y_hat <= ci_hi < pi_hi
+
+
+def test_price_intervals_level_changes_only_ranges_and_request_rejects_other_levels():
+    rng = np.random.default_rng(1)
+    n = 40
+    hh = rng.uniform(80, 400, n)
+    age = rng.uniform(5, 30, n)
+    y = np.exp(6.5 + 0.0003 * hh - 0.01 * age + rng.normal(0, 0.08, n))
+    work = pd.DataFrame({"median": y, "households": hh, "building_age": age})
+    x = pd.DataFrame({"households": hh, "building_age": age})
+    fit = _fit_ols(work, x, model_type="log")
+    assert fit is not None
+    x1 = pd.DataFrame({"households": [200.0], "building_age": [0.0]})
+    x1c = sm.add_constant(x1, has_constant="add").reindex(columns=fit["x_cols"], fill_value=0)
+    outputs = [
+        _price_intervals(
+            fit["model"],
+            x1c,
+            model_type="log",
+            smear=float(fit["smear"]),
+            interval_level=level,
+        )
+        for level in (0.70, 0.80, 0.95)
+    ]
+    assert [out[0] for out in outputs] == pytest.approx([outputs[0][0]] * 3)
+    assert all(out[1] is not None and out[2] is not None for out in outputs)
+    widths = [out[2] - out[1] for out in outputs]
+    assert widths[0] < widths[1] < widths[2]
+    base = dict(addr1="서울특별시", addr2="강남구")
+    assert RegionalRegressionPredictRequest(**base).interval_level is None
+    assert "interval_level" not in RegionalRegressionRunRequest.model_fields
+    for bad in (0.50, 0.90, 1.0):
+        with pytest.raises(ValidationError):
+            RegionalRegressionPredictRequest(**base, interval_level=bad)
 
 
 def test_ri_leaf_matches_addr5_for_groups_and_extension():

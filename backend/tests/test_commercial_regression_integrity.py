@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 
 from app.collective.regression import engine as shared
 from app.collective.regression.presentation import interpret_coefficient
@@ -110,6 +111,30 @@ def test_prediction_uses_selected_half_year_and_reports_it():
     assert predictions[1]["y_hat"] - predictions[0]["y_hat"] == pytest.approx(coefficient, abs=0.11)
     assert [x["applied_contract_period"] for x in predictions] == periods
     assert meta.time_reference == "2024H1"
+
+
+def test_prediction_interval_level_changes_only_ranges_and_is_returned():
+    df, req = sample(), request()
+    inputs = CommercialRegressionPredictInputs(gross_area=85, building_age=10)
+    outputs = [
+        engine.predict_commercial_regression(
+            df,
+            CommercialRegressionPredictRequest(**req.model_dump(), interval_level=level),
+            inputs,
+            is_shop=True,
+        )
+        for level in (0.70, 0.80, 0.95)
+    ]
+    assert [out["interval_level"] for out in outputs] == [0.70, 0.80, 0.95]
+    assert [out["y_hat"] for out in outputs] == pytest.approx([outputs[0]["y_hat"]] * 3)
+    ci_widths = [out["ci_upper"] - out["ci_lower"] for out in outputs]
+    pi_widths = [out["pi_upper"] - out["pi_lower"] for out in outputs]
+    assert ci_widths[0] < ci_widths[1] < ci_widths[2]
+    assert pi_widths[0] < pi_widths[1] < pi_widths[2]
+    assert "interval_level" not in CommercialRegressionRequest.model_fields
+    for bad in (0.50, 0.90, 1.0):
+        with pytest.raises(ValidationError):
+            CommercialRegressionPredictRequest(**req.model_dump(), interval_level=bad)
 
 
 def test_prediction_requires_same_model_after_data_refresh():

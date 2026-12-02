@@ -57,6 +57,7 @@ class RegionalRegressionPredictInputs(BaseModel):
 class RegionalRegressionPredictRequest(RegionalRegressionRunRequest):
     expected_model_signature: Optional[str] = None
     inputs: RegionalRegressionPredictInputs = Field(default_factory=RegionalRegressionPredictInputs)
+    interval_level: Optional[Literal[0.70, 0.80, 0.95]] = None
 
 
 class FunnelReason(BaseModel):
@@ -202,5 +203,6 @@ class RegionalRegressionPredictResponse(BaseModel):
     ci_upper: Optional[float] = None
     pi_lower: Optional[float] = None
     pi_upper: Optional[float] = None
+    interval_level: float = 0.95
     warnings: list[str] = Field(default_factory=list)
     contributions: list[dict] = Field(default_factory=list)

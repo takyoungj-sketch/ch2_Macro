@@ -275,6 +275,7 @@ class CommercialRegressionPredictInputs(BaseModel):
 class CommercialRegressionPredictRequest(CommercialRegressionRequest):
     expected_model_signature: Optional[str] = None
     inputs: CommercialRegressionPredictInputs = Field(default_factory=CommercialRegressionPredictInputs)
+    interval_level: Optional[Literal[0.70, 0.80, 0.95]] = None
 
 
 class CommercialRegressionPredictResponse(BaseModel):
@@ -287,6 +288,7 @@ class CommercialRegressionPredictResponse(BaseModel):
     ci_lower: float
     ci_upper: float
     unit_price_hat: Optional[float] = None
+    interval_level: float = 0.95
     warnings: list[str] = Field(default_factory=list)
 
 
