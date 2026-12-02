@@ -181,6 +181,7 @@ export type RegionalRegressionPredictResponse = {
   ci_upper?: number | null;
   pi_lower?: number | null;
   pi_upper?: number | null;
+  interval_level: number;
   warnings: string[];
   contributions: Array<{
     name: string;
@@ -232,7 +233,11 @@ export async function runRegionalRegression(
 }
 
 export async function predictRegionalRegression(
-  body: RegionalRegressionRunRequest & { inputs: RegionalRegressionPredictInputs; expected_model_signature?: string },
+  body: RegionalRegressionRunRequest & {
+    inputs: RegionalRegressionPredictInputs;
+    expected_model_signature?: string;
+    interval_level?: 0.7 | 0.8 | 0.95 | null;
+  },
 ): Promise<RegionalRegressionPredictResponse> {
   const { data } = await api.post<RegionalRegressionPredictResponse>(
     "/analysis/regional-regression/predict",

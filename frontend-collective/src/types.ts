@@ -432,6 +432,7 @@ export interface CommercialRegressionPredictResponse {
   ci_lower: number;
   ci_upper: number;
   unit_price_hat?: number | null;
+  interval_level: number;
   warnings: string[];
 }
 
@@ -640,6 +641,7 @@ export interface CollectiveRegressionPredictResponse {
   ci_lower: number;
   ci_upper: number;
   unit_price_hat?: number | null;
+  interval_level: number;
   warnings: string[];
 }
 

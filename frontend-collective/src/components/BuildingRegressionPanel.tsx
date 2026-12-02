@@ -29,9 +29,11 @@ import { RESIDENTIAL_REGRESSION_HELP } from "../utils/residentialAnalysisHelp";
 import AnalysisHelpPanel from "./AnalysisHelpPanel";
 import RegressionSampleHint from "./RegressionSampleHint";
 import {
+  collectiveIntervalReading,
+  outsideIntervalPhrase,
   ESTIMATE_COPY,
+  LINEAR_INTERVAL_WARNING,
   StatisticalEstimateCaption,
-  StatisticalEstimateDisclaimer,
   StatisticalEstimateRangeRow,
   StatsGlossaryHelp,
 } from "@ch2/stats-glossary";
@@ -57,6 +59,9 @@ function fmtInt(v: number | null | undefined) {
   if (v == null) return "—";
   return Math.round(v).toLocaleString("ko-KR");
 }
+
+const INTERVAL_LEVELS = [0.7, 0.8, 0.95] as const;
+type IntervalLevel = (typeof INTERVAL_LEVELS)[number];
 
 type RegressionVars = {
   exclusive_area: boolean;
@@ -115,6 +120,10 @@ function PredictPanel({
   inputs,
   setInputs,
   onPredict,
+  intervalLevel,
+  onIntervalLevel,
+  individualOpen,
+  setIndividualOpen,
   pending,
   disabled,
   result,
@@ -128,7 +137,11 @@ function PredictPanel({
   useCohort: boolean;
   inputs: CollectiveRegressionPredictInputs;
   setInputs: React.Dispatch<React.SetStateAction<CollectiveRegressionPredictInputs>>;
-  onPredict: () => void;
+  onPredict: (level?: IntervalLevel) => void;
+  intervalLevel: IntervalLevel;
+  onIntervalLevel: (level: IntervalLevel) => void;
+  individualOpen: boolean;
+  setIndividualOpen: (open: boolean) => void;
   pending: boolean;
   disabled: boolean;
   result?: CollectiveRegressionPredictResponse;
@@ -156,6 +169,7 @@ function PredictPanel({
           building_key: null as string | null,
           is_reference: d === opts.dong_reference,
         }));
+  const appliedIntervalLevel = result?.interval_level ?? intervalLevel;
   return (
     <div className="rounded-lg border border-slate-200 dark:border-slate-600 bg-slate-50/50 dark:bg-slate-800/40 p-3 space-y-3">
       <p className="text-[11px] font-medium text-slate-700 dark:text-slate-200">조건별 추정 · 거래금액</p>
@@ -378,7 +392,7 @@ function PredictPanel({
           </option>)}
         </select>
       </label>}
-      <button type="button" className="btn btn-primary text-xs" disabled={pending || disabled} onClick={onPredict}>
+      <button type="button" className="btn btn-primary text-xs" disabled={pending || disabled} onClick={() => onPredict()}>
         {pending ? "계산 중…" : "추정값 계산"}
       </button>
 
@@ -387,10 +401,41 @@ function PredictPanel({
       {result && (
         <div className="rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-600 p-3 space-y-2">
           <div>
-            <span className="text-slate-500 dark:text-slate-400 text-[10px]">
-              {ESTIMATE_COPY.valueLabel}
-              {result.model_type ? ` · ${result.model_type === "log" ? "로그" : "선형"}` : ""}
-            </span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-slate-500 dark:text-slate-400 text-[10px]">
+                {ESTIMATE_COPY.valueLabel}
+                {result.model_type ? ` · ${result.model_type === "log" ? "로그" : "선형"}` : ""}
+              </span>
+              <div className="flex items-center gap-1" aria-label="범위 수준 선택">
+                <span className="text-[10px] text-slate-500 dark:text-slate-400">범위 수준</span>
+                {INTERVAL_LEVELS.map((level) => (
+                  <button
+                    key={level}
+                    type="button"
+                    className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                      intervalLevel === level
+                        ? "border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-200"
+                        : "border-slate-300 text-slate-600 dark:border-slate-600 dark:text-slate-300"
+                    }`}
+                    aria-pressed={intervalLevel === level}
+                    title={level === 0.8 ? "처음 선택은 80%입니다." : undefined}
+                    onClick={() => {
+                      onIntervalLevel(level);
+                      if (level !== appliedIntervalLevel) onPredict(level);
+                    }}
+                  >
+                    {Math.round(level * 100)}
+                  </button>
+                ))}
+                <span
+                  className="cursor-help text-[10px] text-slate-500 dark:text-slate-400"
+                  title="범위 수준을 바꿔도 추정값과 모형 정확도는 그대로이고, 범위의 폭만 달라집니다. 처음 선택은 80%입니다."
+                  aria-label="범위 수준 도움말"
+                >
+                  (?)
+                </span>
+              </div>
+            </div>
             <div className="text-lg font-bold text-slate-800 dark:text-slate-100">{fmtInt(result.y_hat)}만원</div>
             <StatisticalEstimateCaption compact />
             {result.applied_contract_period && <p className="text-[11px] text-slate-500 dark:text-slate-400">적용 거래시점: {result.applied_contract_period}</p>}
@@ -401,19 +446,35 @@ function PredictPanel({
             )}
           </div>
           <div className="text-[11px] space-y-1.5 text-slate-700 dark:text-slate-300">
-            <StatisticalEstimateRangeRow kind="mean" compact>
+            <StatisticalEstimateRangeRow kind="mean" level={appliedIntervalLevel} compact>
               {fmtInt(result.ci_lower)} ~ {fmtInt(result.ci_upper)}만원
             </StatisticalEstimateRangeRow>
-            <StatisticalEstimateRangeRow kind="individual" compact>
-              {fmtInt(result.pi_lower)} ~ {fmtInt(result.pi_upper)}만원
-            </StatisticalEstimateRangeRow>
+            <p className="text-[10px] text-slate-500 dark:text-slate-400">이 조건 거래들의 평균 가격 수준 범위입니다. 개별 거래가격 범위가 아닙니다.</p>
+            <details open={individualOpen} onToggle={(event) => setIndividualOpen(event.currentTarget.open)}>
+              <summary className="cursor-pointer text-slate-500 dark:text-slate-400">
+                개별 거래 예측범위 보기 (평균 범위보다 넓습니다)
+              </summary>
+              <div className="pt-1">
+                <StatisticalEstimateRangeRow kind="individual" level={appliedIntervalLevel} compact>
+                  {fmtInt(result.pi_lower)} ~ {fmtInt(result.pi_upper)}만원
+                </StatisticalEstimateRangeRow>
+                <p className="text-[10px] text-slate-500 dark:text-slate-400">{outsideIntervalPhrase(appliedIntervalLevel, "거래")}</p>
+              </div>
+            </details>
           </div>
+          {result.model_type === "linear" && <p className="text-[10px] text-amber-700 dark:text-amber-300">{LINEAR_INTERVAL_WARNING}</p>}
           {result.warnings.map((w) => (
             <p key={w} className="text-[10px] text-amber-700 dark:text-amber-300">
               {w}
             </p>
           ))}
-          <StatisticalEstimateDisclaimer compact />
+          <p className="text-[10px] text-slate-500 dark:text-slate-400">회귀모형의 통계적 참고값이며 감정평가액이 아닙니다.</p>
+          <details>
+            <summary className="cursor-pointer text-[10px] text-slate-500 dark:text-slate-400">범위를 읽는 법 · 상세 주의사항</summary>
+            <ul className="mt-1 list-disc space-y-1 pl-4 text-[10px] text-slate-500 dark:text-slate-400">
+              {collectiveIntervalReading("거래").map((item) => <li key={item}>{item}</li>)}
+            </ul>
+          </details>
         </div>
       )}
     </div>
@@ -467,6 +528,8 @@ export default function BuildingRegressionPanel({
   });
   const [floorMode, setFloorMode] = useState<FloorMode>(assetType === "rowhouse" ? "rowhouse" : "relative");
   const [predictInputs, setPredictInputs] = useState<CollectiveRegressionPredictInputs>({});
+  const [intervalLevel, setIntervalLevel] = useState<IntervalLevel>(0.8);
+  const [individualOpen, setIndividualOpen] = useState(false);
 
   const useCohort = (cohortKeys?.length ?? 0) > 1;
   const keys = useCohort ? cohortKeys! : [buildingKey];
@@ -512,7 +575,12 @@ export default function BuildingRegressionPanel({
 
   const regM = useMutation({ mutationFn: runRegression });
   const conditionsChanged = Boolean(regM.data && regM.data.requestSignature !== requestSignature);
-  const predictionSignature = contentSignature({ requestSignature, inputs: predictInputs, model: regM.data?.analysis?.model_signature });
+  const predictionSignature = contentSignature({
+    requestSignature,
+    inputs: predictInputs,
+    model: regM.data?.analysis?.model_signature,
+    intervalLevel,
+  });
 
   const cohortKeySig = keys.join("|");
   useEffect(() => {
@@ -561,14 +629,21 @@ export default function BuildingRegressionPanel({
   }, [canRun]);
 
   const predictM = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (requestedLevel?: IntervalLevel) => {
       if (conditionsChanged) throw new Error("분석 조건이 바뀌었습니다. 아래 결과는 이전 조건으로 계산했습니다.");
-      const signature = predictionSignature;
+      const level = requestedLevel ?? intervalLevel;
+      const signature = contentSignature({
+        requestSignature,
+        inputs: predictInputs,
+        model: regM.data?.analysis?.model_signature,
+        intervalLevel: level,
+      });
       const body = {
         ...regressionBody,
         expected_model_signature: regM.data?.analysis?.model_signature,
         model_type: regM.data?.model_type ?? modelType,
         inputs: predictInputs,
+        interval_level: level,
       };
       const data = await (useCohort
         ? predictCohortRegression({ building_keys: keys, ...body })
@@ -825,7 +900,11 @@ export default function BuildingRegressionPanel({
           useCohort={useCohort}
           inputs={predictInputs}
           setInputs={setPredictInputs}
-          onPredict={() => predictM.mutate()}
+          onPredict={(level) => predictM.mutate(level)}
+          intervalLevel={intervalLevel}
+          onIntervalLevel={setIntervalLevel}
+          individualOpen={individualOpen}
+          setIndividualOpen={setIndividualOpen}
           pending={predictM.isPending}
           disabled={conditionsChanged || regM.isPending}
           result={!conditionsChanged && !regM.isPending && predictM.data?.inputSignature === predictionSignature ? predictM.data : undefined}
