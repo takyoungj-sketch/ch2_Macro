@@ -20,6 +20,18 @@ export function extrapolationBadge(level: number): { label: string; className: s
   return { label: "극단 외삽", className: "text-red-800 dark:text-red-300 bg-red-100 dark:bg-red-950/60" };
 }
 
+export function basicExtrapolationBadge(
+  badge: { label: string; className: string } | null,
+): { label: string; className: string } | null {
+  if (!badge) return null;
+  const label = badge.label === "외삽 주의"
+    ? "학습 자료 범위 밖 입력"
+    : badge.label === "극단 외삽"
+      ? "학습 자료 범위를 크게 벗어난 입력"
+      : badge.label.replace(/외삽/g, "학습 자료 범위 밖");
+  return { ...badge, label };
+}
+
 export function inputBorderClass(level: number): string {
   if (level <= 1) return "";
   if (level === 2) return "border-amber-400 dark:border-amber-600";

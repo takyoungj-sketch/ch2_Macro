@@ -23,6 +23,7 @@ import { BUILT_PREDICTION_HELP } from "../utils/builtAnalysisHelp";
 import { DEFAULT_INTERVAL_LEVEL, INTERVAL_LEVEL_CHOICES, INTERVAL_LEVEL_SCOPE_NOTE, withIntervalLevel, type IntervalLevelChoice } from "../utils/intervalLevel";
 import {
   assessmentForName,
+  basicExtrapolationBadge,
   buildExtrapolationGuidance,
   extrapolationBadge,
   inputBorderClass,
@@ -197,6 +198,7 @@ export default function PredictPanel({
 
   const [inputs, setInputs] = useState<Record<string, string>>({});
   const [intervalLevel, setIntervalLevel] = useState<IntervalLevelChoice>(DEFAULT_INTERVAL_LEVEL);
+  const [individualRangeOpen, setIndividualRangeOpen] = useState(false);
   const autoOnce = useRef(false);
   const seenIntervalLevel = useRef(intervalLevel);
 
@@ -536,6 +538,7 @@ export default function PredictPanel({
       {currentPrediction && (() => {
         const level = currentPrediction.extrapolation_level ?? 0;
         const badge = extrapolationBadge(level);
+        const basicBadge = basicExtrapolationBadge(badge);
         const hidden = currentPrediction.y_hat_suppressed || shouldHidePrediction(level, currentPrediction.response_scale);
         const extrapGuidance = buildExtrapolationGuidance(
           currentPrediction.continuous_assessments,
@@ -546,8 +549,11 @@ export default function PredictPanel({
         );
         const shownLevel = currentPrediction.interval_level ?? intervalLevel;
         if (basicPresentation) return <BasicPredictionResult
-          result={currentPrediction} hidden={hidden} badge={badge} guidance={extrapGuidance} warnings={otherWarnings}
+          result={currentPrediction} hidden={hidden} badge={basicBadge} guidance={extrapGuidance} warnings={otherWarnings}
           intervalLevel={intervalLevel}
+          displayIntervalLevel={shownLevel}
+          individualRangeOpen={individualRangeOpen}
+          onIndividualRangeOpenChange={setIndividualRangeOpen}
           onIntervalLevelChange={setIntervalLevel}
           limited={Boolean(selected.analysis?.provision?.identification_limited || (selected.analysis?.design_rank != null && selected.analysis.design_rank < selected.analysis.coefficient_n))}
         />;

@@ -17,6 +17,7 @@ function load(file) {
 
 const copy = load(path.resolve(__dirname, "../../shared/stats-glossary/statisticalEstimateCopy.ts"));
 const level = load(path.resolve(__dirname, "../src/utils/intervalLevel.ts"));
+const extrapolation = load(path.resolve(__dirname, "../src/utils/extrapolationPolicy.ts"));
 
 test("라벨 기본값은 95이고 토지·집합이 쓰던 문구와 같다", () => {
   assert.equal(copy.meanRangeLabel(), "95% 평균 추정범위");
@@ -75,7 +76,7 @@ test("팝오버는 고른 수준만 말하고 정적 도움말은 세 수준을 
   assert.equal(note, "선택한 수준에 따라 다릅니다. 모형의 가정이 맞다면 70%는 10건 중 약 3건, 80%는 10건 중 약 2건, 95%는 20건 중 약 1건이 범위 밖일 수 있습니다.");
   assert.match(note, /모형의 가정이 맞다면/);
   const result = fs.readFileSync(path.resolve(__dirname, "../src/components/BasicPredictionResult.tsx"), "utf8");
-  assert.match(result, /termId="prediction_interval" level=\{intervalLevel\}/);
+  assert.match(result, /termId="prediction_interval" level=\{shownLevel\}/);
   assert.match(result, /개별 거래 예측범위 보기 \(평균 범위보다 넓습니다\)/);
   assert.match(result, /이 조건 거래들의 평균 가격 수준 범위입니다\. 개별 거래가격 범위가 아닙니다\./);
   assert.match(result, /범위를 읽는 법 · 상세 주의사항/);
@@ -90,6 +91,30 @@ test("팝오버는 고른 수준만 말하고 정적 도움말은 세 수준을 
   }
   const presentation = fs.readFileSync(path.resolve(__dirname, "../src/utils/builtHelpPresentation.ts"), "utf8");
   assert.doesNotMatch(presentation, /AVM|ŷ|Xβ|외삽/);
+});
+
+test("보완 v1은 응답 수준을 표시하고 개별 범위 펼침 상태를 유지하며 basic 배지에서 외삽을 숨긴다", () => {
+  assert.equal(
+    copy.meanRangeLabel(level.resolveIntervalLevel(0.8, 0.95)),
+    "80% 평균 추정범위",
+  );
+  assert.match(copy.outsideIntervalPhrase(level.resolveIntervalLevel(0.8, 0.95)), /10건 중 약 2건/);
+
+  const basicBadge = extrapolation.basicExtrapolationBadge(extrapolation.extrapolationBadge(2));
+  const extremeBadge = extrapolation.basicExtrapolationBadge(extrapolation.extrapolationBadge(4));
+  assert.equal(basicBadge.label, "학습 자료 범위 밖 입력");
+  assert.equal(extremeBadge.label, "학습 자료 범위를 크게 벗어난 입력");
+  assert.doesNotMatch(`${basicBadge.label} ${extremeBadge.label}`, /외삽/);
+
+  const result = fs.readFileSync(path.resolve(__dirname, "../src/components/BasicPredictionResult.tsx"), "utf8");
+  assert.match(result, /meanRangeLabel\(shownLevel\)/);
+  assert.match(result, /open=\{individualRangeOpen\}/);
+  assert.match(result, /onIndividualRangeOpenChange/);
+  const panel = fs.readFileSync(path.resolve(__dirname, "../src/components/PredictPanel.tsx"), "utf8");
+  assert.match(panel, /const \[individualRangeOpen, setIndividualRangeOpen\] = useState\(false\)/);
+  assert.match(panel, /displayIntervalLevel=\{shownLevel\}/);
+  assert.match(panel, /individualRangeOpen=\{individualRangeOpen\}/);
+  assert.match(panel, /onIndividualRangeOpenChange=\{setIndividualRangeOpen\}/);
 });
 
 test("예측 문맥은 고른 수준과 화면과 같은 만원 정수를 넘긴다", () => {
