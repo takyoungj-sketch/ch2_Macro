@@ -17,7 +17,9 @@ export {
   meanRangeLabel,
   outsideIntervalPhrase,
   predictionIntervalHelp,
+  collectiveIntervalReading,
   type EstimateRangeSubject,
+  type IntervalObservationUnit,
 } from "./statisticalEstimateCopy";
 export {
   StatisticalEstimateCaption,
