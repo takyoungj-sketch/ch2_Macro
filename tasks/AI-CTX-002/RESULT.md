@@ -205,3 +205,43 @@ CH2 검증 지표:
 | 109 | facts.stage2, twin_experiments, inspect_pool, research | 있으면 그 숫자를 인용한다. 「이 패널에서는 Twin을 못 본다」고 하지 말고 | RecommendationCard, ModelSelectionCard, profile |
 | 165 | LIMITATIONS의 validation, cv_diagnostics, observation_unit, reason_code, requested_folds, completed_folds, eligible_n, evaluated_n, insufficient_sample 등 | mape가 없다고 표본 부족으로 추측하거나 학습 오차를 검증 오차로 바꾸지 않는다 | 모든 앱·패널 팩 |
 | 210 | previous_conditions | 수치를 최신 결과로 설명하지 않는다 | collective 팩 |
+
+## 보완2 v1
+
+기준: 보완2 v1. 이 절은 보완2 커밋에 함께 있다. push, merge, 배포는 하지 않았다. 공용 저장소 ingest·rebase·push도 하지 않았다. origin/main의 IMP-UI-001은 이 브랜치에 병합하지 않았다. `git diff --stat origin/main...`의 이 브랜치 변경에는 `frontend*/`, `shared/`, `backend/app/built/`가 없다.
+
+### R1. 설명 경로의 숨김
+
+채팅과 설명이 `prediction_amounts_hidden` 하나를 쓴다. 숨김이면 번들의 추정값·PI·CI 다섯 값을 비우고, 서사와 요약에는 `화면 표시: 추정금액 숨김, 사유: 외삽 수준 N`만 남긴다. LLM 합성에 넘어가는 번들과, 설명 후 숫자 대조에 쓰는 화면 스냅샷도 같은 함수로 그 다섯 값을 뺀다. 시험은 LLM을 쓰지 않는 `handle_explain`과, 호출을 가로챈 LLM 분기 둘 다에서 금액 토큰이 0개다.
+
+### R2. 부호 판정
+
+`nonpositive_estimate` 또는 `negative_lower_bound`가 있으면 그 불리언을 따른다. 둘 다 없는 구형 문맥만 반올림 전 원값으로 본다. 0.49만원과 음수 하한은 서버 플래그가 있을 때와 없을 때 모두 「구간 하한이 0 미만이다」이고, 「단정해 말하지 말고」는 붙지 않는다.
+
+### R3. 범위 수준 문장
+
+바꾸기 전:
+
+```
+예측 화면의 범위 수준은 근거 항목 '범위 수준 N%'에 있다. N은 70·80·95 중 하나다. 그 항목이 없으면 수준 숫자는 근거에 없다. 범위의 금액은 근거에 있는 값이다. 없는 값을 95로 채우지 않는다
+```
+
+바꾼 뒤:
+
+```
+예측 화면의 범위 수준은 근거 항목 '범위 수준 N%'에 있다. N은 70·80·95 중 하나다. 그 항목이 없으면 수준 숫자는 근거에 없다. 범위의 금액은 근거에 있는 값이다
+```
+
+빈 수준을 95로 등록하지 않는 동작 시험은 그대로다. 금칙어 시험은 「채우지 않는다」와 `(채우|말하|붙이|안내하|제시하)지 않는다`를 잡는다.
+
+### 시험과 해시
+
+`test_ai_ctx_002_prediction_evidence.py`, `test_built_interval_narrative.py`, `test_built_p1_audit_fixes.py`, `test_ai_gateway.py`, `test_ai_planner.py`, `test_land_ai_dialogue.py`: 210 passed, 5 skipped.
+
+팩 해시에서 PredictionCard만 바뀌었다. 이전 `40def89976955df4dd67a9a26c6021f1b9f12e02bd0a5a57e8972dee87df30fa`, 이후 `b35a5d594d6ca7297f902bf284e63dadd2e09d2a56badb2c87cdf9a74163b8a6`. 나머지 측정 패널은 보완 v1 이후와 같다. 방법론 excerpt의 「반응 척도: 선형」도 PredictionCard에만 있다.
+
+### 비교와 503
+
+`tasks/AI-CTX-002/COMPARE.md`의 「보완2」절. 모델 gpt-6.1-terra, effort low. S1, 질문 7, 로그 「범위가 너무 넓은데?」를 각 1회 호출했다. 합 3회. 503은 0회이고 재시도는 없다. 시각은 2026-12-02T23:28:50+09:00, 23:28:57+09:00, 23:29:07+09:00. 셋 다 validation pass다.
+
+이전 결과 재생, 0.80000001 허용 오차, 부록의 다른 지시문은 이번에도 고치지 않았다.

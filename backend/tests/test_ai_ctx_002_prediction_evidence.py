@@ -1,12 +1,14 @@
 """AI-CTX-002: 예측 화면이 숨긴 금액은 근거에서 빼고, 요청에 있는 필드는 같은 정밀도로 남긴다."""
 
+import re
+
 from app.ai.dialogue import _render, _screen, number_policy
 from app.ai.knowledge.product import (
     CH2_VALIDATION_METRICS,
     PREDICTION_INTERVAL_LEVEL,
     product_knowledge_pack,
 )
-from app.ai.schemas import AiContext
+from app.ai.schemas import AiContext, AiExplainRequest
 
 
 def _card(**facts):
@@ -147,9 +149,93 @@ def test_validation_metric_definition_is_only_on_mape_panels():
         assert marker not in product_knowledge_pack(app=app, panel=panel)
 
 
+def test_sign_note_uses_server_flags_before_the_rounded_value():
+    flagged = _card(
+        y_hat=0.49,
+        pi_lower=-1.2,
+        pi_upper=3.4,
+        ci_lower=-0.8,
+        ci_upper=2.1,
+        nonpositive_estimate=False,
+        negative_lower_bound=True,
+    )
+    notes = "\n".join(flagged.notes)
+    assert "구간 하한이 0 미만이다" in notes
+    assert "단정해 말하지 말고" not in notes
+    legacy = _card(y_hat=0.49, pi_lower=-1.2, pi_upper=3.4, ci_lower=-0.8, ci_upper=2.1)
+    legacy_notes = "\n".join(legacy.notes)
+    assert "구간 하한이 0 미만이다" in legacy_notes
+    assert "단정해 말하지 말고" not in legacy_notes
+
+
+def _hidden_context():
+    return AiContext(
+        app="built",
+        panel="PredictionCard",
+        purpose="prediction",
+        scope={"region_label": "대소읍", "asset_type": "commercial"},
+        facts={
+            "y_hat": 70625.4,
+            "pi_lower": 38645.2,
+            "pi_upper": 102605.6,
+            "ci_lower": 61640.1,
+            "ci_upper": 79610.6,
+            "n": 50,
+            "y_hat_suppressed": True,
+            "extrapolation_level": 4,
+            "response_scale": "log",
+            "interval_level": 0.8,
+            "scope_label": "대소읍",
+        },
+    )
+
+
+_HIDDEN_AMOUNT_TOKENS = ("70625", "38645", "102605", "102606", "61640", "79610", "79611")
+
+
+def test_explain_without_llm_omits_hidden_amounts(monkeypatch):
+    monkeypatch.setattr("app.ai.synthesis.llm_configured", lambda: False)
+    monkeypatch.setattr("app.ai.orchestrator.polish_enabled", lambda: False)
+    from app.ai.orchestrator import handle_explain
+
+    response = handle_explain(AiExplainRequest(
+        message="지금 예측 결과를 해석해 주세요.",
+        context=_hidden_context(),
+    ))
+    assert response.llm_used is False
+    assert "화면 표시: 추정금액 숨김, 사유: 외삽 수준 4" in response.answer
+    for token in _HIDDEN_AMOUNT_TOKENS:
+        assert token not in response.answer
+
+
+def test_explain_with_llm_omits_hidden_amounts(monkeypatch):
+    captured: dict[str, str] = {}
+
+    def fake_chat(*, user, **kwargs):
+        captured["user"] = user
+        return "화면 표시: 추정금액 숨김, 사유: 외삽 수준 4"
+
+    monkeypatch.setattr("app.ai.synthesis.llm_configured", lambda: True)
+    monkeypatch.setattr("app.ai.llm.llm_configured", lambda: True)
+    monkeypatch.setattr("app.ai.llm._openai_chat", fake_chat)
+    monkeypatch.setattr("app.ai.orchestrator.polish_enabled", lambda: False)
+    from app.ai.orchestrator import handle_explain
+
+    response = handle_explain(AiExplainRequest(
+        message="지금 예측 결과를 해석해 주세요.",
+        context=_hidden_context(),
+    ))
+    assert response.llm_used is True
+    assert "화면 표시: 추정금액 숨김, 사유: 외삽 수준 4" in response.answer
+    for token in _HIDDEN_AMOUNT_TOKENS:
+        assert token not in captured["user"]
+        assert token not in response.answer
+
+
 def test_prediction_interval_level_has_no_raw_keys_or_answer_orders():
     text = PREDICTION_INTERVAL_LEVEL
     assert "interval_level" not in text
     assert "response_scale" not in text
-    for token in ("말한다", "먼저", "그다음", "붙이지 않는다"):
+    for token in ("말한다", "먼저", "그다음", "붙이지 않는다", "채우지 않는다"):
         assert token not in text
+    assert re.search(r"(채우|말하|붙이|안내하|제시하)지 않는다", text) is None

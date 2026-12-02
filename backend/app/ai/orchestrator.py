@@ -558,7 +558,7 @@ def _has_facts_narrative(bundle: AiDiagnosticPack) -> bool:
     if bid == "trend_diagnostic":
         return bool(d.get("points"))
     if bid == "prediction_explain":
-        return d.get("y_hat") is not None
+        return d.get("y_hat") is not None or bool(d.get("amount_hide_note"))
     if bid == "recommend_diagnostic":
         return isinstance(d.get("stage1"), dict)
     if bid == "list_overview":

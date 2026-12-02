@@ -261,13 +261,18 @@ def build_prediction_diagnostic(context: AiContext) -> AiDiagnosticPack:
         or "선택 scope"
     )
     diag = prediction_diagnostics_from_facts(facts, scope_label=str(scope_label))
-    summary = [
-        f"scope={scope_label}",
-        f"추정={_fmt_num(diag.get('y_hat'), 0)}만원",
-    ]
+    summary = [f"scope={scope_label}"]
+    if diag.get("amount_hide_note"):
+        summary.append(str(diag["amount_hide_note"]))
+    else:
+        summary.append(f"추정={_fmt_num(diag.get('y_hat'), 0)}만원")
     if diag.get("n") is not None:
         summary.append(f"회귀 n={diag['n']}")
-    if diag.get("pi_lower") is not None and diag.get("pi_upper") is not None:
+    if (
+        not diag.get("amount_hide_note")
+        and diag.get("pi_lower") is not None
+        and diag.get("pi_upper") is not None
+    ):
         summary.append(
             f"PI={_fmt_num(diag['pi_lower'], 0)}~{_fmt_num(diag['pi_upper'], 0)}"
         )
