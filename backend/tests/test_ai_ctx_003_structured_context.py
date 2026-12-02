@@ -4,12 +4,13 @@ import hashlib
 import json
 import re
 
-from app.ai.dialogue import _render, _screen, number_policy
+from app.ai.dialogue import _render, _screen, _sources, number_policy, suppress_rejected_prediction_history
 from app.ai.knowledge.product import UNIT_PRICE_DEFINITION, product_knowledge_pack
 from app.ai.open_mode import soft_facts_snapshot
 from app.ai.prediction_narrative import prediction_diagnostics_from_facts
 from app.ai.schemas import AiContext, AiDiagnosticPack
-from app.ai.structured_context import select_coefficients
+from app.ai.structured_context import CONTINUOUS_INPUTS, normalize_prediction, select_coefficients
+from app.built.regression.engine import CONTINUOUS_VARS
 
 
 def _bundle(**overrides):
@@ -204,3 +205,116 @@ def test_prompt_lengths_for_coefficient_caps():
         sizes[count] = {"flat": prompt(base), "bundle": prompt({"structured": bundle, **base})}
     assert sizes[120]["bundle"] - sizes[40]["bundle"] < 400
     assert sizes[40]["bundle"] > sizes[12]["bundle"]
+
+
+def _snapshot(facts):
+    context = AiContext(app="built", panel="PredictionCard", scope={"region_label": "대소읍"}, facts=facts)
+    pack = AiDiagnosticPack(bundle_id="prediction_explain", panel="PredictionCard", app="built", summary_lines=[], diagnostics={}, limitations=[])
+    return soft_facts_snapshot(pack, scope_label="대소읍", context=context)
+
+
+def test_mixed_formats_use_one_public_view():
+    mismatched = _bundle()
+    mismatched["estimate"]["verified_model_signature"] = "fit-b"
+    facts = {
+        "structured": mismatched,
+        "y_hat": 1000, "pi_lower": 800, "pi_upper": 1200, "ci_lower": 900, "ci_upper": 1100,
+        "prediction": {"y_hat": 9999, "unit_estimates": {"values": [{"value": 50, "debug_token": "secret"}]}},
+    }
+    evidence = _card(None, **facts)
+    joined = "\n".join(evidence.facts)
+    assert "모형 추정값 1000만원" in joined
+    assert "9999" not in joined
+    assert "환산단가" not in joined
+    diagnostics = prediction_diagnostics_from_facts(facts, scope_label="대소읍")
+    assert diagnostics["y_hat"] == 1000
+    assert "unit_estimates" not in diagnostics
+    snapshot = _snapshot(facts)
+    assert snapshot["prediction"]["y_hat"] == 1000
+    assert "unit_estimates" not in snapshot
+    hidden = dict(facts)
+    hidden["prediction"] = {"y_hat": 9999, "y_hat_suppressed": True, "unit_estimates": facts["prediction"]["unit_estimates"]}
+    for path in (
+        "\n".join(_card(None, **hidden).facts),
+        str(prediction_diagnostics_from_facts(hidden, scope_label="대소읍")),
+        str(_snapshot(hidden)),
+    ):
+        assert "1000" not in path
+        assert "9999" not in path
+        assert "secret" not in path
+
+
+def test_allowlist_drops_unknown_names_kinds_and_debug_fields():
+    bundle = _bundle(applicability=[
+        {"name": "secret_price", "label": "추정금액", "value": 777, "min": 1, "max": 2},
+        {"name": "gross_area", "label": "연면적", "value": 180, "min": 40, "max": 800, "level": 0, "inside": True},
+        {"name": "building_age", "label": "연식", "value": 12, "min": 0, "max": 40},
+        {"name": "assessed_land_price", "label": "개별공시지가", "value": 500000, "min": 1000, "max": 900000},
+    ])
+    bundle["design"]["categories"].append({"kind": "money_debug", "reference": "12345만원", "entered": False})
+    bundle["unit_estimates"]["values"][0]["debug_token"] = "secret-debug"
+    evidence = _card(bundle)
+    joined = "\n".join(evidence.facts + evidence.notes)
+    assert "777" not in joined and "12345" not in joined and "secret" not in joined
+    assert "연면적 입력값 180㎡" in joined
+    assert "연식 입력값 12년" in joined
+    assert "개별공시지가 입력값 500000원/㎡" in joined
+    view = normalize_prediction({"structured": bundle})
+    assert "debug_token" not in json.dumps(view.unit_estimates, ensure_ascii=False)
+    diagnostics = prediction_diagnostics_from_facts({"structured": bundle}, scope_label="대소읍")
+    assert "secret-debug" not in json.dumps(diagnostics, ensure_ascii=False)
+    assert CONTINUOUS_INPUTS == CONTINUOUS_VARS
+
+
+def test_rejected_bundle_does_not_import_other_fit_metrics():
+    rejected = _bundle()
+    rejected["model"]["signature"] = ""
+    other = _bundle()
+    current = _screen(AiContext(
+        app="built", panel="PredictionCard", scope={"region_label": "대소읍"},
+        facts={"structured": rejected, "y_hat": 1000, "base_screen": {
+            "panel": "PredictionCard", "scope": {"region_label": "대소읍"}, "facts": {"structured": other},
+        }},
+    ))
+    previous = _screen(AiContext(app="built", panel="PredictionCard", scope={"region_label": "대소읍"}, facts={"structured": other}))
+    original = list(previous.facts)
+    quiet = suppress_rejected_prediction_history(current, previous, "이 추정 알려줘")
+    sources = _sources("이 추정 알려줘", current, quiet)
+    combined = "\n".join(sources["base"].facts + sources["previous"].facts)
+    assert "24.05" not in combined
+    assert previous.facts == original
+    asked = suppress_rejected_prediction_history(current, previous, "아까 분석의 확인 오차는?")
+    assert "확인 CV-MAPE 24.05%" in "\n".join(asked.facts)
+    other_panel = _screen(AiContext(app="built", panel="RegressionCard", scope={"region_label": "대소읍"}, facts={}))
+    other_panel.facts = ["확인 CV-MAPE 24.05%"]
+    current.base = other_panel
+    suppress_rejected_prediction_history(current, None, "이 추정 알려줘")
+    assert current.base.facts == ["확인 CV-MAPE 24.05%"]
+
+
+def test_bad_bundle_types_do_not_break_the_response():
+    bundle = _bundle()
+    bundle["model"]["response_scale"] = ["log"]
+    bundle["applicability"] = "연면적"
+    bundle["coefficients"] = 12
+    bundle["design"] = {"categories": "zone_type", "continuous_columns": {"column": "gross_area"}}
+    bundle["validation"] = ["24.05"]
+    bundle["unit_estimates"] = {"values": "50"}
+    evidence = _card(bundle)
+    assert evidence.facts
+    normalize_prediction({"structured": {"model": "fit-a", "estimate": None, "inputs": {"name": "y_hat"}}})
+    normalize_prediction(None)
+
+
+def test_evaluation_years_are_registered_only_when_present():
+    missing = _card(_bundle())
+    assert "평가 연도" not in "\n".join(missing.facts)
+    bundle = _bundle()
+    bundle["validation"]["search"]["requested_years"] = [2021, 2022, 2023]
+    bundle["validation"]["search"]["completed_years"] = [2022, 2023]
+    bundle["validation"]["confirm"]["requested_years"] = None
+    joined = "\n".join(_card(bundle).facts)
+    assert "탐색 요청 평가 연도 2021년" in joined
+    assert "탐색 완료 평가 연도 2023년" in joined
+    assert "확인 요청 평가 연도" not in joined
+

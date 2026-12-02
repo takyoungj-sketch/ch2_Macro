@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass, field
 from typing import Any
 
 SCALE_LABELS = {
@@ -25,6 +26,17 @@ _FORBIDDEN_INPUTS = frozenset({
     "y_hat", "pi_lower", "pi_upper", "ci_lower", "ci_upper", "price",
     "unit_price", "unit_estimates", "estimate", "dependent",
 })
+# engine.CONTINUOUS_VARS 와 같은 연속 설명변수. 여기 없는 이름은 적용 범위에 넣지 않는다.
+CONTINUOUS_INPUTS = frozenset({
+    "gross_area", "land_area", "building_age", "region_population",
+    "region_land_p50", "region_apt_p50", "region_apt_n", "region_comm_p50",
+    "region_comm_n", "assessed_land_price",
+})
+INPUT_UNITS = {
+    "gross_area": "㎡", "land_area": "㎡", "building_age": "년",
+    "assessed_land_price": "원/㎡",
+}
+_AREA_STATUS = frozenset({"ok", "missing", "non_positive", "non_finite", "non_representable"})
 _KIND_KO = {
     "zone_type": "용도지역",
     "building_use": "건축물용도",
@@ -88,6 +100,111 @@ def accepted_bundle(facts: dict | None) -> dict | None:
     return bundle
 
 
+def _dict(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _items(value: Any) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _known_scale(value: Any) -> str | None:
+    return value if isinstance(value, str) and value in SCALE_LABELS else None
+
+
+def _member(value: Any, allowed: frozenset | dict) -> bool:
+    return isinstance(value, str) and value in allowed
+
+
+@dataclass
+class PredictionView:
+    """복합 예측 문맥을 한 번 정규화한 공개 결과."""
+
+    hidden: bool = False
+    hide_note: str | None = None
+    amounts: dict[str, float] = field(default_factory=dict)
+    interval_level: Any = None
+    unit_estimates: dict | None = None
+    bundle: dict | None = None
+    rejected_bundle: bool = False
+    source: str = "none"
+    n: Any = None
+    regression_n: Any = None
+    adj_r_squared: Any = None
+    warnings: list = field(default_factory=list)
+    response_scale: Any = None
+    extrapolation_level: Any = None
+    duan_factor: Any = None
+    admin_level: Any = None
+
+
+def _amount_map(raw: dict) -> dict[str, float]:
+    amounts: dict[str, float] = {}
+    for key, _label in _AMOUNT_KEYS:
+        number = _number(raw.get(key))
+        if number is not None:
+            amounts[key] = number
+    return amounts
+
+
+def _has_amount(raw: dict) -> bool:
+    return any(_number(raw.get(key)) is not None for key, _label in _AMOUNT_KEYS)
+
+
+def normalize_prediction(facts: dict | None) -> PredictionView:
+    """facts 전체에서 공개 금액·단가·묶음·숨김을 한 번만 고른다.
+
+    우선순위는 유효 묶음, 평면, 중첩이다. 어느 표현이든 숨김 신호가 있으면 금액과 단가는 없다.
+    묶음이 거부되면 단가는 평면·중첩 어디에서도 가져오지 않는다.
+    """
+    from app.ai.prediction_narrative import prediction_amounts_hidden, prediction_hide_note
+
+    raw = facts if isinstance(facts, dict) else {}
+    bundle = structured_bundle(raw)
+    accepted = accepted_bundle(raw)
+    nested = raw.get("prediction") if isinstance(raw.get("prediction"), dict) else None
+    estimate = _dict(bundle.get("estimate")) if bundle else {}
+    signals = [item for item in (estimate, raw, nested) if item and prediction_amounts_hidden(item)]
+    hidden = bool(signals)
+    note = next((prediction_hide_note(item) for item in signals if prediction_hide_note(item)), None)
+    view = PredictionView(hidden=hidden, hide_note=note, rejected_bundle=bundle is not None and accepted is None)
+    if accepted is not None:
+        sample = _dict(accepted.get("sample"))
+        fit = _dict(accepted.get("fit"))
+        view.source = "bundle"
+        view.bundle = accepted
+        view.amounts = {} if hidden else _amount_map(estimate)
+        view.unit_estimates = None if hidden else _public_units(accepted.get("unit_estimates"))
+        view.interval_level = _number(estimate.get("interval_level"))
+        view.n = _whole(sample.get("n"))
+        view.adj_r_squared = _number(fit.get("adj_r_squared"))
+        view.response_scale = _known_scale(estimate.get("response_scale")) or _known_scale(_dict(accepted.get("model")).get("response_scale"))
+        view.extrapolation_level = _whole(estimate.get("extrapolation_level"))
+        view.duan_factor = _number(estimate.get("duan_factor"))
+        view.warnings = estimate.get("warnings") if isinstance(estimate.get("warnings"), list) else []
+        return view
+    if _has_amount(raw):
+        origin = raw
+        view.source = "flat"
+    elif nested is not None:
+        origin = nested
+        view.source = "nested"
+    else:
+        origin = raw
+        view.source = "none"
+    view.amounts = {} if hidden else _amount_map(origin)
+    view.interval_level = origin.get("interval_level")
+    view.n = origin.get("n")
+    view.regression_n = origin.get("regression_n")
+    view.adj_r_squared = origin.get("adj_r_squared")
+    view.warnings = origin.get("warnings") if isinstance(origin.get("warnings"), list) else []
+    view.response_scale = origin.get("response_scale") if isinstance(origin.get("response_scale"), str) else None
+    view.extrapolation_level = origin.get("extrapolation_level")
+    view.duan_factor = origin.get("duan_factor")
+    view.admin_level = origin.get("admin_level")
+    return view
+
+
 def _hidden(estimate: dict) -> bool:
     from app.ai.prediction_narrative import prediction_amounts_hidden
 
@@ -107,7 +224,7 @@ def display_facts(bundle: dict) -> dict:
     fit = bundle.get("fit") if isinstance(bundle.get("fit"), dict) else {}
     hidden = _hidden(estimate)
     view: dict[str, Any] = {
-        "response_scale": estimate.get("response_scale") if estimate.get("response_scale") in SCALE_LABELS else None,
+        "response_scale": _known_scale(estimate.get("response_scale")),
         "extrapolation_level": _whole(estimate.get("extrapolation_level")),
         "y_hat_suppressed": estimate.get("y_hat_suppressed") is True,
         "interval_level": _number(estimate.get("interval_level")),
@@ -130,15 +247,28 @@ def display_facts(bundle: dict) -> dict:
 def _public_units(raw: Any) -> dict | None:
     if not isinstance(raw, dict):
         return None
-    areas = [row for row in raw.get("areas") or [] if isinstance(row, dict) and row.get("basis") in _BASIS_KO]
-    ok = {row.get("basis") for row in areas if row.get("status") == "ok"}
-    values = [
-        row for row in raw.get("values") or []
-        if isinstance(row, dict) and row.get("basis") in ok and row.get("per") in _PER_KO and row.get("stat") in _STAT_KO
-        and _number(row.get("value")) is not None
-    ]
-    return {"areas": areas, "values": values, "nonpositive_estimate": raw.get("nonpositive_estimate") is True,
-            "negative_lower_bound": raw.get("negative_lower_bound") is True}
+    areas = []
+    for row in _items(raw.get("areas")):
+        if not isinstance(row, dict) or not _member(row.get("basis"), _BASIS_KO) or not _member(row.get("status"), _AREA_STATUS):
+            continue
+        areas.append({"basis": row["basis"], "status": row["status"], "area_m2": _number(row.get("area_m2"))})
+    ok = {row["basis"] for row in areas if row["status"] == "ok"}
+    values = []
+    for row in _items(raw.get("values")):
+        if not isinstance(row, dict):
+            continue
+        basis, per, stat = row.get("basis"), row.get("per"), row.get("stat")
+        value = _number(row.get("value"))
+        if basis not in ok or not _member(per, _PER_KO) or not _member(stat, _STAT_KO) or value is None:
+            continue
+        values.append({
+            "basis": basis, "per": per, "stat": stat, "value": value,
+            "unit": row.get("unit") if isinstance(row.get("unit"), str) else "",
+            "area_m2": _number(row.get("area_m2")),
+        })
+    if not areas and not values:
+        return None
+    return {"areas": areas, "values": values}
 
 
 def format_coefficient(value: float) -> str:
@@ -162,23 +292,30 @@ def format_statistic(value: float, digits: int = 2) -> str:
 
 
 def select_coefficients(rows: list[dict], design: dict, limit: int = COEFFICIENT_LIMIT) -> tuple[list[dict], int]:
-    continuous = {
-        item.get("column") for item in design.get("continuous_columns") or []
-        if isinstance(item, dict) and item.get("input_name") not in _FORBIDDEN_INPUTS
-    }
-    selected = {
-        item.get("column") for item in design.get("categories") or []
-        if isinstance(item, dict) and item.get("coefficient_row") is True and item.get("column")
-    }
+    design = design if isinstance(design, dict) else {}
+    rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    continuous = set()
+    for item in _items(design.get("continuous_columns")):
+        if not isinstance(item, dict) or not isinstance(item.get("column"), str):
+            continue
+        if _member(item.get("input_name"), _FORBIDDEN_INPUTS):
+            continue
+        continuous.add(item["column"])
+    selected = set()
+    for item in _items(design.get("categories")):
+        if not isinstance(item, dict) or not _member(item.get("kind"), _KIND_KO):
+            continue
+        if item.get("coefficient_row") is True and isinstance(item.get("column"), str):
+            selected.add(item["column"])
     intercept = design.get("intercept") if isinstance(design.get("intercept"), str) else "const"
 
     def priority(row: dict) -> int:
         name = row.get("name")
         if name == intercept or name == "const":
             return 0
-        if name in continuous:
+        if isinstance(name, str) and name in continuous:
             return 1
-        if name in selected:
+        if isinstance(name, str) and name in selected:
             return 2
         if row.get("identifiable") is False:
             return 3
@@ -189,12 +326,12 @@ def select_coefficients(rows: list[dict], design: dict, limit: int = COEFFICIENT
     return kept, len(rows) - len(kept)
 
 
-def register_prediction_bundle(result: Any, bundle: dict) -> None:
+def register_prediction_bundle(result: Any, bundle: dict, *, hidden: bool | None = None, hide_note: str | None = None) -> None:
     """서명이 맞는 묶음만 호출한다. 근거에는 화면 라벨과 사실만 넣는다."""
-    model = bundle.get("model") if isinstance(bundle.get("model"), dict) else {}
-    estimate = bundle.get("estimate") if isinstance(bundle.get("estimate"), dict) else {}
-    scale = model.get("response_scale") if model.get("response_scale") in SCALE_LABELS else estimate.get("response_scale")
-    if scale in SCALE_LABELS:
+    model = _dict(bundle.get("model"))
+    estimate = _dict(bundle.get("estimate"))
+    scale = _known_scale(model.get("response_scale")) or _known_scale(estimate.get("response_scale"))
+    if scale is not None:
         result.notes.append(f"반응 척도: {SCALE_LABELS[scale]}")
     dependent = _text(model.get("dependent"))
     if dependent:
@@ -205,17 +342,26 @@ def register_prediction_bundle(result: Any, bundle: dict) -> None:
         if text:
             result.notes.append(f"변수 변환: {text[:200]}")
     result.notes.append("개별공시지가는 반응 척도와 관계없이 로그다.")
-    _sample(result, bundle.get("sample") if isinstance(bundle.get("sample"), dict) else {})
-    _fit(result, bundle.get("fit") if isinstance(bundle.get("fit"), dict) else {})
-    _validation(result, bundle.get("validation") if isinstance(bundle.get("validation"), dict) else {})
-    _applicability(result, bundle.get("applicability") if isinstance(bundle.get("applicability"), list) else bundle.get("inputs"))
-    design = bundle.get("design") if isinstance(bundle.get("design"), dict) else {}
+    _sample(result, _dict(bundle.get("sample")))
+    _fit(result, _dict(bundle.get("fit")))
+    _validation(result, _dict(bundle.get("validation")))
+    ranges = bundle.get("applicability") if isinstance(bundle.get("applicability"), list) else bundle.get("inputs")
+    _applicability(result, ranges)
+    design = _dict(bundle.get("design"))
     _references(result, design)
     _coefficients(result, bundle.get("coefficients"), design)
-    _diagnostics(result, bundle.get("diagnostics") if isinstance(bundle.get("diagnostics"), dict) else {})
+    _diagnostics(result, _dict(bundle.get("diagnostics")))
+    forced_hidden = _hidden(estimate) if hidden is None else hidden
+    if forced_hidden:
+        from app.ai.prediction_narrative import interval_percent
+
+        result.notes.append(hide_note or _hide_note(estimate) or "화면 표시: 추정금액 숨김")
+        percent = interval_percent(estimate.get("interval_level"))
+        if percent is not None:
+            result.number("범위 수준", percent, "%")
+        return
     _estimate(result, estimate)
-    if not _hidden(estimate):
-        _units(result, bundle.get("unit_estimates"))
+    _units(result, bundle.get("unit_estimates"))
 
 
 def _sample(result: Any, sample: dict) -> None:
@@ -247,9 +393,22 @@ def _validation(result: Any, validation: dict) -> None:
         result.number(f"{label} 요청 폴드", _whole(phase.get("requested_folds")), "개")
         result.number(f"{label} 완료 폴드", _whole(phase.get("completed_folds")), "개")
         result.number(f"{label} 평가 건수", _whole(phase.get("evaluated_n")), "건")
+        _year_facts(result, f"{label} 요청 평가 연도", phase.get("requested_years"))
+        _year_facts(result, f"{label} 완료 평가 연도", phase.get("completed_years"))
         reason = _text(phase.get("reason"))
         if reason:
             result.notes.append(f"{label} 검증 사유: {reason[:400]}")
+
+
+def _year_facts(result: Any, label: str, raw: Any) -> None:
+    if isinstance(raw, list):
+        for year in [_whole(item) for item in raw]:
+            if year is not None:
+                result.number(label, year, "년")
+        return
+    year = _whole(raw)
+    if year is not None:
+        result.number(label, year, "년")
 
 
 def _percent(result: Any, label: str, payload: dict, key: str) -> None:
@@ -266,14 +425,14 @@ def _applicability(result: Any, raw: Any) -> None:
     if not isinstance(raw, list):
         return
     for row in raw[:24]:
-        if not isinstance(row, dict) or row.get("name") in _FORBIDDEN_INPUTS:
+        if not isinstance(row, dict) or not _member(row.get("name"), CONTINUOUS_INPUTS):
             continue
-        label = _text(row.get("label")) or _text(row.get("name"))
-        if not label:
-            continue
-        result.number(f"{label} 입력값", _number(row.get("value")))
-        result.number(f"{label} 학습 최소", _number(row.get("min")))
-        result.number(f"{label} 학습 최대", _number(row.get("max")))
+        name = row["name"]
+        label = _text(row.get("label")) or name
+        unit = INPUT_UNITS.get(name, "")
+        result.number(f"{label} 입력값", _number(row.get("value")), unit)
+        result.number(f"{label} 학습 최소", _number(row.get("min")), unit)
+        result.number(f"{label} 학습 최대", _number(row.get("max")), unit)
         level = _whole(row.get("level"))
         if level is not None:
             result.number(f"{label} 외삽 수준", level)
@@ -282,10 +441,10 @@ def _applicability(result: Any, raw: Any) -> None:
 
 
 def _references(result: Any, design: dict) -> None:
-    for row in design.get("categories") or []:
-        if not isinstance(row, dict):
+    for row in _items(design.get("categories")):
+        if not isinstance(row, dict) or not _member(row.get("kind"), _KIND_KO):
             continue
-        kind = _KIND_KO.get(str(row.get("kind") or ""), str(row.get("kind") or "범주"))
+        kind = _KIND_KO[row["kind"]]
         reference = _text(row.get("reference"))
         if row.get("entered") is False:
             result.notes.append(f"{kind} 입력 없음")
@@ -294,7 +453,7 @@ def _references(result: Any, design: dict) -> None:
 
 
 def _coefficients(result: Any, raw: Any, design: dict) -> None:
-    rows = [row for row in raw or [] if isinstance(row, dict) and _text(row.get("name")) and _number(row.get("estimate")) is not None]
+    rows = [row for row in _items(raw) if isinstance(row, dict) and _text(row.get("name")) and _number(row.get("estimate")) is not None]
     kept, omitted = select_coefficients(rows, design)
     for row in kept:
         name = str(row.get("name"))

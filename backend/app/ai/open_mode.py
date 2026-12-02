@@ -249,50 +249,51 @@ def soft_facts_snapshot(
         snapshot["visible_rows"] = visible
     if facts.get("list_n") is not None:
         snapshot["list_n"] = facts.get("list_n")
-    prediction = facts.get("prediction")
-    from app.ai.structured_context import accepted_bundle, display_facts, structured_bundle
+    from app.ai.structured_context import normalize_prediction
 
-    if panel == "PredictionCard" and structured_bundle(facts) is not None and accepted_bundle(facts) is None:
-        snapshot["coefficients"] = []
-        for key in ("mape", "cv_mape", "hold_mape", "r_squared", "adj_r_squared"):
-            snapshot["stats"].pop(key, None)
-    bundle = accepted_bundle(facts)
-    if bundle is not None:
-        shown = display_facts(bundle)
-        if shown.get("amount_hide_note"):
-            snapshot["prediction_hide"] = shown["amount_hide_note"]
+    if panel == "PredictionCard":
+        view = normalize_prediction(facts)
+        if view.rejected_bundle:
+            snapshot["coefficients"] = []
+            for key in ("mape", "cv_mape", "hold_mape", "r_squared", "adj_r_squared"):
+                snapshot["stats"].pop(key, None)
+        if view.hidden:
+            if view.hide_note:
+                snapshot["prediction_hide"] = view.hide_note
         else:
             amounts = {
-                key: screen_round_manwon(shown.get(key))
-                for key in ("y_hat", "pi_lower", "pi_upper", "ci_lower", "ci_upper")
-                if shown.get(key) is not None
+                key: screen_round_manwon(value)
+                for key, value in view.amounts.items()
+                if value is not None
             }
-            percent = interval_percent(shown.get("interval_level"))
+            percent = interval_percent(view.interval_level)
             if percent is not None:
                 amounts["범위 수준"] = f"{percent}%"
             if amounts:
                 snapshot["prediction"] = amounts
-            if shown.get("unit_estimates"):
-                snapshot["unit_estimates"] = shown["unit_estimates"]
-    elif isinstance(prediction, dict):
-        if prediction_amounts_hidden(prediction) or prediction_amounts_hidden(facts):
-            snapshot["prediction_hide"] = prediction_hide_note(facts) or prediction_hide_note(prediction)
-        else:
-            snapshot["prediction"] = prediction
-    elif panel == "PredictionCard" and facts.get("y_hat") is not None:
-        note = prediction_hide_note(facts) if prediction_amounts_hidden(facts) else None
-        if note:
-            snapshot["prediction_hide"] = note
-        else:
-            shown = {
-                key: screen_round_manwon(facts.get(key))
-                for key in ("y_hat", "pi_lower", "pi_upper", "ci_lower", "ci_upper")
-                if facts.get(key) is not None
-            }
-            percent = interval_percent(facts.get("interval_level"))
-            if percent is not None:
-                shown["범위 수준"] = f"{percent}%"
-            snapshot["prediction"] = shown
+            if view.unit_estimates:
+                snapshot["unit_estimates"] = view.unit_estimates
+    else:
+        prediction = facts.get("prediction")
+        if isinstance(prediction, dict):
+            if prediction_amounts_hidden(prediction) or prediction_amounts_hidden(facts):
+                snapshot["prediction_hide"] = prediction_hide_note(facts) or prediction_hide_note(prediction)
+            else:
+                snapshot["prediction"] = prediction
+        elif facts.get("y_hat") is not None:
+            note = prediction_hide_note(facts) if prediction_amounts_hidden(facts) else None
+            if note:
+                snapshot["prediction_hide"] = note
+            else:
+                shown = {
+                    key: screen_round_manwon(facts.get(key))
+                    for key in ("y_hat", "pi_lower", "pi_upper", "ci_lower", "ci_upper")
+                    if facts.get(key) is not None
+                }
+                percent = interval_percent(facts.get("interval_level"))
+                if percent is not None:
+                    shown["범위 수준"] = f"{percent}%"
+                snapshot["prediction"] = shown
     base_screen = _base_screen_brief(facts)
     if base_screen:
         snapshot["base_screen"] = base_screen

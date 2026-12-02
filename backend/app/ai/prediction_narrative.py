@@ -251,31 +251,28 @@ def build_prediction_narrative(
 
 
 def prediction_diagnostics_from_facts(facts: dict[str, Any], *, scope_label: str) -> dict[str, Any]:
-    from app.ai.structured_context import accepted_bundle, display_facts
+    from app.ai.structured_context import normalize_prediction
 
-    used_bundle = accepted_bundle(facts) is not None
-    if used_bundle:
-        facts = display_facts(accepted_bundle(facts))
-    note = prediction_hide_note(facts) or facts.get("amount_hide_note")
+    view = normalize_prediction(facts)
     diagnostics = {
-        "n": facts.get("n"),
-        "regression_n": facts.get("regression_n"),
-        "adj_r_squared": facts.get("adj_r_squared"),
-        "y_hat": None if note else facts.get("y_hat"),
-        "pi_lower": None if note else facts.get("pi_lower"),
-        "pi_upper": None if note else facts.get("pi_upper"),
-        "ci_lower": None if note else facts.get("ci_lower"),
-        "ci_upper": None if note else facts.get("ci_upper"),
-        "warnings": facts.get("warnings") or [],
-        "interval_level": facts.get("interval_level"),
-        "response_scale": facts.get("response_scale"),
-        "extrapolation_level": facts.get("extrapolation_level"),
-        "duan_factor": facts.get("duan_factor"),
+        "n": view.n,
+        "regression_n": view.regression_n,
+        "adj_r_squared": view.adj_r_squared,
+        "y_hat": None if view.hidden else view.amounts.get("y_hat"),
+        "pi_lower": None if view.hidden else view.amounts.get("pi_lower"),
+        "pi_upper": None if view.hidden else view.amounts.get("pi_upper"),
+        "ci_lower": None if view.hidden else view.amounts.get("ci_lower"),
+        "ci_upper": None if view.hidden else view.amounts.get("ci_upper"),
+        "warnings": view.warnings,
+        "interval_level": view.interval_level,
+        "response_scale": view.response_scale,
+        "extrapolation_level": view.extrapolation_level,
+        "duan_factor": view.duan_factor,
         "scope_label": scope_label,
-        "admin_level": facts.get("admin_level"),
+        "admin_level": view.admin_level,
     }
-    if note:
-        diagnostics["amount_hide_note"] = note
-    elif used_bundle and facts.get("unit_estimates"):
-        diagnostics["unit_estimates"] = facts.get("unit_estimates")
+    if view.hidden and view.hide_note:
+        diagnostics["amount_hide_note"] = view.hide_note
+    elif view.unit_estimates:
+        diagnostics["unit_estimates"] = view.unit_estimates
     return diagnostics
