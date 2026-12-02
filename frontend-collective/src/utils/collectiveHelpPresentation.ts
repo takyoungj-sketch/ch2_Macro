@@ -83,3 +83,18 @@ export function collectiveWarningText(text: string): string {
     .replace(/극단 외삽/g, "학습 자료 범위를 크게 벗어난 입력")
     .replace(/외삽/g, "학습 자료 범위 밖 입력");
 }
+
+export function shouldRequestIntervalPrediction(
+  selectedLevel: number,
+  appliedLevel: number,
+  pendingLevel: number | null | undefined,
+): boolean {
+  return selectedLevel !== appliedLevel || pendingLevel !== selectedLevel;
+}
+
+export function shouldAcceptIntervalResponse(
+  responseLevel: number,
+  selectedLevel: number,
+): boolean {
+  return responseLevel === selectedLevel;
+}

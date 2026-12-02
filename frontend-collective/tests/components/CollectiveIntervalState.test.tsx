@@ -7,7 +7,11 @@ import type {
   CollectiveRegressionPredictResponse,
 } from "../../src/types";
 import { PredictPanel } from "../../src/components/BuildingRegressionPanel";
-import { collectiveWarningText } from "../../src/utils/collectiveHelpPresentation";
+import {
+  collectiveWarningText,
+  shouldAcceptIntervalResponse,
+  shouldRequestIntervalPrediction,
+} from "../../src/utils/collectiveHelpPresentation";
 
 const opts: CollectivePredictOptions = {};
 const vars = {
@@ -92,4 +96,29 @@ test("거래형 서버 외삽 경고는 사용자 문구로 바꾸고 바깥·�
   assert.equal(html.split(shown).length - 1, 2);
   assert.ok(!html.includes("(외삽)"));
   assert.equal(collectiveWarningText(warning), shown);
+});
+
+test("실제 이벤트 순서: 80 → 95 대기 → 80 재선택이면 늦은 95 응답을 반영하지 않음", () => {
+  let selected = 0.8;
+  let applied = 0.8;
+  let pending: number | null = null;
+  const click = (level: number) => {
+    selected = level;
+    if (shouldRequestIntervalPrediction(level, applied, pending)) pending = level;
+  };
+
+  click(0.95);
+  assert.equal(pending, 0.95);
+  click(0.8);
+  assert.equal(pending, 0.8);
+  assert.equal(shouldAcceptIntervalResponse(0.95, selected), false);
+  assert.equal(shouldAcceptIntervalResponse(0.8, selected), true);
+  applied = 0.8;
+  pending = null;
+  assert.equal(applied, selected);
+});
+
+test("실제 이벤트 순서: 80 → 95 응답은 95를 반영", () => {
+  const selected = 0.95;
+  assert.equal(shouldAcceptIntervalResponse(0.95, selected), true);
 });

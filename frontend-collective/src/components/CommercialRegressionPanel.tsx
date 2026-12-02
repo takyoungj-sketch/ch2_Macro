@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { contentSignature } from "../../../shared/regression-ui/signature";
 import { reconcileListedInputs } from "../../../shared/regression-ui/inputs";
 import { useMutation } from "@tanstack/react-query";
@@ -41,7 +41,11 @@ import {
 import RegressionSampleHint from "./RegressionSampleHint";
 import CollectiveModelRecommend from "./CollectiveModelRecommend";
 import CollectiveIntervalHelp from "./CollectiveIntervalHelp";
-import { collectiveWarningText } from "../utils/collectiveHelpPresentation";
+import {
+  collectiveWarningText,
+  shouldAcceptIntervalResponse,
+  shouldRequestIntervalPrediction,
+} from "../utils/collectiveHelpPresentation";
 
 function regionParams(scope: CommercialModalScope) {
   return scope.hasIntermediate
@@ -131,6 +135,7 @@ function CommercialPredictPanel({
   onPredict,
   intervalLevel,
   onIntervalLevel,
+  pendingIntervalLevel,
   individualOpen,
   setIndividualOpen,
   pending,
@@ -147,6 +152,7 @@ function CommercialPredictPanel({
   onPredict: (level?: IntervalLevel) => void;
   intervalLevel: IntervalLevel;
   onIntervalLevel: (level: IntervalLevel) => void;
+  pendingIntervalLevel?: IntervalLevel | null;
   individualOpen: boolean;
   setIndividualOpen: (open: boolean) => void;
   pending: boolean;
@@ -311,7 +317,9 @@ function CommercialPredictPanel({
                     title={level === 0.8 ? "처음 선택은 80%입니다." : undefined}
                     onClick={() => {
                       onIntervalLevel(level);
-                      if (level !== appliedIntervalLevel) onPredict(level);
+                      if (shouldRequestIntervalPrediction(level, appliedIntervalLevel, pendingIntervalLevel)) {
+                        onPredict(level);
+                      }
                     }}
                   >
                     {Math.round(level * 100)}
@@ -409,6 +417,9 @@ export default function CommercialRegressionPanel({
   });
   const [predictInputs, setPredictInputs] = useState<CommercialRegressionPredictInputs>({});
   const [intervalLevel, setIntervalLevel] = useState<IntervalLevel>(0.8);
+  const [pendingIntervalLevel, setPendingIntervalLevel] = useState<IntervalLevel | null>(null);
+  const selectedIntervalLevelRef = useRef<IntervalLevel>(intervalLevel);
+  const pendingIntervalLevelRef = useRef<IntervalLevel | null>(null);
   const [individualOpen, setIndividualOpen] = useState(false);
   const selectedBlocks = useMemo(
     () => (Object.keys(vars) as (keyof CommercialVars)[]).filter((key) => Boolean(vars[key])),
@@ -482,13 +493,37 @@ export default function CommercialRegressionPanel({
     },
   });
   const [lastPrediction, setLastPrediction] = useState<PredictionWithSignature>();
+  const requestPrediction = (requestedLevel?: IntervalLevel) => {
+    const level = requestedLevel ?? selectedIntervalLevelRef.current;
+    pendingIntervalLevelRef.current = level;
+    setPendingIntervalLevel(level);
+    predictM.mutate(level);
+  };
   useEffect(() => {
-    if (predictM.data) setLastPrediction(predictM.data);
+    const response = predictM.data;
+    if (!response) return;
+    const selectedLevel = selectedIntervalLevelRef.current;
+    if (!shouldAcceptIntervalResponse(response.interval_level, selectedLevel)) {
+      if (pendingIntervalLevelRef.current !== selectedLevel) {
+        pendingIntervalLevelRef.current = selectedLevel;
+        setPendingIntervalLevel(selectedLevel);
+        predictM.mutate(selectedLevel);
+      }
+      return;
+    }
+    pendingIntervalLevelRef.current = null;
+    setPendingIntervalLevel(null);
+    setLastPrediction(response);
   }, [predictM.data]);
 
   // 입력·적합 모형이 바뀌면 이전 요청의 오류와 진행 상태도 무효화한다.
   const resetPrediction = predictM.reset;
-  useEffect(() => { resetPrediction(); }, [predictionSignature, resetPrediction]);
+  useEffect(() => {
+    resetPrediction();
+    pendingIntervalLevelRef.current = null;
+    setPendingIntervalLevel(null);
+    setLastPrediction(undefined);
+  }, [predictionSignature, resetPrediction]);
   const cohortKeySig = keys.join("|");
   useEffect(() => {
     regM.reset();
@@ -691,9 +726,13 @@ export default function CommercialRegressionPanel({
           isShop={isShop}
           inputs={predictInputs}
           setInputs={setPredictInputs}
-          onPredict={(level) => predictM.mutate(level)}
           intervalLevel={intervalLevel}
-          onIntervalLevel={setIntervalLevel}
+          onPredict={requestPrediction}
+          onIntervalLevel={(level) => {
+            selectedIntervalLevelRef.current = level;
+            setIntervalLevel(level);
+          }}
+          pendingIntervalLevel={pendingIntervalLevel}
           individualOpen={individualOpen}
           setIndividualOpen={setIndividualOpen}
           pending={predictM.isPending}

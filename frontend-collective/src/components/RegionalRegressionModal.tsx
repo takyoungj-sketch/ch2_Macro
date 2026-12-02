@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import AnalysisSummary, { primaryCaution } from "../../../shared/regression-ui/AnalysisSummary";
 import { DetailAnalysis, SummaryHeading } from "../../../shared/regression-ui/ReadingLayout";
 import ValidationStatus from "../../../shared/regression-ui/ValidationStatus";
@@ -39,6 +39,10 @@ import AnalysisHelpPanel from "./AnalysisHelpPanel";
 import { ASSET_LABELS } from "../types";
 import { parseResidentialAssetKinds } from "../utils/residentialAssetTypes";
 import { countSignificantCoefficients } from "../utils/collectiveRegressionFormat";
+import {
+  shouldAcceptIntervalResponse,
+  shouldRequestIntervalPrediction,
+} from "../utils/collectiveHelpPresentation";
 import { APT_TWIN_REGION_HELP } from "../utils/residentialAnalysisHelp";
 import { FLAT_SIDO_ADDR2_TOKEN } from "../utils/flatSidoRegion";
 import CollectiveIntervalHelp from "./CollectiveIntervalHelp";
@@ -453,6 +457,9 @@ export default function RegionalRegressionModal(props: Props) {
   const [pickKey, setPickKey] = useState(VIRTUAL_KEY);
   const [inputs, setInputs] = useState<RegionalRegressionPredictInputs>({});
   const [intervalLevel, setIntervalLevel] = useState<IntervalLevel>(0.8);
+  const [pendingIntervalLevel, setPendingIntervalLevel] = useState<IntervalLevel | null>(null);
+  const selectedIntervalLevelRef = useRef<IntervalLevel>(intervalLevel);
+  const pendingIntervalLevelRef = useRef<IntervalLevel | null>(null);
   const [individualOpen, setIndividualOpen] = useState(false);
 
   const body = useMemo<RegionalRegressionRunRequest>(
@@ -604,12 +611,38 @@ export default function RegionalRegressionModal(props: Props) {
     },
   });
   const [lastPrediction, setLastPrediction] = useState<RegionalPredictionWithSignature>();
+  const requestPrediction = (requestedLevel?: IntervalLevel) => {
+    const req = effectiveTab === "twin" && twinRequest ? twinRequest : body;
+    if (!req) return;
+    const level = requestedLevel ?? selectedIntervalLevelRef.current;
+    pendingIntervalLevelRef.current = level;
+    setPendingIntervalLevel(level);
+    predM.mutate({ req, requestedLevel: level });
+  };
   useEffect(() => {
-    if (predM.data) setLastPrediction(predM.data);
+    const response = predM.data;
+    if (!response) return;
+    const selectedLevel = selectedIntervalLevelRef.current;
+    if (!shouldAcceptIntervalResponse(response.interval_level, selectedLevel)) {
+      if (pendingIntervalLevelRef.current !== selectedLevel && currentRequest) {
+        pendingIntervalLevelRef.current = selectedLevel;
+        setPendingIntervalLevel(selectedLevel);
+        predM.mutate({ req: currentRequest, requestedLevel: selectedLevel });
+      }
+      return;
+    }
+    pendingIntervalLevelRef.current = null;
+    setPendingIntervalLevel(null);
+    setLastPrediction(response);
   }, [predM.data]);
   // 입력·적합 모형이 바뀌면 이전 요청의 오류와 진행 상태도 무효화한다.
   const resetPrediction = predM.reset;
-  useEffect(() => { resetPrediction(); }, [predictionSignature, resetPrediction]);
+  useEffect(() => {
+    resetPrediction();
+    pendingIntervalLevelRef.current = null;
+    setPendingIntervalLevel(null);
+    setLastPrediction(undefined);
+  }, [predictionSignature, resetPrediction]);
   const currentPrediction = !conditionsChanged && !runShown.isPending
     && lastPrediction?.inputSignature === predictionSignature ? lastPrediction : undefined;
   const appliedPredictionLevel = currentPrediction?.interval_level ?? intervalLevel;
@@ -1237,7 +1270,7 @@ export default function RegionalRegressionModal(props: Props) {
                   type="button"
                   className="btn"
                   disabled={predM.isPending || runShown.isPending || conditionsChanged || (effectiveTab === "twin" && !twinRequest)}
-                  onClick={() => predM.mutate({ req: effectiveTab === "twin" && twinRequest ? twinRequest : body })}
+                  onClick={() => requestPrediction()}
                 >
                   {predM.isPending ? "계산 중…" : "추정값 계산"}
                 </button>
@@ -1274,12 +1307,11 @@ export default function RegionalRegressionModal(props: Props) {
                               aria-pressed={intervalLevel === level}
                               title={level === 0.8 ? "처음 선택은 80%입니다." : undefined}
                               onClick={() => {
+                                const appliedLevel = currentPrediction?.interval_level ?? intervalLevel;
+                                selectedIntervalLevelRef.current = level;
                                 setIntervalLevel(level);
-                                if (level !== appliedPredictionLevel) {
-                                  predM.mutate({
-                                    req: effectiveTab === "twin" && twinRequest ? twinRequest : body,
-                                    requestedLevel: level,
-                                  });
+                                if (shouldRequestIntervalPrediction(level, appliedLevel, pendingIntervalLevel)) {
+                                  requestPrediction(level);
                                 }
                               }}
                             >
