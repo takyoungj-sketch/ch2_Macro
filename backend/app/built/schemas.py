@@ -719,6 +719,67 @@ class ContinuousExtrapolation(BaseModel):
     bound_ratio: float = 1.0
 
 
+class PredictInputRange(BaseModel):
+    """이번 예측의 연속 설명변수. 종속변수·추정금액·환산단가는 넣지 않는다."""
+
+    name: str
+    label: str
+    value: float
+    min: float
+    max: float
+    level: int = 0
+    inside: bool
+
+
+class DesignContinuousColumn(BaseModel):
+    """입력 연속 변수와 설계행렬 열. 로그 변환이어도 열 이름은 코드의 열 이름이다."""
+
+    input_name: str
+    column: str
+    log_transformed: bool = False
+
+
+class DesignCategoryLink(BaseModel):
+    """선택 범주와 실제 더미 열. 기준 범주는 계수 행이 없다."""
+
+    kind: str
+    entered: bool
+    selected_value: str
+    reference: Optional[str] = None
+    column: Optional[str] = None
+    coefficient_row: bool = False
+
+
+class InputDesignMap(BaseModel):
+    intercept: str = "const"
+    continuous_columns: list[DesignContinuousColumn] = Field(default_factory=list)
+    categories: list[DesignCategoryLink] = Field(default_factory=list)
+
+
+class UnitAreaStatus(BaseModel):
+    basis: Literal["land_area", "gross_area"]
+    status: Literal["ok", "missing", "non_positive", "non_finite"]
+    area_m2: Optional[float] = None
+
+
+class UnitEstimateValue(BaseModel):
+    basis: Literal["land_area", "gross_area"]
+    per: Literal["m2", "pyeong"]
+    stat: Literal["estimate", "pi_lower", "pi_upper", "ci_lower", "ci_upper"]
+    value: float
+    unit: Literal["만원/㎡", "만원/평"]
+    area_m2: float
+
+
+class UnitEstimates(BaseModel):
+    """화면 금액의 면적 환산. 숨김이면 응답 필드 자체가 비어 있다."""
+
+    nonpositive_estimate: bool = False
+    negative_lower_bound: bool = False
+    areas: list[UnitAreaStatus] = Field(default_factory=list)
+    values: list[UnitEstimateValue] = Field(default_factory=list)
+
+
 class RegressionPredictResponse(BaseModel):
     admin_level: AdminLevel
     scope_label: Optional[str] = None
@@ -743,6 +804,13 @@ class RegressionPredictResponse(BaseModel):
     continuous_assessments: list[ContinuousExtrapolation] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     explain: Optional[AnalysisExplain] = None
+    # 연속 설명변수 전체. continuous_assessments 는 수준 1 이상만 유지한다.
+    input_ranges: list[PredictInputRange] = Field(default_factory=list)
+    # 숨김이면 None. 화면 금액의 ㎡당·평당 환산.
+    unit_estimates: Optional[UnitEstimates] = None
+    # 재적합·서명 대조에 성공한 모형 서명. 대조를 하지 않았으면 None.
+    verified_model_signature: Optional[str] = None
+    input_design_map: Optional[InputDesignMap] = None
 
 
 class RegressionSelectionRequest(RegressionRunRequest):
