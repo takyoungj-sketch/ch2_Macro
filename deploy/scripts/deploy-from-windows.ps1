@@ -205,7 +205,7 @@ function Invoke-Pay003AHashGuard {
     $remotePath = "deploy/scripts/platform_backup/$relative"
     $localHashes[$remotePath] = Get-NormalizedSha256 $file.FullName
     [void]$remoteLines.Add("path='$remotePath'")
-    [void]$remoteLines.Add('if [ ! -f "$ROOT/$path" ]; then echo "MISSING $path"; else printf "%s %s\n" "$(tr -d ''\r'' < "$ROOT/$path" | sha256sum | cut -d'' '' -f1)" "$path"; fi')
+    [void]$remoteLines.Add('if [ ! -f "$ROOT/$path" ]; then echo "MISSING $path"; else hash=$(tr -d ''\r'' < "$ROOT/$path" | sha256sum | cut -d'' '' -f1) || { echo "HASH_ERROR $path" >&2; exit 1; }; if [[ ! "$hash" =~ ^[0-9a-f]{64}$ ]]; then echo "HASH_ERROR $path" >&2; exit 1; fi; printf "%s %s\n" "$hash" "$path"; fi')
   }
 
   Write-Host "==> PAY-003-A platform_backup SHA-256 guard (read-only)"
