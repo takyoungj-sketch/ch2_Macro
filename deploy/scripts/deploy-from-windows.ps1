@@ -121,7 +121,8 @@ function Get-RemoteBackupPaths([string]$SelectedScope) {
         "frontend-built/tsconfig.json", "frontend-built/vite.config.ts",
         "frontend-built/src", "frontend-rent/src", "deploy/templates",
         "deploy/scripts/setup-ch2-lab-auth.sh",
-        "deploy/scripts/vps_apply_scope.sh"
+        "deploy/scripts/vps_apply_scope.sh",
+        "data/한은 연간", "data/한은 월간"
       ) | ForEach-Object { [void]$paths.Add($_) }
     }
     "rent" {
@@ -149,7 +150,8 @@ function Get-RemoteBackupPaths([string]$SelectedScope) {
         "docs/lab/land_road_jimok_ratio_public.json",
         "docs/lab/macro_annual_scale_screen.json",
         "docs/lab/sangkwon_apt_yield.json", "deploy/templates",
-        "deploy/macro-gateway", "deploy/scripts"
+        "deploy/macro-gateway", "deploy/scripts",
+        "data/한은 연간", "data/한은 월간"
       ) | ForEach-Object { [void]$paths.Add($_) }
     }
     "all" {
@@ -177,7 +179,7 @@ function Get-RemoteBackupPaths([string]$SelectedScope) {
         "frontend-insight/tailwind.config.js", "frontend-insight/postcss.config.js",
         "frontend-insight/index.html", "frontend-insight/src",
         "deploy/macro-gateway", "deploy/hub", "deploy/scripts",
-        "deploy/templates"
+        "deploy/templates", "data/한은 연간", "data/한은 월간"
       ) | ForEach-Object { [void]$paths.Add($_) }
     }
   }
@@ -203,7 +205,7 @@ function Invoke-Pay003AHashGuard {
     $remotePath = "deploy/scripts/platform_backup/$relative"
     $localHashes[$remotePath] = Get-NormalizedSha256 $file.FullName
     [void]$remoteLines.Add("path='$remotePath'")
-    [void]$remoteLines.Add("if [ ! -f `"`$ROOT/`$path`" ]; then echo `"MISSING `$path`"; else printf `"%s %s\n`" `$(tr -d '\r' < `"`$ROOT/`$path`" | sha256sum | cut -d' ' -f1) `"$path`"; fi")
+    [void]$remoteLines.Add('if [ ! -f "$ROOT/$path" ]; then echo "MISSING $path"; else hash=$(tr -d ''\r'' < "$ROOT/$path" | sha256sum | cut -d'' '' -f1) || { echo "HASH_ERROR $path" >&2; exit 1; }; if [[ ! "$hash" =~ ^[0-9a-f]{64}$ ]]; then echo "HASH_ERROR $path" >&2; exit 1; fi; printf "%s %s\n" "$hash" "$path"; fi')
   }
 
   Write-Host "==> PAY-003-A platform_backup SHA-256 guard (read-only)"
@@ -237,7 +239,16 @@ function Invoke-RemotePredeployBackup([string]$SelectedScope) {
   if ($remotePaths.Count -eq 0) {
     throw "predeploy 보관 실패: 선택 범위의 보관 경로가 0개입니다."
   }
-  $pathLines = ($remotePaths | ForEach-Object { "  '$_'" }) -join "`n"
+  $pathLines = ($remotePaths | ForEach-Object {
+      $escaped = [System.Text.Encoding]::UTF8.GetBytes($_) | ForEach-Object {
+        if ($_ -ge 0x20 -and $_ -le 0x7e -and $_ -ne [byte][char]"'") {
+          [char]$_
+        } else {
+          "\x{0:x2}" -f $_
+        }
+      }
+      "  `$'$(-join $escaped)'"
+    }) -join "`n"
   $deploymentName = "scope-$SelectedScope"
   $backupScript = @'
 set -euo pipefail
@@ -260,6 +271,7 @@ add_file() {
   local absolute="$1"
   local relative="${absolute#$ROOT/}"
   case "$relative" in
+    data/$'\xed\x95\x9c\xec\x9d\x80 \xec\x97\xb0\xea\xb0\x84'/*|data/$'\xed\x95\x9c\xec\x9d\x80 \xec\x9b\x94\xea\xb0\x84'/*) ;;
     deploy_backup/*|logs/*|data/*) return 0 ;;
   esac
   if [[ -z "${seen[$relative]+x}" ]]; then
@@ -272,9 +284,16 @@ for relative in "${scope_paths[@]}"; do
   if [ -f "$absolute" ]; then
     add_file "$absolute"
   elif [ -d "$absolute" ]; then
+    inventory=$(mktemp)
+    if ! find "$absolute" -type f -print0 > "$inventory"; then
+      rm -f -- "$inventory"
+      echo "predeploy backup refused: inventory failed for $relative" >&2
+      exit 1
+    fi
     while IFS= read -r -d '' file; do
       add_file "$file"
-    done < <(find "$absolute" -type f -print0)
+    done < "$inventory"
+    rm -f -- "$inventory"
   fi
 done
 for required in backend/.env DEPLOYED_COMMIT; do
@@ -293,6 +312,15 @@ for relative in "${files[@]}"; do
   size=$(stat -c '%s' "$ROOT/$relative")
   required_bytes=$((required_bytes + size + 4096))
 done
+data_backup_bytes=0
+for relative in "${files[@]}"; do
+  case "$relative" in
+    data/$'\xed\x95\x9c\xec\x9d\x80 \xec\x97\xb0\xea\xb0\x84'/*|data/$'\xed\x95\x9c\xec\x9d\x80 \xec\x9b\x94\xea\xb0\x84'/*)
+      data_backup_bytes=$((data_backup_bytes + $(stat -c '%s' "$ROOT/$relative")))
+      ;;
+  esac
+done
+echo "BACKUP_DATA_BYTES=$data_backup_bytes"
 available_bytes=$(df -Pk "$ROOT" | awk 'NR == 2 { print $4 * 1024 }')
 if [ -z "$available_bytes" ] || [ "$available_bytes" -lt "$required_bytes" ]; then
   echo "predeploy backup refused: insufficient disk space (need ${required_bytes} bytes, have ${available_bytes:-unknown})" >&2
@@ -514,17 +542,35 @@ echo "==> health"
 health_ok=0
 health_deadline=$((SECONDS + 60))
 while (( SECONDS <= health_deadline )); do
-  if curl -sf --max-time 5 http://127.0.0.1:8000/health >/tmp/ch2_health_response.json; then
-    cat /tmp/ch2_health_response.json | head -c 200
+  remaining=$((health_deadline - SECONDS))
+  if (( remaining <= 0 )); then
+    break
+  fi
+  health_response=$(mktemp)
+  request_timeout=$(( remaining < 5 ? remaining : 5 ))
+  health_code=$(curl -sS -o "$health_response" -w '%{http_code}' --max-time "$request_timeout" http://127.0.0.1:8000/health) || health_code=000
+  if [[ "$health_code" == "200" ]] && python3 - "$health_response" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as health_file:
+    payload = json.load(health_file)
+raise SystemExit(0 if isinstance(payload, dict) and payload.get("status") == "ok" else 1)
+PY
+  then
+    cat "$health_response" | head -c 200
     echo
+    rm -f -- "$health_response"
     health_ok=1
     break
   fi
+  rm -f -- "$health_response"
   echo "health not ready; retrying in 3s"
-  if (( SECONDS >= health_deadline )); then
+  remaining=$((health_deadline - SECONDS))
+  if (( remaining <= 0 )); then
     break
   fi
-  sleep 3
+  sleep "$(( remaining < 3 ? remaining : 3 ))"
 done
 if (( health_ok != 1 )); then
   echo "FAIL: health did not become normal within 60 seconds"
