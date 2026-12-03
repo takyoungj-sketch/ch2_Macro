@@ -11,6 +11,8 @@
 9. icacls·takeown·Set-Acl로 보관 폴더·키 파일의 삭제 거부 권한을 풀거나 바꾸지 않는다. 푸는 건 T만 한다. 거부 때문에 명령이 실패하면(종료 코드 0이어도 파일이 남아 있으면) 우회하지 말고 멈춘다.
 10. 실수로 지우거나 덮어썼다면 즉시 작업을 멈추고, 더 고치려 하지 말고 무엇을 했는지 그대로 T와 총괄에게 보고한다.
 
+> 예외: 공용 저장소의 `python scripts\ingest_opus.py` 실행은 허용한다. 이 스크립트가 끝날 때 자기가 만든 `.git/ingest_opus.lock`을 지우는 것과 받은편지함 원본을 push 성공 뒤 `ops-inbox\_done\`으로 옮기는 것은 자동 삭제 금지 대상이 아니다. Git의 `index.lock`이나 다른 잠금 파일은 지우지 않는다(근거 `tasks/OPS-019/RESULT.md`).
+
 # CH2 Macro — Cursor Agent 지침
 
 전역 Git·버전 정책: `~/.cursor/agent.md`  
