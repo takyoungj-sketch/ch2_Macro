@@ -11,6 +11,7 @@ from app.ai.prediction_narrative import (
     prediction_hide_note,
     screen_round_manwon,
 )
+from app.ai.regression_settings import format_number_fact, read_regression_settings
 from app.ai.schemas import AiContext, AiDiagnosticPack
 from app.config import settings
 
@@ -300,4 +301,10 @@ def soft_facts_snapshot(
     warnings = facts.get("warnings")
     if isinstance(warnings, list) and warnings:
         snapshot["warnings"] = [str(w) for w in warnings[:8]]
+    if panel in ("BuildingRegressionPanel", "CommercialRegressionPanel", "RegressionCard", "RegressionScatterCard"):
+        settings = read_regression_settings(facts)
+        snapshot["regression_settings"] = {
+            "facts": [line for line in (format_number_fact(item) for item in settings.numbers) if line],
+            "notes": list(settings.notes),
+        }
     return snapshot

@@ -84,6 +84,188 @@ export function buildBuiltRecommendContext(
   };
 }
 
+function regressionValidation(raw: unknown) {
+  const source = record(raw);
+  if (!source) return undefined;
+  const copy: Record<string, unknown> = {};
+  put(copy, "status", text(source.status));
+  put(copy, "requested_folds", finite(source.requested_folds));
+  put(copy, "completed_folds", finite(source.completed_folds));
+  const failures = copyRows(source.failures, (row) => {
+    const item: Record<string, unknown> = {};
+    put(item, "reason", text(row.reason));
+    return filled(item);
+  });
+  if (failures.length > 0) copy.failures = failures;
+  return filled(copy);
+}
+
+function regressionAnalysis(raw: unknown) {
+  const source = record(raw);
+  if (!source) return undefined;
+  const copy: Record<string, unknown> = {};
+  const conditions = record(source.conditions);
+  if (conditions) {
+    const kept: Record<string, unknown> = {};
+    put(kept, "exclude_outliers_iqr", flag(conditions.exclude_outliers_iqr));
+    put(kept, "outlier_iqr_multiplier", finite(conditions.outlier_iqr_multiplier));
+    if (Object.keys(kept).length > 0) copy.conditions = kept;
+  }
+  const metrics = copyRows(source.metrics, (row) => {
+    const item: Record<string, unknown> = {};
+    put(item, "role", text(row.role));
+    const validation = regressionValidation(row.validation);
+    if (validation) item.validation = validation;
+    return filled(item);
+  });
+  if (metrics.length > 0) copy.metrics = metrics;
+  const steps = copyRows(source.sample_steps, (row) => {
+    const item: Record<string, unknown> = {};
+    put(item, "label", text(row.label));
+    put(item, "n", finite(row.n));
+    return filled(item);
+  });
+  if (steps.length > 0) copy.sample_steps = steps;
+  return filled(copy);
+}
+
+function regressionCoefficients(raw: unknown) {
+  return copyRows(raw, (row) => {
+    const item: Record<string, unknown> = {};
+    put(item, "name", text(row.name));
+    put(item, "label", text(row.label));
+    put(item, "coef", finite(row.coef));
+    put(item, "estimate", finite(row.estimate));
+    put(item, "p", finite(row.p));
+    put(item, "p_value", finite(row.p_value));
+    return filled(item);
+  });
+}
+
+function builtPredictOptions(raw: unknown) {
+  const source = record(raw);
+  if (!source) return undefined;
+  const copy: Record<string, unknown> = {};
+  for (const key of ["zone_reference", "building_use_reference", "structure_reference", "road_width_reference", "asset_type_reference", "region_reference"]) {
+    put(copy, key, text(source[key]));
+  }
+  const continuous = copyRows(source.continuous, (row) => {
+    const item: Record<string, unknown> = {};
+    put(item, "label", text(row.label));
+    put(item, "name", text(row.name));
+    put(item, "min", finite(row.min));
+    put(item, "max", finite(row.max));
+    return filled(item);
+  });
+  if (continuous.length > 0) copy.continuous = continuous;
+  return filled(copy);
+}
+
+function builtSample(raw: unknown) {
+  const source = record(raw);
+  if (!source) return undefined;
+  const funnel = copyRows(source.funnel, (row) => {
+    const item: Record<string, unknown> = {};
+    put(item, "label", text(row.label));
+    put(item, "n", finite(row.n));
+    const reasons = copyRows(row.reasons, (reason) => {
+      const kept: Record<string, unknown> = {};
+      put(kept, "label", text(reason.label));
+      put(kept, "n", finite(reason.n));
+      return filled(kept);
+    });
+    if (reasons.length > 0) item.reasons = reasons;
+    return filled(item);
+  });
+  return funnel.length > 0 ? { funnel } : undefined;
+}
+
+function builtLevel(raw: unknown) {
+  const source = record(raw);
+  if (!source) return undefined;
+  const copy: Record<string, unknown> = {};
+  for (const key of ["n", "r_squared", "adj_r_squared", "mape", "cv_mape", "f_p_value", "confirm_cv_mape", "n_excluded_missing"]) {
+    put(copy, key, finite(source[key]));
+  }
+  put(copy, "scope_label", text(source.scope_label));
+  put(copy, "warning", text(source.warning));
+  put(copy, "missing_treatment_label", text(source.missing_treatment_label));
+  const coefficients = regressionCoefficients(source.coefficients);
+  if (coefficients.length > 0) copy.coefficients = coefficients;
+  const options = builtPredictOptions(source.predict_options);
+  if (options) copy.predict_options = options;
+  const analysis = regressionAnalysis(source.analysis);
+  if (analysis) copy.analysis = analysis;
+  const sample = builtSample(source.sample);
+  if (sample) copy.sample = sample;
+  const dropped = copyRows(source.dropped_design_columns, (row) => {
+    const item: Record<string, unknown> = {};
+    put(item, "name", text(row.name));
+    put(item, "reason", text(row.reason));
+    put(item, "detail", text(row.detail));
+    return filled(item);
+  });
+  if (dropped.length > 0) copy.dropped_design_columns = dropped;
+  return filled(copy);
+}
+
+function builtScope(raw: unknown) {
+  const source = record(raw);
+  if (!source) return undefined;
+  const copy: Record<string, unknown> = {};
+  const filters = record(source.sample_filters);
+  if (filters) {
+    const kept: Record<string, unknown> = {};
+    put(kept, "exclude_outliers_iqr", flag(filters.exclude_outliers_iqr));
+    put(kept, "outlier_iqr_multiplier", finite(filters.outlier_iqr_multiplier));
+    if (Object.keys(kept).length > 0) copy.sample_filters = kept;
+  }
+  put(copy, "include_partial", flag(source.include_partial));
+  put(copy, "partial_tx_count", finite(source.partial_tx_count));
+  put(copy, "exclude_direct_trades", flag(source.exclude_direct_trades));
+  put(copy, "direct_tx_excluded", finite(source.direct_tx_excluded));
+  return filled(copy);
+}
+
+/** 복합 회귀 문맥은 서버가 읽는 키만 담는다. 잔차 점과 거래 ID는 넣지 않는다. */
+function builtRegressionFacts(raw: unknown): Record<string, unknown> {
+  const source = record(raw) ?? {};
+  const facts: Record<string, unknown> = {};
+  put(facts, "response_scale", text(source.response_scale));
+  put(facts, "scatter_tab", text(source.scatter_tab));
+  put(facts, "include_partial", flag(source.include_partial));
+  put(facts, "partial_tx_count", finite(source.partial_tx_count));
+  const primary = builtLevel(source.primary);
+  if (primary) facts.primary = primary;
+  const scope = builtScope(source.analysis_scope);
+  if (scope) facts.analysis_scope = scope;
+  const partials = copyRows(source.partial_regressions, (row) => {
+    const item: Record<string, unknown> = {};
+    put(item, "label", text(row.label));
+    put(item, "variable", text(row.variable));
+    put(item, "beta", finite(row.beta));
+    put(item, "p_value", finite(row.p_value));
+    put(item, "partial_r_squared", finite(row.partial_r_squared));
+    return filled(item);
+  });
+  if (partials.length > 0) facts.partial_regressions = partials;
+  const correlations = copyRows(source.correlations, (row) => {
+    const item: Record<string, unknown> = {};
+    put(item, "label", text(row.label));
+    put(item, "variable", text(row.variable));
+    put(item, "pearson_r", finite(row.pearson_r));
+    return filled(item);
+  });
+  if (correlations.length > 0) facts.correlations = correlations;
+  const comparisons = copyRows(source.comparisons, (row) => {
+    const item: Record<string, unknown> = {};
+    put(item, "scope_label", text(row.scope_label));
+    return filled(item);
+  });
+  if (comparisons.length > 0) facts.comparisons = comparisons;
+  return facts;
+}
+
 export function buildBuiltRegressionContext(
   regData: RegressionRunResponse,
   opts: {
@@ -100,7 +282,7 @@ export function buildBuiltRegressionContext(
       region_label: opts.regionLabel,
       asset_type: opts.assetType,
     },
-    facts: regData as unknown as Record<string, unknown>,
+    facts: builtRegressionFacts(regData),
   };
 }
 

@@ -175,9 +175,10 @@ def test_new_definition_is_a_fact_and_only_the_prediction_pack_changes():
     assert "먼저" not in text and "말하라" not in text and "제시하라" not in text
     assert re.search(r"(말하|안내하|제시하)지 않는다", text) is None
     assert "환산단가(일체)는 토지·건물 일체 추정금액을 그 면적으로 나눈 값이다." in text
+    # RegressionCard 해시는 AI-CTX-004가 분석 설정 문장을 넣은 뒤의 값이다.
     same = {
         "": "bf08345f88913e4a00e7290c0fe14584be7e24692b6056fd910377eb04a24767",
-        "RegressionCard": "a32872d4fd413d95e401f0fe47e162b1668aabca533d5164f11fed19448339df",
+        "RegressionCard": "d101f7546de763ec7acc8d550d93c4af46df1b151658111a7f2a8e4f5b0416ac",
         "RecommendationCard": "4766b5dd60037dfa5d74fdb05bb7a21a31e8cd8dc77371166a84abd3ad25f43d",
     }
     for panel, digest in same.items():

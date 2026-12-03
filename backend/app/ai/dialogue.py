@@ -14,6 +14,7 @@ from typing import Any
 
 from app.ai import llm
 from app.ai.knowledge.product import format_all_domain_cards, product_knowledge_pack
+from app.ai.regression_settings import read_regression_settings
 from app.ai.prediction_narrative import (
     interval_percent,
     prediction_amounts_hidden,
@@ -460,6 +461,7 @@ def _built_regression(result: ScreenEvidence, raw: dict) -> None:
     names = [str(row.get("scope_label"))[:40] for row in _rows(raw.get("comparisons"))[:6] if isinstance(row.get("scope_label"), str)]
     if names:
         result.notes.append("초점 외 비교 지역: " + ", ".join(names) + ".")
+    _apply_regression_settings(result, raw)
 
 
 def _regression(result: ScreenEvidence, raw: dict) -> None:
@@ -768,6 +770,14 @@ def _trade_equation(result: ScreenEvidence, raw: dict, fallback: str) -> None:
     result.number("CV-MAPE", raw.get("cv_mape"), "%")
     result.number("모형 F 검정 p값", raw.get("f_p_value"))
     _equation_coefficients(result, raw.get("coefficients"))
+    _apply_regression_settings(result, raw)
+
+
+def _apply_regression_settings(result: ScreenEvidence, raw: dict) -> None:
+    settings = read_regression_settings(raw)
+    for item in settings.numbers:
+        result.number(item.label, item.value, item.unit, digits=item.digits)
+    result.notes.extend(settings.notes)
 
 
 def _regional_regression(result: ScreenEvidence, raw: dict) -> None:

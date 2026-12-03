@@ -167,6 +167,162 @@ export function buildCommercialListContext(opts: {
   };
 }
 
+function settingRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function settingFinite(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function settingText(value: unknown): string | undefined {
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+function settingFlag(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function settingPut(target: Record<string, unknown>, key: string, value: unknown) {
+  if (value !== undefined) target[key] = value;
+}
+
+function settingRows(raw: unknown, fields: (row: Record<string, unknown>) => Record<string, unknown> | undefined) {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((item) => {
+    const row = settingRecord(item);
+    const copy = row ? fields(row) : undefined;
+    return copy && Object.keys(copy).length > 0 ? [copy] : [];
+  });
+}
+
+function settingFilled(value: Record<string, unknown>): Record<string, unknown> | undefined {
+  return Object.keys(value).length > 0 ? value : undefined;
+}
+
+function collectiveValidation(raw: unknown) {
+  const source = settingRecord(raw);
+  if (!source) return undefined;
+  const copy: Record<string, unknown> = {};
+  settingPut(copy, "status", settingText(source.status));
+  settingPut(copy, "requested_folds", settingFinite(source.requested_folds));
+  settingPut(copy, "completed_folds", settingFinite(source.completed_folds));
+  const failures = settingRows(source.failures, (row) => {
+    const item: Record<string, unknown> = {};
+    settingPut(item, "reason", settingText(row.reason));
+    return settingFilled(item);
+  });
+  if (failures.length > 0) copy.failures = failures;
+  return settingFilled(copy);
+}
+
+function collectiveAnalysis(raw: unknown) {
+  const source = settingRecord(raw);
+  if (!source) return undefined;
+  const copy: Record<string, unknown> = {};
+  const conditions = settingRecord(source.conditions);
+  if (conditions) {
+    const kept: Record<string, unknown> = {};
+    settingPut(kept, "exclude_outliers_iqr", settingFlag(conditions.exclude_outliers_iqr));
+    settingPut(kept, "outlier_iqr_multiplier", settingFinite(conditions.outlier_iqr_multiplier));
+    if (Object.keys(kept).length > 0) copy.conditions = kept;
+  }
+  const metrics = settingRows(source.metrics, (row) => {
+    const item: Record<string, unknown> = {};
+    settingPut(item, "role", settingText(row.role));
+    const validation = collectiveValidation(row.validation);
+    if (validation) item.validation = validation;
+    return settingFilled(item);
+  });
+  if (metrics.length > 0) copy.metrics = metrics;
+  const steps = settingRows(source.sample_steps, (row) => {
+    const item: Record<string, unknown> = {};
+    settingPut(item, "label", settingText(row.label));
+    settingPut(item, "n", settingFinite(row.n));
+    return settingFilled(item);
+  });
+  if (steps.length > 0) copy.sample_steps = steps;
+  return settingFilled(copy);
+}
+
+/** 집합 회귀 문맥은 서버가 읽는 키만 담는다. 응답을 통째로 펼치지 않는다. */
+function collectiveRegressionFacts(raw: unknown): Record<string, unknown> {
+  const source = settingRecord(raw) ?? {};
+  const facts: Record<string, unknown> = {};
+  settingPut(facts, "conditions_changed", settingFlag(source.conditions_changed));
+  settingPut(facts, "model_type", settingText(source.model_type));
+  for (const key of ["n", "r_squared", "adj_r_squared", "price_adj_r_squared", "mape", "cv_mape", "f_p_value", "n_excluded_missing"]) {
+    settingPut(facts, key, settingFinite(source[key]));
+  }
+  settingPut(facts, "missing_treatment_label", settingText(source.missing_treatment_label));
+  settingPut(facts, "equation", settingText(source.equation));
+  settingPut(facts, "time_reference", settingText(source.time_reference));
+  settingPut(facts, "display_name", settingText(source.display_name));
+  const warnings = Array.isArray(source.warnings)
+    ? source.warnings.filter((item): item is string => settingText(item) !== undefined)
+    : [];
+  if (warnings.length > 0) facts.warnings = warnings;
+  const coefficients = settingRows(source.coefficients, (row) => {
+    const item: Record<string, unknown> = {};
+    settingPut(item, "name", settingText(row.name));
+    settingPut(item, "label", settingText(row.label));
+    settingPut(item, "coef", settingFinite(row.coef));
+    settingPut(item, "estimate", settingFinite(row.estimate));
+    settingPut(item, "p", settingFinite(row.p));
+    settingPut(item, "p_value", settingFinite(row.p_value));
+    return settingFilled(item);
+  });
+  if (coefficients.length > 0) facts.coefficients = coefficients;
+  const excluded = settingRows(source.excluded_variables, (row) => {
+    const item: Record<string, unknown> = {};
+    settingPut(item, "label", settingText(row.label));
+    settingPut(item, "message", settingText(row.message));
+    return settingFilled(item);
+  });
+  if (excluded.length > 0) facts.excluded_variables = excluded;
+  const analysis = collectiveAnalysis(source.analysis);
+  if (analysis) facts.analysis = analysis;
+  const options = settingRecord(source.predict_options);
+  const area = options ? settingRecord(options.exclusive_area) : undefined;
+  if (area) {
+    const range: Record<string, unknown> = {};
+    settingPut(range, "min", settingFinite(area.min));
+    settingPut(range, "max", settingFinite(area.max));
+    if (Object.keys(range).length > 0) facts.predict_options = { exclusive_area: range };
+  }
+  const comparison = settingRecord(source.model_comparison);
+  if (comparison) {
+    const kept: Record<string, unknown> = {};
+    settingPut(kept, "recommended", settingText(comparison.recommended));
+    settingPut(kept, "metric_basis", settingText(comparison.metric_basis));
+    for (const side of ["log", "linear"] as const) {
+      const row = settingRecord(comparison[side]);
+      if (!row) continue;
+      const item: Record<string, unknown> = {};
+      settingPut(item, "model_type", settingText(row.model_type));
+      for (const metric of ["adj_r_squared", "mape", "rmse", "cv_mape", "cv_folds"]) {
+        settingPut(item, metric, settingFinite(row[metric]));
+      }
+      if (Object.keys(item).length > 0) kept[side] = item;
+    }
+    if (Object.keys(kept).length > 0) facts.model_comparison = kept;
+  }
+  const candidates = settingRows(source.model_candidates, (row) => {
+    const item: Record<string, unknown> = {};
+    settingPut(item, "rank", settingFinite(row.rank));
+    settingPut(item, "purpose", settingText(row.purpose));
+    if (Array.isArray(row.blocks)) item.blocks = row.blocks.filter((entry) => typeof entry === "string");
+    settingPut(item, "model_type", settingText(row.model_type));
+    for (const key of ["n", "adj_r_squared", "mape", "cv_mape", "hold_mape"]) {
+      settingPut(item, key, settingFinite(row[key]));
+    }
+    return settingFilled(item);
+  });
+  if (candidates.length > 0) facts.model_candidates = candidates;
+  return facts;
+}
+
 export function buildCollectiveRegressionContext(
   regData: CollectiveRegressionResponse | CohortRegressionResponse,
   opts: {
@@ -184,10 +340,7 @@ export function buildCollectiveRegressionContext(
       region_label: opts.regionLabel,
       asset_type: opts.assetType,
     },
-    facts: {
-      ...regData,
-      cohort: opts.cohort ?? false,
-    },
+    facts: collectiveRegressionFacts(regData),
   };
 }
 

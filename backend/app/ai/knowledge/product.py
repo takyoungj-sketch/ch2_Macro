@@ -57,6 +57,34 @@ _CH2_VALIDATION_PANELS = frozenset({
     "PredictionCard",
 })
 
+COLLECTIVE_BUILDING_SETTINGS = """
+집합 단지 회귀의 분석 설정:
+- IQR 금액 이상치 제외가 켬이면, 사분위 범위의 'IQR 배수'배 밖 금액(집합은 단가) 거래를 적합에서 뺀다.
+- '범주 결측 처리'는 범주 빈칸을 다루는 화면 문구다. '범주 결측으로 제외된 거래'는 범주 값이 비어 적합에서 빠진 거래 수다.
+- '자동 제외 변수'의 사유는 그 변수가 적합에서 빠진 이유다.
+- 검증 상태가 완료가 아니면 CV-MAPE가 비어 있을 수 있고, '실패 폴드 사유'가 그 이유다.
+- '표본 단계'의 건수 차이는 단계 사이에 빠진 거래 수다.
+- '전용면적 적합 범위 최소'와 '전용면적 적합 범위 최대'는 그 적합에 쓰인 전용면적 범위다.
+"""
+
+COLLECTIVE_COMMERCIAL_SETTINGS = """
+상업 클러스터 회귀의 분석 설정:
+- IQR 금액 이상치 제외가 켬이면, 사분위 범위의 'IQR 배수'배 밖 금액(집합은 단가) 거래를 적합에서 뺀다.
+- 검증 상태가 완료가 아니면 CV-MAPE가 비어 있을 수 있고, '실패 폴드 사유'가 그 이유다.
+- '표본 단계'의 건수 차이는 단계 사이에 빠진 거래 수다.
+"""
+
+BUILT_REGRESSION_SETTINGS = """
+복합 회귀의 분석 설정:
+- IQR 금액 이상치 제외가 켬이면, 사분위 범위의 'IQR 배수'배 밖 금액(집합은 단가) 거래를 적합에서 뺀다.
+- '범주 결측 처리'는 범주 빈칸을 다루는 화면 문구다. '범주 결측으로 제외된 거래'는 범주 값이 비어 적합에서 빠진 거래 수다.
+- '제외된 설계 열'은 그 열이 적합에서 빠진 이유다.
+- 검증 상태가 완료가 아니면 CV-MAPE가 비어 있을 수 있고, '실패 폴드 사유'가 그 이유다.
+- '표본 단계'의 건수 차이는 단계 사이에 빠진 거래 수다. '제외 사유'는 그 이유로 표본에서 빠진 거래 수다.
+- '지분거래'는 지분 거래 수다. '직거래 제외'는 직거래로 빠져 센 거래 수다.
+- 연속 변수의 적합 범위 최소와 최대는 그 적합에 쓰인 값의 범위다.
+"""
+
 PREDICTION_INTERVAL_LEVEL = """
 예측범위 수준(예측 패널만):
 - 예측 화면의 범위 수준은 근거 항목 '범위 수준 N%'에 있다. N은 70·80·95 중 하나다. 그 항목이 없으면 수준 숫자는 근거에 없다. 범위의 금액은 근거에 있는 값이다
@@ -804,6 +832,8 @@ def product_knowledge_pack(*, app: str = "built", panel: str = "") -> str:
         parts.append(NESTED_ADMIN_SCOPE.strip())
         if panel in ("RecommendationCard", "ModelSelectionCard"):
             parts.append(RECOMMEND_LOGIC.strip())
+        if panel in ("RegressionCard", "RegressionScatterCard"):
+            parts.append(BUILT_REGRESSION_SETTINGS.strip())
     elif key == "land":
         parts.append(
             "land: 용도지역×지목 매트릭스 셀 회귀·장기추세·유료 필지 분석. "
@@ -822,6 +852,10 @@ def product_knowledge_pack(*, app: str = "built", panel: str = "") -> str:
             "주거·비주거는 분석 단위만 다르고 통계 UX는 동일. "
             "비주거 grain=도로 cluster. K-apt 세대수·주차는 주거 단지 전용."
         )
+        if panel == "BuildingRegressionPanel":
+            parts.append(COLLECTIVE_BUILDING_SETTINGS.strip())
+        elif panel == "CommercialRegressionPanel":
+            parts.append(COLLECTIVE_COMMERCIAL_SETTINGS.strip())
     elif key == "rent":
         parts.append(RENT_CONVERSION.strip())
         parts.append(SANGKWON_REB.strip())
