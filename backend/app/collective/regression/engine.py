@@ -27,6 +27,7 @@ from app.collective.schemas import (
     CollectiveModelCandidate,
     ContinuousRange,
     DongOption,
+    ExcludedVariable,
     ModelComparison,
     ModelMetrics,
     RegressionCoeff,
@@ -1597,7 +1598,11 @@ def _fit_regression(
     )
 
 
-def _extrapolation_warnings(meta: RegressionDesignMeta, inputs: CollectiveRegressionPredictInputs) -> list[str]:
+def _extrapolation_warnings(
+    meta: RegressionDesignMeta,
+    inputs: CollectiveRegressionPredictInputs,
+    model_columns: set[str] | None = None,
+) -> list[str]:
     warns: list[str] = []
     for key, val in [
         ("exclusive_area", inputs.exclusive_area),
@@ -1609,6 +1614,14 @@ def _extrapolation_warnings(meta: RegressionDesignMeta, inputs: CollectiveRegres
     ]:
         if val is None or key not in meta.continuous_ranges:
             continue
+        if model_columns is not None and key not in model_columns:
+            # A continuous range can remain in metadata after C-03 removed
+            # the corresponding design column. Do not warn about a value
+            # that the fitted model does not use. Floor dummy designs are
+            # represented by floor_* columns rather than a literal floor
+            # column, so retain their existing warning behavior.
+            if key != "floor" or not any(c.startswith("floor") for c in model_columns):
+                continue
         lo, hi = meta.continuous_ranges[key]
         if lo is not None and val < lo:
             warns.append(f"{key}={val} — 표본 하한({lo}) 미만 (외삽)")
@@ -1645,11 +1658,12 @@ def _inputs_to_x_row(
         period = inputs.contract_period or meta.time_reference
         if period != meta.time_reference:
             column = f"time_{period}"
-            if column not in X.columns:
+            if period not in options.contract_periods:
                 raise ValueError("모형에 포함된 거래시점을 선택해 주세요.")
-            row[column] = 1.0
+            if column in X.columns:
+                row[column] = 1.0
     for name in ("exclusive_area", "building_age", "floor", "households", "parking_per_household", "assessed_land_price"):
-        if name not in meta.continuous_ranges:
+        if name not in X.columns or name not in meta.continuous_ranges:
             continue
         value = getattr(inputs, name)
         if value is None or not np.isfinite(value):
@@ -2184,14 +2198,56 @@ def _attach_model_candidates(
     return resp
 
 
-def _excluded_input_notes(fit_resp: CollectiveRegressionResponse, inputs: CollectiveRegressionPredictInputs, x_row: pd.Series) -> list[str]:
+def _input_selects_excluded_column(
+    excluded: ExcludedVariable,
+    meta: RegressionDesignMeta,
+    inputs: CollectiveRegressionPredictInputs,
+) -> bool:
+    """Return whether the supplied categorical input maps to the removed design column."""
+    column = excluded.column
+    if not column:
+        return False
+    if excluded.variable == "contract_period":
+        return inputs.contract_period is not None and column == f"time_{inputs.contract_period}"
+    if excluded.variable in ("dong", "dong_unknown"):
+        dong = _as_category(inputs.dong)
+        if dong is None:
+            return False
+        if meta.dong_fe_map:
+            building_key = str(inputs.building_key or meta.building_reference_key or "")
+            return meta.dong_fe_map.get((building_key, dong)) == column
+        return column == f"dong_{dong}"
+    if excluded.variable == "floor":
+        if column == "floor":
+            return inputs.floor is not None
+        building_key = str(inputs.building_key) if inputs.building_key else ""
+        max_floor = meta.max_floor_by_building.get(building_key)
+        if max_floor is None:
+            max_floor = float(meta.max_floor or inputs.floor or 1)
+        selected = _floor_row_for_predict(
+            inputs.floor,
+            meta.floor_mode,
+            max_floor,
+            meta.floor_dummy_cols,
+            reference_code=meta.floor_reference_code,
+            trained_codes=meta.floor_trained_codes,
+        )
+        return selected.get(column, 0.0) != 0.0
+    return False
+
+
+def _excluded_input_notes(
+    fit_resp: CollectiveRegressionResponse,
+    meta: RegressionDesignMeta,
+    inputs: CollectiveRegressionPredictInputs,
+) -> list[str]:
     """C-03 — 자동 제외된 변수에 입력값이 있으면 반영하지 않았다고 알린다."""
     notes: list[str] = []
     for ex in fit_resp.excluded_variables or []:
         if ex.variable in ("building_age", "exclusive_area"):
             if getattr(inputs, ex.variable, None) is not None:
                 notes.append(f"{ex.label} 입력은 반영하지 않았습니다 — {ex.message}")
-        elif ex.column and float(x_row.get(ex.column, 0.0) or 0.0) != 0.0:
+        elif _input_selects_excluded_column(ex, meta, inputs):
             notes.append(f"{ex.label}은(는) 모형에서 제외되어 기준 범주로 계산했습니다 — {ex.message}")
     return notes
 
@@ -2217,7 +2273,8 @@ def predict_regression(
     require_model_signature(getattr(req, "expected_model_signature", None),
         fit_resp.analysis.model_signature if fit_resp.analysis else None)
 
-    x_row = _inputs_to_x_row(X, meta, req, inputs)
+    model_columns = [name for name in model.params.index if name != "const"]
+    x_row = _inputs_to_x_row(X.reindex(columns=model_columns), meta, req, inputs)
     vals: dict[str, float] = {"const": 1.0}
     vals.update(x_row.to_dict())
     x_df = pd.DataFrame([vals]).reindex(columns=model.params.index, fill_value=0.0)
@@ -2230,8 +2287,8 @@ def predict_regression(
     frame = model.get_prediction(x_df).summary_frame(alpha=1.0 - interval_level)
     row = frame.iloc[0]
 
-    warnings = _extrapolation_warnings(meta, inputs)
-    warnings.extend(_excluded_input_notes(fit_resp, inputs, x_row))
+    warnings = _extrapolation_warnings(meta, inputs, set(model.params.index))
+    warnings.extend(_excluded_input_notes(fit_resp, meta, inputs))
     predict_verdict = judge_exog(model.model.exog)
     if predict_verdict.tier == "caution":
         warnings.insert(0, f"{provision_note(predict_verdict)} · 예측구간 넓음")
