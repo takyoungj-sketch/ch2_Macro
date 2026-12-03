@@ -153,6 +153,56 @@ def test_predict_ignores_excluded_age_input():
     assert any("연식 입력은 반영하지 않았습니다" in w for w in b["warnings"])
 
 
+def test_predict_without_excluded_age_input_matches_age_disabled_model():
+    df = pd.concat([
+        _rows(20, year=y, month=m, age=y - 2010, effect=300 * i, seed=i)
+        for i, (y, m) in enumerate([(2022, 3), (2022, 9), (2023, 3), (2023, 9)])
+    ], ignore_index=True)
+    req, fit = _fit(df, building_age=True, contract_period=True)
+    no_age_req, _no_age_fit = _fit(df, building_age=False, contract_period=True)
+    assert [e.variable for e in fit.excluded_variables] == ["building_age"]
+    inputs = CollectiveRegressionPredictInputs(exclusive_area=80, contract_period="2023H1")
+
+    excluded = engine.predict_regression(df, req, inputs)
+    disabled = engine.predict_regression(df, no_age_req, inputs)
+    for key in ("y_hat", "ci_lower", "ci_upper", "pi_lower", "pi_upper"):
+        assert excluded[key] == pytest.approx(disabled[key], rel=1e-9, abs=1e-9)
+
+
+def test_predict_without_excluded_area_input_matches_area_disabled_model():
+    df = pd.concat([
+        _rows(25, year=2024, month=m, age=10, area=84.0, effect=200 * i, seed=i)
+        for i, m in enumerate([3, 9])
+    ], ignore_index=True)
+    req, fit = _fit(df, exclusive_area=True, building_age=False, contract_period=True)
+    no_area_req, _no_area_fit = _fit(df, exclusive_area=False, building_age=False, contract_period=True)
+    assert [e.variable for e in fit.excluded_variables] == ["exclusive_area"]
+    inputs = CollectiveRegressionPredictInputs(building_age=10, contract_period="2024H2")
+
+    excluded = engine.predict_regression(df, req, inputs)
+    disabled = engine.predict_regression(df, no_area_req, inputs)
+    for key in ("y_hat", "ci_lower", "ci_upper", "pi_lower", "pi_upper"):
+        assert excluded[key] == pytest.approx(disabled[key], rel=1e-9, abs=1e-9)
+
+
+def test_predict_still_requires_age_when_age_remains_in_design():
+    frames = [
+        _rows(20, year=y, month=m, age=10, effect=300 * i, seed=i)
+        for i, (y, m) in enumerate([(2022, 3), (2022, 9), (2023, 3), (2023, 9)])
+    ]
+    df = pd.concat(frames, ignore_index=True)
+    df["building_age"] = 10.0 + (np.arange(len(df)) % 7)
+    req, fit = _fit(df, building_age=True, contract_period=True)
+    assert fit.excluded_variables == []
+
+    with pytest.raises(ValueError, match="연식 값을 입력해 주세요"):
+        engine.predict_regression(
+            df,
+            req,
+            CollectiveRegressionPredictInputs(exclusive_area=80, contract_period="2023H1"),
+        )
+
+
 def test_rent_path_keeps_current_behaviour():
     df = pd.concat([
         _rows(20, year=y, month=m, age=y - 2010, seed=i)

@@ -1649,7 +1649,7 @@ def _inputs_to_x_row(
                 raise ValueError("모형에 포함된 거래시점을 선택해 주세요.")
             row[column] = 1.0
     for name in ("exclusive_area", "building_age", "floor", "households", "parking_per_household", "assessed_land_price"):
-        if name not in meta.continuous_ranges:
+        if name not in X.columns or name not in meta.continuous_ranges:
             continue
         value = getattr(inputs, name)
         if value is None or not np.isfinite(value):
@@ -2217,7 +2217,8 @@ def predict_regression(
     require_model_signature(getattr(req, "expected_model_signature", None),
         fit_resp.analysis.model_signature if fit_resp.analysis else None)
 
-    x_row = _inputs_to_x_row(X, meta, req, inputs)
+    model_columns = [name for name in model.params.index if name != "const"]
+    x_row = _inputs_to_x_row(X.reindex(columns=model_columns), meta, req, inputs)
     vals: dict[str, float] = {"const": 1.0}
     vals.update(x_row.to_dict())
     x_df = pd.DataFrame([vals]).reindex(columns=model.params.index, fill_value=0.0)
