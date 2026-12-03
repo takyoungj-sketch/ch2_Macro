@@ -218,6 +218,12 @@ test("평면 게시는 서버가 읽는 키만 남긴다", () => {
     regionLabel: "대소읍", assetType: "commercial", regressionN: 50, adjR2: 0.6954, regression: fit,
   });
   assert.equal(flat.facts.structured, undefined);
+  const nested = buildBuiltPredictionContext(prediction({
+    prediction: { y_hat: 10, price_base_year: 1999, transaction_id: "NEST-TX" },
+  }), { regionLabel: "대소읍", assetType: "commercial", regressionN: 50, adjR2: 0.6954 });
+  assert.equal(nested.facts.prediction.y_hat, 10);
+  assert.equal(nested.facts.prediction.price_base_year, undefined);
+  assert.equal(nested.facts.price_base_year, 2025);
   assert.equal(flat.facts.adj_r_squared, 0.6954);
   assert.equal(JSON.stringify(flat).includes("TX-999"), false);
 });

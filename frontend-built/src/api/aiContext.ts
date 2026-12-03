@@ -408,7 +408,7 @@ function nestedPrediction(raw: unknown): Record<string, unknown> | undefined {
   const source = record(raw);
   if (!source) return undefined;
   const copy: Record<string, unknown> = {};
-  for (const key of ["y_hat", "pi_lower", "pi_upper", "ci_lower", "ci_upper", "interval_level", "extrapolation_level", "duan_factor", "price_base_year", "n", "regression_n", "adj_r_squared"]) {
+  for (const key of ["y_hat", "pi_lower", "pi_upper", "ci_lower", "ci_upper", "interval_level", "extrapolation_level", "duan_factor", "n", "regression_n", "adj_r_squared"]) {
     put(copy, key, finite(source[key]));
   }
   put(copy, "response_scale", text(source.response_scale));

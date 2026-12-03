@@ -1482,7 +1482,39 @@ def _render(draft: dict, sources: dict[str, ScreenEvidence], issues: list[str] |
             return f"{scope}의 {fact}"
         return fact if full else value
 
-    displayed = _REF.sub(insert, answer).strip()
+    def _needs_gap(index: int) -> bool:
+        if index <= 0:
+            return False
+        previous = answer[index - 1]
+        # ~ 는 구간 구분자라 값을 떼지 않는다. 공백·여는 괄호·줄 시작도 그대로 둔다.
+        return previous not in " \t\n\r(~"
+
+    def present(source: str) -> str:
+        pieces: list[str] = []
+        cursor = 0
+        matches = list(_REF.finditer(source))
+        index = 0
+        while index < len(matches):
+            start = index
+            while start + 1 < len(matches) and matches[start].end() == matches[start + 1].start():
+                start += 1
+            current = matches[index]
+            pieces.append(source[cursor:current.start()])
+            shown = [insert(matches[item]) for item in range(index, start + 1)]
+            visible = [item for item in shown if item]
+            if len(matches[index:start + 1]) >= 2 and len(visible) >= 2:
+                gap = " " if _needs_gap(current.start()) else ""
+                pieces.append(gap + "(" + ", ".join(visible) + ")")
+            else:
+                for item, match in enumerate(matches[index:start + 1]):
+                    gap = " " if shown[item] and _needs_gap(match.start()) else ""
+                    pieces.append(gap + shown[item])
+            cursor = matches[start].end()
+            index = start + 1
+        pieces.append(source[cursor:])
+        return "".join(pieces)
+
+    displayed = present(answer).strip()
     if any(int(ref.rsplit("f", 1)[1]) in sources[references[ref][0]].text_fact_ids for ref in ids):
         displayed = re.sub(r"[ \t]+([.,;:!?])", r"\1", displayed)
     if not displayed:

@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 
-from app.ai.dialogue import _render, _screen, _sources, number_policy, suppress_rejected_prediction_history
+from app.ai.dialogue import ScreenEvidence, _render, _screen, _sources, number_policy, suppress_rejected_prediction_history
 from app.ai.knowledge.product import UNIT_PRICE_DEFINITION, product_knowledge_pack
 from app.ai.open_mode import soft_facts_snapshot
 from app.ai.prediction_narrative import prediction_diagnostics_from_facts
@@ -397,4 +397,40 @@ def test_flat_adjusted_r2_and_duan_leave_a_rejected_current_question():
     kept = "\n".join(asked.facts)
     assert "조정 R² 0.741" in kept
     assert "Duan 보정계수 1.125" in kept
+
+
+def _value_evidence(*values: str) -> ScreenEvidence:
+    evidence = ScreenEvidence(context={"scope": {"region_label": "청주시"}, "panel": "PredictionCard", "app": "built"})
+    for value in values:
+        evidence.facts.append(f"표시 {value}")
+        evidence.values[len(evidence.facts) - 1] = value
+    return evidence
+
+
+def _shown(answer: str, *values: str) -> str:
+    evidence = _value_evidence(*values)
+    rendered = _render({"kind": "screen", "answer": answer}, {"current": evidence}, policy=number_policy("계수", {"current": evidence}))
+    assert rendered is not None
+    return rendered[0]
+
+
+def test_adjacent_references_are_separated_without_changing_spaced_lists():
+    stuck = _shown(
+        "연관이 나타났습니다{{current.f0}}{{current.f1}}{{current.f2}}.",
+        "0.0003", "0.0003", "-0.0237",
+    )
+    assert stuck.endswith("나타났습니다 (0.0003, 0.0003, -0.0237).")
+    assert "0.00030.0003" not in stuck
+    road = _shown(
+        "높은 방향입니다{{current.f0}}{{current.f1}}{{current.f2}}.",
+        "0.1483", "0.4277", "0.662",
+    )
+    assert road.endswith("높은 방향입니다 (0.1483, 0.4277, 0.662).")
+    spaced = _shown("각각 {{current.f0}}, {{current.f1}}", "0.0003", "0.0003")
+    assert spaced == "각각 0.0003, 0.0003"
+    assert _shown("계수는{{current.f0}}이다.", "0.0003") == "계수는 0.0003이다."
+    assert _shown("{{current.f0}}이다.", "0.0003") == "0.0003이다."
+    assert _shown("({{current.f0}})", "0.0003") == "(0.0003)"
+    text = _shown("p는{{current.f0}}{{current.f1}}.", "0.001 미만", "0.001 미만")
+    assert text == "p는 (0.001 미만, 0.001 미만)."
 
