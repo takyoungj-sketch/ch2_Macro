@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 import json
 import logging
@@ -131,6 +131,9 @@ class ScreenEvidence:
     identifiers: list[str] = field(default_factory=list)
     values: dict[int, str] = field(default_factory=dict)
     text_fact_ids: set[int] = field(default_factory=set)
+    #: 예측 카드에서 계수·적합도·검증·단가로 등록한 근거. 다른 적합의 보충을 이 태그로 뺀다.
+    computed_fact_ids: set[int] = field(default_factory=set)
+    computed_note_ids: set[int] = field(default_factory=set)
     #: 이 화면에만 있는 관측 표지어(용도지역명 등). 미참조 숫자와 같은 문장이면 관측 주장으로 본다.
     observation_terms: list[str] = field(default_factory=list)
     base: Any = None
@@ -793,7 +796,7 @@ def _regional_regression(result: ScreenEvidence, raw: dict) -> None:
         _prediction(result, prediction, "만원/㎡")
 
 
-_SCALE_KO = {"linear": "선형", "log": "로그", "loglog": "로그-로그"}
+_SCALE_KO = {"linear": "선형", "log": "로그(semi-log)", "loglog": "로그-로그(log-log)"}
 _CONT_UNITS = {
     "gross_area": "㎡", "land_area": "㎡", "building_age": "년",
     "road_code": "m", "assessed_land_price": "원/㎡",
@@ -812,12 +815,20 @@ def _whole_number(value: Any) -> int | None:
     return int(value)
 
 
+def _tag_computed(result: ScreenEvidence, *args: Any, **kwargs: Any) -> None:
+    """예측 카드의 적합·보정 수치는 다른 적합의 보충에서 빼도록 표시한다."""
+    before = len(result.facts)
+    result.number(*args, **kwargs)
+    if len(result.facts) > before:
+        result.computed_fact_ids.add(len(result.facts) - 1)
+
+
 def _prediction_screen_fields(result: ScreenEvidence, raw: dict) -> None:
     """요청에 이미 있는 예측 필드를 화면 정밀도로 근거에 남긴다."""
     scale = raw.get("response_scale")
     if isinstance(scale, str) and scale in _SCALE_KO:
         result.notes.append(f"반응 척도: {_SCALE_KO[scale]}")
-    result.number("조정 R²", raw.get("adj_r_squared"), digits=3)
+    _tag_computed(result, "조정 R²", raw.get("adj_r_squared"), digits=3)
     for row in _rows(raw.get("continuous_assessments"))[:12]:
         label = str(row.get("label") or row.get("name") or "입력").strip()[:40]
         if not label:
@@ -839,7 +850,7 @@ def _prediction_screen_fields(result: ScreenEvidence, raw: dict) -> None:
         result.notes.append(f"외삽 수준: {extrap}")
     duan = raw.get("duan_factor")
     if isinstance(duan, (int, float)) and not isinstance(duan, bool) and math.isfinite(float(duan)):
-        result.number("Duan 보정계수", float(duan), digits=3)
+        _tag_computed(result, "Duan 보정계수", float(duan), digits=3)
     year = _whole_number(raw.get("price_base_year"))
     if year is not None:
         result.number("가격 기준 연도", year, "년")
@@ -878,22 +889,29 @@ def _prediction_sign(raw: dict) -> str | None:
 def _prediction(result: ScreenEvidence, raw: dict, unit: str) -> None:
     result.context["화면"] = "조건별 추정"
     result.notes.append(f"추정값은 열린 회귀모형에 입력 조건을 넣은 결과다. 단위는 {unit}이다.")
-    # 복합 예측만 화면과 같이 만원 정수로 넘긴다. 토지 지역회귀의 만원/㎡는 그대로 둔다.
-    round_money = unit == "만원"
-    hidden = round_money and prediction_amounts_hidden(raw)
-    if hidden:
-        note = prediction_hide_note(raw)
-        if note:
-            result.notes.append(note)
+    if unit == "만원":
+        from app.ai.structured_context import normalize_prediction, register_prediction_bundle
+
+        view = normalize_prediction(raw)
+        if view.rejected_bundle:
+            result.context["묶음 거부"] = True
+        if view.bundle is not None:
+            register_prediction_bundle(result, view.bundle, hidden=view.hidden, hide_note=view.hide_note)
+            return
+        hidden = view.hidden
+        if hidden:
+            if view.hide_note:
+                result.notes.append(view.hide_note)
+        else:
+            for key, label in _AMOUNT_KEYS:
+                result.number(label, screen_round_manwon(view.amounts.get(key)), unit)
     else:
+        hidden = False
         for key, label in _AMOUNT_KEYS:
-            value = raw.get(key)
-            if round_money:
-                value = screen_round_manwon(value)
-            result.number(label, value, unit)
-    if round_money:
+            result.number(label, raw.get(key), unit)
+    if unit == "만원":
         # 글 근거로 넣으면 {{current.fN}} 인용이 빈칸이 되고, 0.80만 있으면 모델이 쓴 80%는 근거 없는 숫자가 된다.
-        percent = interval_percent(raw.get("interval_level"))
+        percent = interval_percent(view.interval_level)
         if percent is not None:
             result.number("범위 수준", percent, "%")
             result.context["범위 수준"] = f"{percent}%"
@@ -901,7 +919,8 @@ def _prediction(result: ScreenEvidence, raw: dict, unit: str) -> None:
     result.number("적합 표본", raw.get("regression_n") if raw.get("regression_n") is not None else raw.get("n"), "건")
     if hidden:
         return
-    sign = _prediction_sign(raw)
+    nested = raw.get("prediction") if unit == "만원" and view.source == "nested" else None
+    sign = _prediction_sign(nested if isinstance(nested, dict) else raw)
     if sign == "nonpositive":
         # B-01: 음수·0 추정을 「추정금액」으로 단정하지 않는다.
         result.notes.append(
@@ -1008,6 +1027,43 @@ def _sources(message: str, current: ScreenEvidence, previous: ScreenEvidence | N
     # 자료의 가용성을 질문 키워드로 제한하지 않는다. 모델이 대화 맥락으로 선택한다.
     return {"current": current, **({"base": current.base} if current.base else {}),
             **({"previous": previous} if previous else {})}
+
+
+def _without_computed_prediction(evidence: ScreenEvidence | None) -> ScreenEvidence | None:
+    """PredictionCard의 계수·적합도·검증·단가만 뺀 사본. 다른 패널은 그대로 둔다."""
+    if evidence is None or evidence.context.get("panel") != "PredictionCard":
+        return evidence
+    facts: list[str] = []
+    values: dict[int, str] = {}
+    text_ids: set[int] = set()
+    for index, fact in enumerate(evidence.facts):
+        if index in evidence.computed_fact_ids:
+            continue
+        new_index = len(facts)
+        facts.append(fact)
+        if index in evidence.values:
+            values[new_index] = evidence.values[index]
+        if index in evidence.text_fact_ids:
+            text_ids.add(new_index)
+    notes = [note for index, note in enumerate(evidence.notes) if index not in evidence.computed_note_ids]
+    return replace(
+        evidence,
+        facts=facts,
+        values=values,
+        text_fact_ids=text_ids,
+        notes=notes,
+        computed_fact_ids=set(),
+        computed_note_ids=set(),
+    )
+
+
+def suppress_rejected_prediction_history(current: ScreenEvidence, previous: ScreenEvidence | None, message: str) -> ScreenEvidence | None:
+    """거부된 현재 묶음이 다른 적합의 계산 근거를 보충하지 않게 한다."""
+    if not current.context.get("묶음 거부") or _ASKS_PREVIOUS.search(message or ""):
+        return previous
+    if current.base is not None:
+        current.base = _without_computed_prediction(current.base)
+    return _without_computed_prediction(previous)
 
 
 def _without_symbolic_constants(text: str) -> str:
@@ -1426,7 +1482,67 @@ def _render(draft: dict, sources: dict[str, ScreenEvidence], issues: list[str] |
             return f"{scope}의 {fact}"
         return fact if full else value
 
-    displayed = _REF.sub(insert, answer).strip()
+    def _opens_emphasis(index: int) -> bool:
+        end = index
+        while end > 0 and answer[end - 1] in "*_":
+            end -= 1
+        marker = answer[end:index]
+        if marker not in {"*", "**", "***", "__"}:
+            return False
+        if end == 0:
+            return True
+        return answer[end - 1] in " \t\n\r([{~>,\"'`"
+
+    def _needs_gap(index: int) -> bool:
+        if index <= 0:
+            return False
+        previous = answer[index - 1]
+        # 쉼표는 이미 구분자다. ~ 는 구간, 여는 괄호·공백·줄 시작도 그대로 둔다.
+        if previous in " \t\n\r(~,":
+            return False
+        # 여는 굵게·기울임·밑줄 바로 뒤는 띄우지 않는다.
+        return not _opens_emphasis(index)
+
+    def _needs_tail_gap(index: int) -> bool:
+        if index >= len(answer):
+            return False
+        nxt = answer[index]
+        if nxt.isdigit() or nxt in "+-":
+            return True
+        # 마침표는 문장 끝이면 그대로 두고, 소수로 이어지면 값과 뗀다.
+        return nxt == "." and index + 1 < len(answer) and answer[index + 1].isdigit()
+
+    def present(source: str) -> str:
+        pieces: list[str] = []
+        cursor = 0
+        matches = list(_REF.finditer(source))
+        index = 0
+        while index < len(matches):
+            start = index
+            while start + 1 < len(matches) and matches[start].end() == matches[start + 1].start():
+                start += 1
+            current = matches[index]
+            pieces.append(source[cursor:current.start()])
+            shown = [insert(matches[item]) for item in range(index, start + 1)]
+            visible = [item for item in shown if item]
+            if len(matches[index:start + 1]) >= 2 and len(visible) >= 2:
+                gap = " " if _needs_gap(current.start()) else ""
+                piece = gap + "(" + ", ".join(visible) + ")"
+            else:
+                parts: list[str] = []
+                for item, match in enumerate(matches[index:start + 1]):
+                    gap = " " if shown[item] and _needs_gap(match.start()) else ""
+                    parts.append(gap + shown[item])
+                piece = "".join(parts)
+            pieces.append(piece)
+            cursor = matches[start].end()
+            if piece.strip() and _needs_tail_gap(cursor):
+                pieces.append(" ")
+            index = start + 1
+        pieces.append(source[cursor:])
+        return "".join(pieces)
+
+    displayed = present(answer).strip()
     if any(int(ref.rsplit("f", 1)[1]) in sources[references[ref][0]].text_fact_ids for ref in ids):
         displayed = re.sub(r"[ \t]+([.,;:!?])", r"\1", displayed)
     if not displayed:
@@ -1572,6 +1688,7 @@ def _answer_land(req: AiChatRequest, session: AiSession, question: QuestionLog) 
     if previous is not None and not current.facts and not _ASKS_PREVIOUS.search(req.message):
         # 새로고침 등으로 지금 화면 통계가 비었는데 이전 분석 숫자로 답하지 않는다(T7).
         previous = None
+    previous = suppress_rejected_prediction_history(current, previous, req.message)
     sources = _sources(req.message, current, previous)
     if "previous" in sources:
         from app.ai.feature_filter import add_used

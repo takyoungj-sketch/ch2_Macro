@@ -2237,11 +2237,57 @@ def nonpositive_estimate_flags(
     return nonpositive, negative_lower, notes
 
 
+_CATEGORY_LINKS = (
+    ("zone_type", "zone_type_dummy", "zone_types", "zone_reference", "zone_"),
+    ("building_use", "building_use_dummy", "building_uses", "building_use_reference", "use_"),
+    ("structure_group", "structure_dummy", "structure_groups", "structure_reference", "struct_"),
+    ("road_width_label", "road_width_dummy", "road_width_labels", "road_width_reference", "road_"),
+    ("predict_asset_type", "asset_type_dummy", "asset_types", "asset_type_reference", "atype_"),
+    ("region_leaf", "region_leaf_dummy", "region_leaves", "region_reference", "loc_"),
+)
+
+
+def build_input_design_map(meta: DesignMeta, vars_spec: RegressionVariableSpec, req: RegressionPredictRequest, x_row: pd.DataFrame) -> dict:
+    """입력값이 설계행렬에서 차지한 열. `_input_to_x_row`가 만든 행을 읽는다."""
+    row = x_row.iloc[0]
+    continuous = [
+        {"input_name": name, "column": name, "log_transformed": name in meta.log_x_columns}
+        for name in meta.feature_columns
+        if name in meta.continuous_ranges
+    ]
+    categories = []
+    for kind, flag, levels_attr, ref_attr, prefix in _CATEGORY_LINKS:
+        if not getattr(vars_spec, flag, False):
+            continue
+        levels = list(getattr(meta, levels_attr) or [])
+        if not levels:
+            continue
+        reference = getattr(meta, ref_attr)
+        raw = getattr(req, kind, None)
+        entered = raw is not None and str(raw) != ""
+        selected = raw or reference or levels[0]
+        active = [
+            column for column in meta.feature_columns
+            if column not in meta.continuous_ranges and str(column).startswith(prefix) and float(row[column]) == 1.0
+        ]
+        column = active[0] if len(active) == 1 else None
+        categories.append({
+            "kind": kind,
+            "entered": entered,
+            "selected_value": str(selected),
+            "reference": reference,
+            "column": column,
+            "coefficient_row": column is not None,
+        })
+    return {"intercept": "const", "continuous_columns": continuous, "categories": categories}
+
+
 def predict_regression(conn, req: RegressionPredictRequest) -> RegressionPredictResponse:
     import statsmodels.api as sm
 
-    from app.built.regression.extrapolation import assess_prediction, should_suppress_y_hat
-    from app.built.schemas import ContinuousExtrapolation
+    from app.built.regression.extrapolation import assess_continuous, assess_prediction, should_suppress_y_hat
+    from app.built.regression.unit_price import build_unit_estimates
+    from app.built.schemas import ContinuousExtrapolation, PredictInputRange
 
     scale = req.response_scale
     refit = req.pool_refit
@@ -2306,6 +2352,9 @@ def predict_regression(conn, req: RegressionPredictRequest) -> RegressionPredict
         if refit is not None:
             require_model_signature(refit.model_signature, context.model_signature)
         require_model_signature(req.expected_model_signature, context.model_signature)
+        verified_model_signature = context.model_signature
+    else:
+        verified_model_signature = None
 
     verdict = judge_exog(model.model.exog)
     if verdict.tier == "blocked":
@@ -2377,6 +2426,18 @@ def predict_regression(conn, req: RegressionPredictRequest) -> RegressionPredict
         )
         for a in assessments
     ]
+    pi_upper = _back_transform(float(row["obs_ci_upper"]), scale)
+    ci_upper = _back_transform(float(row["mean_ci_upper"]), scale) * smear
+    input_ranges = []
+    for name, (lo, hi) in meta.continuous_ranges.items():
+        raw_value = inputs.get(name)
+        if raw_value is None:
+            continue
+        assessed = assess_continuous(name, _CONT_LABELS.get(name, name), lo, hi, float(raw_value))
+        input_ranges.append(PredictInputRange(
+            name=assessed.name, label=assessed.label, value=assessed.value,
+            min=assessed.lo, max=assessed.hi, level=assessed.level, inside=assessed.level == 0,
+        ))
 
     return RegressionPredictResponse(
         admin_level=req.admin_level,
@@ -2384,9 +2445,9 @@ def predict_regression(conn, req: RegressionPredictRequest) -> RegressionPredict
         n=n,
         y_hat=y_hat,
         pi_lower=pi_lower,
-        pi_upper=_back_transform(float(row["obs_ci_upper"]), scale),
+        pi_upper=pi_upper,
         ci_lower=ci_lower,
-        ci_upper=_back_transform(float(row["mean_ci_upper"]), scale) * smear,
+        ci_upper=ci_upper,
         interval_level=interval_level,
         duan_factor=duan,
         price_base_year=year_index.base_year if year_index is not None else None,
@@ -2397,4 +2458,15 @@ def predict_regression(conn, req: RegressionPredictRequest) -> RegressionPredict
         negative_lower_bound=negative_lower,
         continuous_assessments=cont_out,
         warnings=warnings,
+        input_ranges=input_ranges,
+        unit_estimates=build_unit_estimates(
+            hidden=suppressed,
+            amounts={"estimate": y_hat, "pi_lower": pi_lower, "pi_upper": pi_upper, "ci_lower": ci_lower, "ci_upper": ci_upper},
+            land_area=req.land_area,
+            gross_area=req.gross_area,
+            nonpositive_estimate=nonpositive,
+            negative_lower_bound=negative_lower,
+        ),
+        verified_model_signature=verified_model_signature,
+        input_design_map=build_input_design_map(meta, req.variables, req, x_new),
     )
