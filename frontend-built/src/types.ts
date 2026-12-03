@@ -820,6 +820,57 @@ export interface ContinuousExtrapolation {
   bound_ratio: number;
 }
 
+export interface PredictInputRange {
+  name: string;
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  level: number;
+  inside: boolean;
+}
+
+export interface DesignContinuousColumn {
+  input_name: string;
+  column: string;
+  log_transformed?: boolean;
+}
+
+export interface DesignCategoryLink {
+  kind: string;
+  entered: boolean;
+  selected_value: string;
+  reference?: string | null;
+  column?: string | null;
+  coefficient_row?: boolean;
+}
+
+export interface InputDesignMap {
+  intercept?: string;
+  continuous_columns?: DesignContinuousColumn[];
+  categories?: DesignCategoryLink[];
+}
+
+export interface UnitAreaStatus {
+  basis: "land_area" | "gross_area";
+  status: "ok" | "missing" | "non_positive" | "non_finite" | "non_representable";
+  area_m2?: number | null;
+}
+
+export interface UnitEstimateValue {
+  basis: "land_area" | "gross_area";
+  per: "m2" | "pyeong";
+  stat: "estimate" | "pi_lower" | "pi_upper" | "ci_lower" | "ci_upper";
+  value: number;
+  unit?: "만원/㎡" | "만원/평";
+  area_m2?: number;
+}
+
+export interface UnitEstimates {
+  areas?: UnitAreaStatus[];
+  values?: UnitEstimateValue[];
+}
+
 export interface RegressionPredictResponse {
   admin_level: "sigungu" | "gu" | "eupmyeondong" | "beopjungri";
   scope_label?: string | null;
@@ -830,9 +881,15 @@ export interface RegressionPredictResponse {
   ci_lower: number;
   ci_upper: number;
   interval_level?: number;
+  duan_factor?: number | null;
+  price_base_year?: number | null;
   response_scale?: ResponseScale;
   extrapolation_level?: number;
   y_hat_suppressed?: boolean;
+  input_ranges?: PredictInputRange[];
+  unit_estimates?: UnitEstimates | null;
+  verified_model_signature?: string | null;
+  input_design_map?: InputDesignMap | null;
   /** B-01: 점추정 ≤ 0 — 선형식 계산 결과(값은 그대로 표시) */
   nonpositive_estimate?: boolean;
   /** B-01: 점추정 > 0, 구간 하한 < 0 */

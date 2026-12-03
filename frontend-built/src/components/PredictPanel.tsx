@@ -14,7 +14,7 @@ import { useMutation } from "@tanstack/react-query";
 import { contentSignature } from "../../../shared/regression-ui/signature";
 import clsx from "clsx";
 import AnalysisHelpPanel from "./AnalysisHelpPanel";
-import { buildBuiltPredictionContext } from "../api/aiClient";
+import { publishedBuiltPredictionContext } from "../api/aiContext";
 import { PublishAiContext } from "@ch2/ai-assistant/ActiveAiView";
 import { predictRegression } from "../api/client";
 import { conflictDetail, RERUN_REGRESSION_HINT } from "../utils/regressionConflict";
@@ -234,15 +234,17 @@ export default function PredictPanel({
   useEffect(() => { resetPrediction(); }, [predictionSignature, resetPrediction]);
   const currentPrediction = predictM.data?.inputSignature === requestSignature ? predictM.data : undefined;
 
-  const aiPredictionContext = useMemo(() => {
-    if (!currentPrediction || !selected) return null;
-    return buildBuiltPredictionContext(currentPrediction, {
-      regionLabel: selected.scope_label ?? regionLabel,
+  const aiPredictionContext = useMemo(() => publishedBuiltPredictionContext(
+    selected,
+    predictM.data,
+    requestSignature,
+    {
+      regionLabel: selected?.scope_label ?? regionLabel,
       assetType,
-      regressionN: selected.n,
-      adjR2: selected.adj_r_squared,
-    });
-  }, [currentPrediction, selected, regionLabel, assetType]);
+      regressionN: selected?.n,
+      adjR2: selected?.adj_r_squared,
+    },
+  ), [predictM.data, requestSignature, selected, regionLabel, assetType]);
 
   const runPredict = useCallback(() => {
     if (!selected?.predict_options) return;
