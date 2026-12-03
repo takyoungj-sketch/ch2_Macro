@@ -36,7 +36,7 @@ def _spec(**flags):
 
 def _rows(n, *, year, month, age, dong=None, area=None, effect=0.0, seed=0):
     rng = np.random.default_rng(seed)
-    a = np.full(n, 84.0) if area is not None else rng.uniform(40, 120, n)
+    a = np.full(n, float(area)) if area is not None else rng.uniform(40, 120, n)
     return pd.DataFrame({
         "transaction_id": np.arange(seed * 1000, seed * 1000 + n),
         "exclusive_area": a,
@@ -48,6 +48,10 @@ def _rows(n, *, year, month, age, dong=None, area=None, effect=0.0, seed=0):
         "dong": dong,
         "asset_type": "apartment",
     })
+
+
+def test_rows_uses_specified_area():
+    assert _rows(3, year=2024, month=3, age=10, area=60.0)["exclusive_area"].tolist() == [60.0] * 3
 
 
 def _fit(df, **flags):
@@ -190,13 +194,13 @@ def test_predict_without_excluded_area_input_matches_area_disabled_model():
 def test_predict_allows_known_excluded_period_but_rejects_unknown_period():
     df = pd.concat(
         [
-            _rows(30, year=2024, month=3, age=10, area=60.0, seed=1),
-            _rows(30, year=2024, month=9, age=10, area=80.0, seed=2),
+            _rows(30, year=2024, month=3, age=10, effect=0, seed=0).assign(exclusive_area=60.0),
+            _rows(30, year=2024, month=9, age=10, effect=100, seed=1).assign(exclusive_area=80.0),
         ],
         ignore_index=True,
     )
     req, fit = _fit(df, contract_period=True)
-    assert any(e.column == "time_2024H2" for e in fit.excluded_variables)
+    assert [e.column for e in fit.excluded_variables] == ["time_2024H2"]
 
     excluded = engine.predict_regression(
         df,
@@ -208,6 +212,7 @@ def test_predict_allows_known_excluded_period_but_rejects_unknown_period():
         req,
         CollectiveRegressionPredictInputs(exclusive_area=80, contract_period="2024H1"),
     )
+    assert excluded["y_hat"] == pytest.approx(81180.3)
     assert excluded["y_hat"] == pytest.approx(reference["y_hat"])
     assert any("모형에서 제외되어 기준 범주로 계산했습니다" in w for w in excluded["warnings"])
     with pytest.raises(ValueError, match="모형에 포함된 거래시점을 선택해 주세요"):
@@ -310,8 +315,8 @@ def test_cohort_predict_api_allows_known_excluded_period(monkeypatch):
 
     one = pd.concat(
         [
-            _rows(30, year=2024, month=3, age=10, area=60.0, seed=1),
-            _rows(30, year=2024, month=9, age=10, area=80.0, seed=2),
+            _rows(30, year=2024, month=3, age=10, effect=0, seed=0).assign(exclusive_area=60.0),
+            _rows(30, year=2024, month=9, age=10, effect=100, seed=1).assign(exclusive_area=80.0),
         ],
         ignore_index=True,
     )
@@ -348,7 +353,59 @@ def test_cohort_predict_api_allows_known_excluded_period(monkeypatch):
     result = cohort_router.cohort_regression_predict(body, object())
 
     assert result.n == len(df)
+    assert result.y_hat == pytest.approx(81180.3)
     assert any("모형에서 제외되어 기준 범주로 계산했습니다" in w for w in result.warnings)
+
+
+def test_excluded_dong_note_matches_exact_dong_column():
+    df = pd.concat(
+        [
+            _rows(15, year=2024, month=3, age=10, dong="1", seed=1, effect=0),
+            _rows(15, year=2024, month=3, age=10, dong="2", seed=2, effect=100),
+            _rows(15, year=2024, month=9, age=10, dong="1", seed=3, effect=200),
+            _rows(15, year=2024, month=9, age=10, dong="2", seed=4, effect=300),
+            _rows(15, year=2026, month=9, age=10, dong="11", seed=5, effect=400),
+        ],
+        ignore_index=True,
+    )
+    req, fit = _fit(df, contract_period=True, dong=True)
+    assert any(e.column == "dong_11" for e in fit.excluded_variables)
+
+    reference_dong = engine.predict_regression(
+        df,
+        req,
+        CollectiveRegressionPredictInputs(exclusive_area=80, dong="1", contract_period="2026H2"),
+    )
+    excluded_dong = engine.predict_regression(
+        df,
+        req,
+        CollectiveRegressionPredictInputs(exclusive_area=80, dong="11", contract_period="2026H2"),
+    )
+
+    assert reference_dong["y_hat"] == pytest.approx(80377.6)
+    assert not any("동 11은(는) 모형에서 제외되어" in w for w in reference_dong["warnings"])
+    assert any("동 11은(는) 모형에서 제외되어" in w for w in excluded_dong["warnings"])
+
+
+def test_excluded_floor_note_is_restored_for_selected_floor():
+    df = pd.concat(
+        [
+            _rows(30, year=2024, month=3, age=10, seed=1).assign(floor=1),
+            _rows(30, year=2024, month=9, age=10, seed=2).assign(floor=5),
+        ],
+        ignore_index=True,
+    )
+    req, fit = _fit(df, contract_period=True, floor=True, floor_mode="dummy")
+    assert any(e.column == "floor_5" for e in fit.excluded_variables)
+
+    result = engine.predict_regression(
+        df,
+        req,
+        CollectiveRegressionPredictInputs(exclusive_area=80, floor=5, contract_period="2024H2"),
+    )
+
+    assert result["y_hat"] == pytest.approx(80012.1)
+    assert any("5층은(는) 모형에서 제외되어" in w for w in result["warnings"])
 
 
 def test_predict_still_requires_age_when_age_remains_in_design():
