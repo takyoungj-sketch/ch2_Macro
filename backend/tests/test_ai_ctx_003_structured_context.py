@@ -434,3 +434,40 @@ def test_adjacent_references_are_separated_without_changing_spaced_lists():
     text = _shown("p는{{current.f0}}{{current.f1}}.", "0.001 미만", "0.001 미만")
     assert text == "p는 (0.001 미만, 0.001 미만)."
 
+
+def test_reference_boundaries_keep_units_and_split_following_numbers():
+    assert _shown("계수는 {{current.f0}}42입니다.", "42") == "계수는 42 42입니다."
+    assert _shown("계수 {{current.f0}}0.0003입니다.", "0.0003") == "계수 0.0003 0.0003입니다."
+    assert _shown("계수는 {{current.f0}}-0.0237입니다.", "-0.0237") == "계수는 -0.0237 -0.0237입니다."
+    assert _shown("계수는 {{current.f0}}+42입니다.", "42") == "계수는 42 +42입니다."
+    assert _shown("계수는 {{current.f0}}.0003입니다.", "0.0003") == "계수는 0.0003 .0003입니다."
+    indexed = ScreenEvidence(context={"scope": {"region_label": "청주시"}, "panel": "PredictionCard", "app": "built"})
+    for i in range(31):
+        indexed.facts.append("표시 0")
+        indexed.values[i] = "0"
+    indexed.facts[30] = "표시 0.0003"
+    indexed.values[30] = "0.0003"
+    rendered = _render(
+        {"kind": "screen", "answer": "**{{current.f30}}**입니다. 계수 {{current.f30}}0.0003입니다."},
+        {"current": indexed},
+        policy=number_policy("계수", {"current": indexed}),
+    )
+    assert rendered is not None
+    assert rendered[0] == "**0.0003**입니다. 계수 0.0003 0.0003입니다."
+    assert _shown("**{{current.f0}}**입니다.", "0.0003") == "**0.0003**입니다."
+    assert _shown("**{{current.f0}}{{current.f1}}**", "0.0003", "0.0003") == "**(0.0003, 0.0003)**"
+    assert _shown("*{{current.f0}}*", "0.0003") == "*0.0003*"
+    assert _shown("__{{current.f0}}__", "0.0003") == "__0.0003__"
+    assert _shown("{{current.f0}},{{current.f1}}", "0.0003", "0.0003") == "0.0003,0.0003"
+    assert _shown("{{current.f0}}~{{current.f1}}", "4,000만원", "1억") == "4,000만원~1억"
+    assert _shown("({{current.f0}})", "0.0003") == "(0.0003)"
+    assert _shown("값은 {{current.f0}}.", "0.0003") == "값은 0.0003."
+    assert _shown("비율은 {{current.f0}}입니다.", "80%") == "비율은 80%입니다."
+    assert _shown("금액은 {{current.f0}}입니다.", "42만원") == "금액은 42만원입니다."
+    assert _shown("{{current.f0}}만원", "42만원") == "42만원"
+    assert _shown("{{current.f0}}%", "80%") == "80%"
+    bare = _value_evidence("42")
+    policy = number_policy("계수", {"current": bare})
+    assert _render({"kind": "screen", "answer": "{{current.f0}}%"}, {"current": bare}, policy=policy) is None
+    assert _render({"kind": "screen", "answer": "{{current.f0}}만원"}, {"current": bare}, policy=policy) is None
+

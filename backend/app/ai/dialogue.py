@@ -1482,12 +1482,35 @@ def _render(draft: dict, sources: dict[str, ScreenEvidence], issues: list[str] |
             return f"{scope}의 {fact}"
         return fact if full else value
 
+    def _opens_emphasis(index: int) -> bool:
+        end = index
+        while end > 0 and answer[end - 1] in "*_":
+            end -= 1
+        marker = answer[end:index]
+        if marker not in {"*", "**", "***", "__"}:
+            return False
+        if end == 0:
+            return True
+        return answer[end - 1] in " \t\n\r([{~>,\"'`"
+
     def _needs_gap(index: int) -> bool:
         if index <= 0:
             return False
         previous = answer[index - 1]
-        # ~ 는 구간 구분자라 값을 떼지 않는다. 공백·여는 괄호·줄 시작도 그대로 둔다.
-        return previous not in " \t\n\r(~"
+        # 쉼표는 이미 구분자다. ~ 는 구간, 여는 괄호·공백·줄 시작도 그대로 둔다.
+        if previous in " \t\n\r(~,":
+            return False
+        # 여는 굵게·기울임·밑줄 바로 뒤는 띄우지 않는다.
+        return not _opens_emphasis(index)
+
+    def _needs_tail_gap(index: int) -> bool:
+        if index >= len(answer):
+            return False
+        nxt = answer[index]
+        if nxt.isdigit() or nxt in "+-":
+            return True
+        # 마침표는 문장 끝이면 그대로 두고, 소수로 이어지면 값과 뗀다.
+        return nxt == "." and index + 1 < len(answer) and answer[index + 1].isdigit()
 
     def present(source: str) -> str:
         pieces: list[str] = []
@@ -1504,12 +1527,17 @@ def _render(draft: dict, sources: dict[str, ScreenEvidence], issues: list[str] |
             visible = [item for item in shown if item]
             if len(matches[index:start + 1]) >= 2 and len(visible) >= 2:
                 gap = " " if _needs_gap(current.start()) else ""
-                pieces.append(gap + "(" + ", ".join(visible) + ")")
+                piece = gap + "(" + ", ".join(visible) + ")"
             else:
+                parts: list[str] = []
                 for item, match in enumerate(matches[index:start + 1]):
                     gap = " " if shown[item] and _needs_gap(match.start()) else ""
-                    pieces.append(gap + shown[item])
+                    parts.append(gap + shown[item])
+                piece = "".join(parts)
+            pieces.append(piece)
             cursor = matches[start].end()
+            if piece.strip() and _needs_tail_gap(cursor):
+                pieces.append(" ")
             index = start + 1
         pieces.append(source[cursor:])
         return "".join(pieces)
