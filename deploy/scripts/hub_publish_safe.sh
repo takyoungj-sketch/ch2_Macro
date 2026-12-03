@@ -3,14 +3,37 @@
 # Usage: sudo bash /opt/ch2_Macro/deploy/scripts/hub_publish_safe.sh [--confirm-deletions]
 set -euo pipefail
 
-HUB_SRC="${HUB_SRC:-/opt/ch2_Macro/deploy/hub}"
-HUB_DEST="${HUB_DEST:-/var/www/ch2data-hub}"
+CANON_HUB_SRC="/opt/ch2_Macro/deploy/hub"
+CANON_HUB_DEST="/var/www/ch2data-hub"
+CANON_DEPLOY_HUB="/opt/ch2_Macro/deploy/scripts/deploy-hub.sh"
 BACKUP_ROOT="${BACKUP_ROOT:-/opt/ch2_Macro/deploy_backup}"
-DEPLOY_HUB="${DEPLOY_HUB:-/opt/ch2_Macro/deploy/scripts/deploy-hub.sh}"
 PUBLIC_BASE="${PUBLIC_BASE:-https://ch2data.com}"
 CONFIRM=0
 BACKUP=""
+BACKUP_VERIFIED=0
 temps=()
+
+if [[ "${HUB_PUBLISH_TEST:-}" == "1" ]]; then
+  HUB_SRC="${HUB_SRC:-$CANON_HUB_SRC}"
+  HUB_DEST="${HUB_DEST:-$CANON_HUB_DEST}"
+  DEPLOY_HUB="${DEPLOY_HUB:-$CANON_DEPLOY_HUB}"
+else
+  if [[ -n "${HUB_SRC:-}" && "$HUB_SRC" != "$CANON_HUB_SRC" ]]; then
+    echo "stop: HUB_SRC is fixed: $CANON_HUB_SRC" >&2
+    exit 1
+  fi
+  if [[ -n "${HUB_DEST:-}" && "$HUB_DEST" != "$CANON_HUB_DEST" ]]; then
+    echo "stop: HUB_DEST is fixed: $CANON_HUB_DEST" >&2
+    exit 1
+  fi
+  if [[ -n "${DEPLOY_HUB:-}" && "$DEPLOY_HUB" != "$CANON_DEPLOY_HUB" ]]; then
+    echo "stop: DEPLOY_HUB is fixed outside test mode" >&2
+    exit 1
+  fi
+  HUB_SRC="$CANON_HUB_SRC"
+  HUB_DEST="$CANON_HUB_DEST"
+  DEPLOY_HUB="$CANON_DEPLOY_HUB"
+fi
 
 cleanup() {
   local item
@@ -34,8 +57,12 @@ rollback_line() {
 
 die() {
   echo "$*" >&2
-  if [[ -n "$BACKUP" && -d "$BACKUP" ]]; then
-    rollback_line >&2
+  if [[ "$BACKUP_VERIFIED" == 1 ]]; then
+    if [[ -n "$BACKUP" && -d "$BACKUP" ]]; then
+      rollback_line >&2
+    fi
+  elif [[ -n "$BACKUP" && -d "$BACKUP" ]]; then
+    echo "보관 검증 실패 — 공개 루트는 바뀌지 않았다. 이 보관 폴더로 되돌리지 말 것" >&2
   fi
   exit 1
 }
@@ -83,6 +110,7 @@ step_a() {
   if [[ "$src_n" != "$dest_n" ]]; then
     die "stop: backup file count $dest_n != public file count $src_n"
   fi
+  BACKUP_VERIFIED=1
   echo "BACKUP=$BACKUP"
   echo "BACKUP_FILES=$src_n"
 }
@@ -145,8 +173,8 @@ step_c() {
     cat "$left" >&2
     die "stop: public python cleanup is incomplete"
   fi
-  cp "$files" "$BACKUP/moved-py.list"
-  cp "$dirs" "$BACKUP/moved-pycache.list"
+  cp "$files" "$moved/moved-py.list"
+  cp "$dirs" "$moved/moved-pycache.list"
 }
 
 step_d() {
@@ -167,7 +195,15 @@ step_d() {
     die "stop: rsync dry-run failed"
   fi
   cat "$dry"
-  if grep -F '*deleting' "$dry" > "$matches"; then
+  if [[ ! -f "$dry" || ! -r "$dry" ]]; then
+    die "stop: rsync dry-run output is unreadable"
+  fi
+  local grep_code
+  set +e
+  grep -F '*deleting' "$dry" > "$matches"
+  grep_code=$?
+  set -e
+  if [[ "$grep_code" -eq 0 ]]; then
     if [[ "$CONFIRM" -ne 1 ]]; then
       echo "stop: rsync would delete files. Review the list and re-run with --confirm-deletions." >&2
       cat "$matches" >&2
@@ -175,12 +211,22 @@ step_d() {
     fi
     echo "==> deletions confirmed"
     cat "$matches"
+  elif [[ "$grep_code" -ne 1 ]]; then
+    die "stop: deletion list could not be read"
   fi
 }
 
 step_e() {
+  if [[ "${HUB_PUBLISH_TEST:-}" == "1" ]]; then
+    if [[ "$DEPLOY_HUB" == "$CANON_DEPLOY_HUB" || ! -f "$DEPLOY_HUB" ]]; then
+      die "stop: test mode refuses the real deploy-hub.sh"
+    fi
+    echo "==> test deploy-hub"
+    bash "$DEPLOY_HUB"
+    return 0
+  fi
   echo "==> deploy-hub.sh"
-  CH2_ALLOW_SERVER_DEPLOY=1 bash "$DEPLOY_HUB"
+  CH2_ALLOW_SERVER_DEPLOY=1 bash "$CANON_DEPLOY_HUB"
 }
 
 http_code() {
@@ -222,9 +268,29 @@ step_f() {
   expect_code "$PUBLIC_BASE/privacy/" 200
   expect_code "$PUBLIC_BASE/account-delete/" 200
   expect_code "$PUBLIC_BASE/learn/stats/" 200
-  list="$BACKUP/moved-py.list"
+  list="$BACKUP/learn-stats-scripts/moved-py.list"
   n=0
-  if [[ -f "$list" ]]; then
+  if [[ ! -s "$list" ]]; then
+    make_temp
+    list=$LAST_TEMP
+    if [[ -d "$HUB_SRC/learn/stats" ]]; then
+      if ! find "$HUB_SRC/learn/stats" -type f -name '*.py' -print > "$list"; then
+        die "stop: source python inventory failed"
+      fi
+    else
+      : > "$list"
+    fi
+    while IFS= read -r rel || [[ -n "${rel:-}" ]]; do
+      [[ -z "${rel:-}" ]] && continue
+      rel="${rel#"$HUB_SRC"/}"
+      url="$PUBLIC_BASE/$rel"
+      expect_code "$url" 404
+      n=$((n + 1))
+      if [[ "$n" -ge 3 ]]; then
+        break
+      fi
+    done < "$list"
+  else
     while IFS= read -r rel || [[ -n "${rel:-}" ]]; do
       [[ -z "${rel:-}" ]] && continue
       rel="${rel#"$HUB_DEST"/}"
@@ -236,7 +302,7 @@ step_f() {
       fi
     done < "$list"
   fi
-  list="$BACKUP/moved-pycache.list"
+  list="$BACKUP/learn-stats-scripts/moved-pycache.list"
   if [[ -f "$list" ]]; then
     while IFS= read -r rel || [[ -n "${rel:-}" ]]; do
       [[ -z "${rel:-}" ]] && continue
@@ -265,7 +331,9 @@ main() {
   step_d
   step_e
   step_f
-  rollback_line
+  if [[ "$BACKUP_VERIFIED" == 1 ]]; then
+    rollback_line
+  fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
