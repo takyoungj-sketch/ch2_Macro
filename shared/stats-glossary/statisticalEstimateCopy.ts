@@ -22,12 +22,20 @@ export function intervalPercent(level: number = 0.95): 70 | 80 | 95 {
   return 95;
 }
 
-export function outsideIntervalPhrase(level: number = 0.95): string {
+export type IntervalObservationUnit = "거래" | "단지";
+
+export function outsideIntervalPhrase(
+  level: number = 0.95,
+  unit: IntervalObservationUnit = "거래",
+): string {
   const percent = intervalPercent(level);
-  const assumption = `모형의 가정이 맞다면, 비슷한 거래를 반복해서 예측할 때 약 ${percent}%는 이 범위 안에 들어옵니다`;
-  if (percent === 70) return `${assumption}(10건 중 약 3건은 범위 밖일 수 있습니다)`;
-  if (percent === 80) return `${assumption}(10건 중 약 2건은 범위 밖일 수 있습니다)`;
-  return `${assumption}(20건 중 약 1건은 범위 밖일 수 있습니다)`;
+  const assumption =
+    unit === "단지"
+      ? `모형의 가정이 맞다면, 비슷한 조건의 단지 중 약 ${percent}%는 중앙단가가 이 범위 안에 들어옵니다`
+      : `모형의 가정이 맞다면, 비슷한 거래를 반복해서 예측할 때 약 ${percent}%는 이 범위 안에 들어옵니다`;
+  if (percent === 70) return `${assumption}(${unit === "단지" ? "10곳" : "10건"} 중 약 3${unit === "단지" ? "곳" : "건"}은 범위 밖일 수 있습니다)`;
+  if (percent === 80) return `${assumption}(${unit === "단지" ? "10곳" : "10건"} 중 약 2${unit === "단지" ? "곳" : "건"}은 범위 밖일 수 있습니다)`;
+  return `${assumption}(${unit === "단지" ? "20곳" : "20건"} 중 약 1${unit === "단지" ? "곳" : "건"}은 범위 밖일 수 있습니다)`;
 }
 
 export function meanRangeLabel(level: number = 0.95): string {
@@ -91,3 +99,19 @@ export const INTERVAL_READING = [
   "로그 모형은 평균 보정 때문에 추정값이 범위의 가운데가 아닐 수 있습니다.",
   "쌍둥이 지역 거래를 합쳐도 범위가 항상 좁아지지는 않습니다.",
 ] as const;
+
+export function collectiveIntervalReading(unit: IntervalObservationUnit = "거래"): readonly string[] {
+  const unitReading =
+    unit === "단지"
+      ? "평균 추정범위는 이 조건 단지들의 평균 중앙단가의 불확실성이고, 개별 예측범위는 단지 하나의 중앙단가 범위입니다. 개별 거래가격 범위가 아닙니다."
+      : "평균 추정범위는 이 조건 거래들의 평균 가격 수준의 불확실성이고, 개별 예측범위는 거래 한 건의 가격대입니다.";
+  return [
+    "범위는 모형이 맞고 오차가 일정하다고 가정해 계산한 통계 범위입니다. 가격을 보증하지 않으며 감정평가가 아닙니다.",
+    "수준(70·80·95%)은 모형의 이론적 포함 비율이며 실제 적중률을 보증하지 않습니다.",
+    "수준을 바꿔도 추정값과 모형 정확도는 그대로이고 범위의 폭만 달라집니다. 수준을 낮추면 범위가 좁아 보이지만, 모형의 가정이 맞다면 범위 밖이 늘어납니다. 보수적으로 보려면 95%를 고르세요.",
+    unitReading,
+    "가격대에 따라 실제로 범위에 들어오는 비율이 다를 수 있습니다. 특히 가격이 아주 낮거나 높은 쪽은 범위를 벗어나는 경우가 더 많을 수 있습니다.",
+    "표본이 작거나 입력 조건이 학습 자료 범위 밖이면 범위를 믿기 어렵습니다.",
+    "로그 모형은 평균 보정 때문에 추정값이 범위의 가운데가 아닐 수 있습니다.",
+  ] as const;
+}

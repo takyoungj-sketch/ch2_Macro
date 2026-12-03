@@ -340,6 +340,7 @@ export async function predictCommercialRegression(
   clusterKey: string,
   body: ClusterScopeParams & {
     expected_model_signature?: string;
+    interval_level?: 0.7 | 0.8 | 0.95 | null;
     exclude_outliers_iqr?: boolean;
     experiment?: boolean;
     model_type?: RegressionModelType;
@@ -362,6 +363,7 @@ export async function predictCommercialRegression(
     `/clusters/${clusterKey}/regression/predict`,
     {
         expected_model_signature: body.expected_model_signature,
+      interval_level: body.interval_level,
       contract_date_from: body.contract_date_from,
       contract_date_to: body.contract_date_to,
       variables: {
@@ -516,6 +518,7 @@ export async function runCommercialCohortRegression(
 export async function predictCommercialCohortRegression(
   body: CommercialCohortBody & {
     expected_model_signature?: string;
+    interval_level?: 0.7 | 0.8 | 0.95 | null;
     exclude_outliers_iqr?: boolean;
     model_type?: RegressionModelType;
     inputs: CommercialRegressionPredictInputs;
@@ -524,6 +527,7 @@ export async function predictCommercialCohortRegression(
 ): Promise<CommercialRegressionPredictResponse> {
   const { data } = await api.post<CommercialRegressionPredictResponse>("/analysis/cohort/regression/predict", {
     expected_model_signature: body.expected_model_signature,
+    interval_level: body.interval_level,
     variables: {
       gross_area: true,
       building_age: true,

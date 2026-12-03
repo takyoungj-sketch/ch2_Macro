@@ -1,9 +1,15 @@
 import numpy as np
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 
 from app.collective.regression import engine
-from app.collective.schemas import CollectiveRegressionRequest, CollectiveRegressionSpec, CollectiveRegressionPredictInputs
+from app.collective.schemas import (
+    CollectiveRegressionPredictInputs,
+    CollectiveRegressionPredictRequest,
+    CollectiveRegressionRequest,
+    CollectiveRegressionSpec,
+)
 
 
 def fixture():
@@ -71,3 +77,52 @@ def test_unknown_category_does_not_silently_use_reference():
     with pytest.raises(ValueError, match="권리유형"):
         engine.predict_regression(df, req, CollectiveRegressionPredictInputs(
             exclusive_area=85, building_age=10, housing_subtype="다른모형의범주"))
+
+
+def test_prediction_interval_level_changes_only_ranges_and_is_returned():
+    df, req = fixture()
+    inputs = CollectiveRegressionPredictInputs(exclusive_area=85, building_age=10)
+    outputs = [
+        engine.predict_regression(
+            df,
+            CollectiveRegressionPredictRequest(
+                **req.model_dump(),
+                inputs=inputs,
+                interval_level=level,
+            ),
+            inputs,
+        )
+        for level in (0.70, 0.80, 0.95)
+    ]
+    assert [out["interval_level"] for out in outputs] == [0.70, 0.80, 0.95]
+    assert [out["y_hat"] for out in outputs] == pytest.approx([outputs[0]["y_hat"]] * 3)
+    ci_widths = [out["ci_upper"] - out["ci_lower"] for out in outputs]
+    pi_widths = [out["pi_upper"] - out["pi_lower"] for out in outputs]
+    assert ci_widths[0] < ci_widths[1] < ci_widths[2]
+    assert pi_widths[0] < pi_widths[1] < pi_widths[2]
+    assert "interval_level" not in CollectiveRegressionRequest.model_fields
+    for bad in (0.50, 0.90, 1.0):
+        with pytest.raises(ValidationError):
+            CollectiveRegressionPredictRequest(**req.model_dump(), interval_level=bad)
+
+
+def test_omitted_prediction_interval_matches_explicit_95_without_changing_fit():
+    df, req = fixture()
+    inputs = CollectiveRegressionPredictInputs(exclusive_area=85, building_age=10)
+    _, _, _, before = engine._run_regression_core(df, req)
+    omitted = engine.predict_regression(
+        df,
+        CollectiveRegressionPredictRequest(**req.model_dump()),
+        inputs,
+    )
+    explicit = engine.predict_regression(
+        df,
+        CollectiveRegressionPredictRequest(**req.model_dump(), interval_level=0.95),
+        inputs,
+    )
+    for key in ("y_hat", "ci_lower", "ci_upper", "pi_lower", "pi_upper", "interval_level"):
+        assert omitted[key] == pytest.approx(explicit[key])
+    _, _, _, after = engine._run_regression_core(df, req)
+    assert before.analysis.model_signature == after.analysis.model_signature
+    assert before.r_squared == pytest.approx(after.r_squared)
+    assert before.coefficients == after.coefficients

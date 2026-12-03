@@ -1304,13 +1304,14 @@ def _price_intervals(
     *,
     model_type: ModelType,
     smear: float,
+    interval_level: float = 0.95,
 ) -> tuple[float, float | None, float | None, float | None, float | None]:
-    """원척도 점추정 + 95% 평균 CI · 개별 PI. 로그식 평균 CI는 Duan smearing."""
+    """원척도 점추정 + 선택 수준 평균 CI · 개별 PI. 로그식 평균 CI는 Duan smearing."""
     x_df = x1c.reindex(columns=model.params.index, fill_value=0.0)
     raw = float(np.asarray(model.predict(x_df), dtype=float)[0])
     y_hat = float(np.exp(raw) * smear) if model_type == "log" else raw
     try:
-        row = model.get_prediction(x_df).summary_frame(alpha=0.05).iloc[0]
+        row = model.get_prediction(x_df).summary_frame(alpha=1.0 - interval_level).iloc[0]
         if model_type == "log":
             ci_lo = float(np.exp(float(row["mean_ci_lower"])) * smear)
             ci_hi = float(np.exp(float(row["mean_ci_upper"])) * smear)
@@ -2065,6 +2066,7 @@ def predict_regional(
         x1c,
         model_type=req.model_type,
         smear=float(fitted.get("smear") or 1.0),
+        interval_level=0.95 if getattr(req, "interval_level", None) is None else float(req.interval_level),
     )
 
     contrib: list[dict[str, Any]] = []
@@ -2096,6 +2098,7 @@ def predict_regional(
         "ci_upper": round(ci_hi, 1) if ci_hi is not None else None,
         "pi_lower": round(pi_lo, 1) if pi_lo is not None else None,
         "pi_upper": round(pi_hi, 1) if pi_hi is not None else None,
+        "interval_level": 0.95 if getattr(req, "interval_level", None) is None else float(req.interval_level),
         "warnings": warnings,
         "contributions": contrib,
     }

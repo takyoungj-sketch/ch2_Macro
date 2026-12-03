@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import AnalysisSummary, { primaryCaution } from "../../../shared/regression-ui/AnalysisSummary";
 import { DetailAnalysis, SummaryHeading } from "../../../shared/regression-ui/ReadingLayout";
 import ValidationStatus from "../../../shared/regression-ui/ValidationStatus";
@@ -27,18 +27,25 @@ import ZoneCaution from "./ZoneCaution";
 import CollectiveModelRecommend from "./CollectiveModelRecommend";
 import DraggableModalShell from "./DraggableModalShell";
 import {
+  collectiveIntervalReading,
+  outsideIntervalPhrase,
   ESTIMATE_COPY,
+  LINEAR_INTERVAL_WARNING,
   MetricWithHelp,
   StatisticalEstimateCaption,
-  StatisticalEstimateDisclaimer,
   StatisticalEstimateRangeRow,
 } from "@ch2/stats-glossary";
 import AnalysisHelpPanel from "./AnalysisHelpPanel";
 import { ASSET_LABELS } from "../types";
 import { parseResidentialAssetKinds } from "../utils/residentialAssetTypes";
 import { countSignificantCoefficients } from "../utils/collectiveRegressionFormat";
+import {
+  shouldAcceptIntervalResponse,
+  shouldRequestIntervalPrediction,
+} from "../utils/collectiveHelpPresentation";
 import { APT_TWIN_REGION_HELP } from "../utils/residentialAnalysisHelp";
 import { FLAT_SIDO_ADDR2_TOKEN } from "../utils/flatSidoRegion";
+import CollectiveIntervalHelp from "./CollectiveIntervalHelp";
 
 type Props = {
   addr1: string;
@@ -59,6 +66,9 @@ function regressionKinds(assetType: string) {
 }
 
 const VIRTUAL_KEY = "__virtual__";
+const INTERVAL_LEVELS = [0.7, 0.8, 0.95] as const;
+type IntervalLevel = (typeof INTERVAL_LEVELS)[number];
+type RegionalPredictionWithSignature = Awaited<ReturnType<typeof predictRegionalRegression>> & { inputSignature: string };
 
 function emptyPredictInputs(): RegionalRegressionPredictInputs {
   return {};
@@ -446,6 +456,11 @@ export default function RegionalRegressionModal(props: Props) {
   );
   const [pickKey, setPickKey] = useState(VIRTUAL_KEY);
   const [inputs, setInputs] = useState<RegionalRegressionPredictInputs>({});
+  const [intervalLevel, setIntervalLevel] = useState<IntervalLevel>(0.8);
+  const [pendingIntervalLevel, setPendingIntervalLevel] = useState<IntervalLevel | null>(null);
+  const selectedIntervalLevelRef = useRef<IntervalLevel>(intervalLevel);
+  const pendingIntervalLevelRef = useRef<IntervalLevel | null>(null);
+  const [individualOpen, setIndividualOpen] = useState(false);
 
   const body = useMemo<RegionalRegressionRunRequest>(
     () => ({
@@ -570,19 +585,67 @@ export default function RegionalRegressionModal(props: Props) {
   const currentRequest = effectiveTab === "twin" ? twinRequest : body;
   const data = runShown.data;
   const conditionsChanged = Boolean(data && data.requestSignature !== contentSignature(currentRequest));
-  const predictionSignature = contentSignature({ request: currentRequest, inputs, model: data?.analysis?.model_signature });
+  const predictionSignature = contentSignature({
+    request: currentRequest,
+    inputs,
+    model: data?.analysis?.model_signature,
+  });
   const predM = useMutation({
-    mutationFn: async (req: RegionalRegressionRunRequest) => {
+    mutationFn: async ({ req, requestedLevel }: { req: RegionalRegressionRunRequest; requestedLevel?: IntervalLevel }) => {
       if (conditionsChanged) throw new Error("분석 조건이 바뀌었습니다. 아래 결과는 이전 조건으로 계산했습니다.");
-      const signature = predictionSignature;
-      return { ...await predictRegionalRegression({ ...req, inputs, expected_model_signature: data?.analysis?.model_signature }), inputSignature: signature };
+      const level = requestedLevel ?? intervalLevel;
+      const signature = contentSignature({
+        request: req,
+        inputs,
+        model: data?.analysis?.model_signature,
+      });
+      return {
+        ...await predictRegionalRegression({
+          ...req,
+          inputs,
+          expected_model_signature: data?.analysis?.model_signature,
+          interval_level: level,
+        }),
+        inputSignature: signature,
+      };
     },
   });
+  const [lastPrediction, setLastPrediction] = useState<RegionalPredictionWithSignature>();
+  const requestPrediction = (requestedLevel?: IntervalLevel) => {
+    const req = effectiveTab === "twin" && twinRequest ? twinRequest : body;
+    if (!req) return;
+    const level = requestedLevel ?? selectedIntervalLevelRef.current;
+    pendingIntervalLevelRef.current = level;
+    setPendingIntervalLevel(level);
+    predM.mutate({ req, requestedLevel: level });
+  };
+  useEffect(() => {
+    const response = predM.data;
+    if (!response) return;
+    const selectedLevel = selectedIntervalLevelRef.current;
+    if (!shouldAcceptIntervalResponse(response.interval_level, selectedLevel)) {
+      if (pendingIntervalLevelRef.current !== selectedLevel && currentRequest) {
+        pendingIntervalLevelRef.current = selectedLevel;
+        setPendingIntervalLevel(selectedLevel);
+        predM.mutate({ req: currentRequest, requestedLevel: selectedLevel });
+      }
+      return;
+    }
+    pendingIntervalLevelRef.current = null;
+    setPendingIntervalLevel(null);
+    setLastPrediction(response);
+  }, [predM.data]);
   // 입력·적합 모형이 바뀌면 이전 요청의 오류와 진행 상태도 무효화한다.
   const resetPrediction = predM.reset;
-  useEffect(() => { resetPrediction(); }, [predictionSignature, resetPrediction]);
+  useEffect(() => {
+    resetPrediction();
+    pendingIntervalLevelRef.current = null;
+    setPendingIntervalLevel(null);
+    setLastPrediction(undefined);
+  }, [predictionSignature, resetPrediction]);
   const currentPrediction = !conditionsChanged && !runShown.isPending
-    && predM.data?.inputSignature === predictionSignature ? predM.data : undefined;
+    && lastPrediction?.inputSignature === predictionSignature ? lastPrediction : undefined;
+  const appliedPredictionLevel = currentPrediction?.interval_level ?? intervalLevel;
   const picked = pickKey !== VIRTUAL_KEY ? data?.fitted.find((r) => fittedKey(r) === pickKey) : undefined;
   const regionalAiContext = useMemo(() => {
     const regionLabel = data?.scope_label ?? [props.addr1, props.addr2].filter(Boolean).join(" ");
@@ -1207,7 +1270,7 @@ export default function RegionalRegressionModal(props: Props) {
                   type="button"
                   className="btn"
                   disabled={predM.isPending || runShown.isPending || conditionsChanged || (effectiveTab === "twin" && !twinRequest)}
-                  onClick={() => predM.mutate(effectiveTab === "twin" && twinRequest ? twinRequest : body)}
+                  onClick={() => requestPrediction()}
                 >
                   {predM.isPending ? "계산 중…" : "추정값 계산"}
                 </button>
@@ -1217,13 +1280,51 @@ export default function RegionalRegressionModal(props: Props) {
                       ?.detail ?? "예측에 실패했습니다."}
                   </p>
                 )}
+                {currentPrediction?.warnings.map((warning) => (
+                  <p key={`prediction-warning-${warning}`} className="text-[10px] text-amber-700 dark:text-amber-300">
+                    {warning}
+                  </p>
+                ))}
                     {currentPrediction && (
                   <div className="rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-600 p-3 space-y-2">
                     <div>
-                      <span className="text-slate-500 dark:text-slate-400 text-[10px]">
-                        {ESTIMATE_COPY.valueLabel}
-                        {currentPrediction.model_type === "log" ? " · 로그" : " · 선형"}
-                      </span>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-slate-500 dark:text-slate-400 text-[10px]">
+                          {ESTIMATE_COPY.valueLabel}
+                          {currentPrediction.model_type === "log" ? " · 로그" : " · 선형"}
+                        </span>
+                        <div className="flex items-center gap-1" aria-label="범위 수준 선택">
+                          <span className="text-[10px] text-slate-500 dark:text-slate-400">범위 수준</span>
+                          {INTERVAL_LEVELS.map((level) => (
+                            <button
+                              key={level}
+                              type="button"
+                              className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                                intervalLevel === level
+                                  ? "border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-200"
+                                  : "border-slate-300 text-slate-600 dark:border-slate-600 dark:text-slate-300"
+                              }`}
+                              aria-pressed={intervalLevel === level}
+                              title={level === 0.8 ? "처음 선택은 80%입니다." : undefined}
+                              onClick={() => {
+                                const appliedLevel = currentPrediction?.interval_level ?? intervalLevel;
+                                selectedIntervalLevelRef.current = level;
+                                setIntervalLevel(level);
+                                if (shouldRequestIntervalPrediction(level, appliedLevel, pendingIntervalLevel)) {
+                                  requestPrediction(level);
+                                }
+                              }}
+                            >
+                              {Math.round(level * 100)}
+                            </button>
+                          ))}
+                          <CollectiveIntervalHelp
+                            explain={APT_TWIN_REGION_HELP}
+                            level={appliedPredictionLevel}
+                            unit="단지"
+                          />
+                        </div>
+                      </div>
                       <div className="text-lg font-bold text-slate-800 dark:text-slate-100 tabular-nums">
                         {fmt(currentPrediction.y_hat, 0)} {currentPrediction.unit}
                       </div>
@@ -1231,22 +1332,39 @@ export default function RegionalRegressionModal(props: Props) {
                     </div>
                     {currentPrediction.ci_lower != null && currentPrediction.ci_upper != null && (
                       <div className="text-[11px] space-y-1.5 text-slate-700 dark:text-slate-300">
-                        <StatisticalEstimateRangeRow kind="mean" compact>
+                        <StatisticalEstimateRangeRow kind="mean" level={appliedPredictionLevel} compact>
                           <span className="tabular-nums">
                             {fmt(currentPrediction.ci_lower, 0)} ~ {fmt(currentPrediction.ci_upper, 0)} {currentPrediction.unit}
                           </span>
                         </StatisticalEstimateRangeRow>
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400">이 조건 단지들의 평균 중앙단가 범위입니다. 개별 단지의 중앙단가 범위가 아닙니다.</p>
                         {currentPrediction.pi_lower != null && currentPrediction.pi_upper != null && (
-                          <StatisticalEstimateRangeRow kind="individual" subject="단지" compact>
-                            <span className="tabular-nums">
-                              {fmt(currentPrediction.pi_lower, 0)} ~ {fmt(currentPrediction.pi_upper, 0)} {currentPrediction.unit}
-                            </span>
-                          </StatisticalEstimateRangeRow>
+                          <details open={individualOpen} onToggle={(event) => setIndividualOpen(event.currentTarget.open)}>
+                            <summary className="cursor-pointer text-slate-500 dark:text-slate-400">
+                              개별 단지 중앙단가 예측범위 보기 (평균 범위보다 넓습니다)
+                            </summary>
+                            <div className="pt-1">
+                              <StatisticalEstimateRangeRow kind="individual" subject="단지" level={appliedPredictionLevel} compact>
+                                <span className="tabular-nums">
+                                  {fmt(currentPrediction.pi_lower, 0)} ~ {fmt(currentPrediction.pi_upper, 0)} {currentPrediction.unit}
+                                </span>
+                              </StatisticalEstimateRangeRow>
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400">{outsideIntervalPhrase(appliedPredictionLevel, "단지")}</p>
+                            </div>
+                          </details>
                         )}
                       </div>
                     )}
-                    <StatisticalEstimateDisclaimer compact />
-                    <p className="text-[10px] text-slate-500">
+                    {currentPrediction.model_type === "linear" && <p className="text-[10px] text-amber-700 dark:text-amber-300">{LINEAR_INTERVAL_WARNING}</p>}
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400">회귀모형의 통계적 참고값이며 감정평가액이 아닙니다.</p>
+                    <details>
+                      <summary className="cursor-pointer text-[10px] text-slate-500 dark:text-slate-400">범위를 읽는 법 · 상세 주의사항</summary>
+                      <ul className="mt-1 list-disc space-y-1 pl-4 text-[10px] text-slate-500 dark:text-slate-400">
+                        {collectiveIntervalReading("단지").map((item) => <li key={item}>{item}</li>)}
+                        {currentPrediction.warnings.map((warning) => <li key={`server-${warning}`}>{warning}</li>)}
+                      </ul>
+                    </details>
+              <p className="text-[10px] text-slate-500">
                       단일 정답이 아닙니다. 식을 바꿔 가며 비교하세요.
                     </p>
                     {vars.building_age && inputs.building_age != null && inputs.building_age <= 0 && (

@@ -1,4 +1,5 @@
 import type { AnalysisExplain, ReadableHelpIntro } from "@ch2/analysis-help";
+import { collectiveIntervalReading, outsideIntervalPhrase, type IntervalObservationUnit } from "@ch2/stats-glossary";
 
 const METRICS: Record<string, ReadableHelpIntro> = {
   rolling_window: { title: "롤링 구간", summary: "직전 월말을 기준으로 최근 3년·5년·7년의 계약을 조회합니다.", points: ["계약일을 기준으로 하므로 달력 연도별 집계와 기간이 다를 수 있습니다.", "기간을 바꾸면 조회 거래 수와 분석 표본도 달라집니다."], notes: ["다른 화면의 통계와 비교할 때는 시작일·종료일이 같은지 먼저 확인해 주세요."] },
@@ -62,4 +63,38 @@ export function collectiveHelpText(text: string): string {
     .replace(/\bbaseline\b/g, "기준선").replace(/\btime_adjust\b/g, "거래시점 반영")
     .replace(/\bdrop_first\b/g, "기준 범주 제외").replace(/\bspec\b/g, "계산 기준")
     .replace(/\bFE\b/g, "고정효과");
+}
+
+export function collectiveIntervalHelp(
+  level: number,
+  unit: IntervalObservationUnit,
+): ReadableHelpIntro {
+  const percent = Math.round(level * 100);
+  return {
+    title: `${percent}% 범위 수준`,
+    summary: outsideIntervalPhrase(level, unit),
+    points: [...collectiveIntervalReading(unit)],
+    notes: ["범위 수준은 버튼 선택값보다 서버 응답을 우선해 표시합니다."],
+  };
+}
+
+export function collectiveWarningText(text: string): string {
+  return text
+    .replace(/극단 외삽/g, "학습 자료 범위를 크게 벗어난 입력")
+    .replace(/외삽/g, "학습 자료 범위 밖 입력");
+}
+
+export function shouldRequestIntervalPrediction(
+  selectedLevel: number,
+  appliedLevel: number,
+  pendingLevel: number | null | undefined,
+): boolean {
+  return selectedLevel !== appliedLevel || pendingLevel !== selectedLevel;
+}
+
+export function shouldAcceptIntervalResponse(
+  responseLevel: number,
+  selectedLevel: number,
+): boolean {
+  return responseLevel === selectedLevel;
 }

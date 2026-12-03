@@ -485,6 +485,7 @@ class CollectiveRegressionRequest(BaseModel):
 class CollectiveRegressionPredictRequest(CollectiveRegressionRequest):
     expected_model_signature: Optional[str] = None
     inputs: CollectiveRegressionPredictInputs = Field(default_factory=CollectiveRegressionPredictInputs)
+    interval_level: Optional[Literal[0.70, 0.80, 0.95]] = None
 
 
 class CohortRegressionPredictRequest(CollectiveRegressionPredictRequest):
@@ -501,6 +502,7 @@ class CollectiveRegressionPredictResponse(BaseModel):
     ci_lower: float
     ci_upper: float
     unit_price_hat: Optional[float] = None
+    interval_level: float = 0.95
     warnings: list[str] = Field(default_factory=list)
 
 

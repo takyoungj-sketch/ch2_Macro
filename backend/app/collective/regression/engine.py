@@ -2226,7 +2226,8 @@ def predict_regression(
 
     if not prediction_is_identified(model.model.exog, x_df.iloc[0].to_numpy()):
         raise ValueError("이 조건은 계수가 한 값으로 정해지지 않아 예측하지 않습니다.")
-    frame = model.get_prediction(x_df).summary_frame(alpha=0.05)
+    interval_level = 0.95 if getattr(req, "interval_level", None) is None else float(req.interval_level)
+    frame = model.get_prediction(x_df).summary_frame(alpha=1.0 - interval_level)
     row = frame.iloc[0]
 
     warnings = _extrapolation_warnings(meta, inputs)
@@ -2267,5 +2268,6 @@ def predict_regression(
         "ci_lower": round(ci_lower, 1),
         "ci_upper": round(ci_upper, 1),
         "unit_price_hat": unit_hat,
+        "interval_level": interval_level,
         "warnings": warnings,
     }
