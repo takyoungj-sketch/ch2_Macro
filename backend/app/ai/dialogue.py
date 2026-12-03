@@ -815,12 +815,20 @@ def _whole_number(value: Any) -> int | None:
     return int(value)
 
 
+def _tag_computed(result: ScreenEvidence, *args: Any, **kwargs: Any) -> None:
+    """예측 카드의 적합·보정 수치는 다른 적합의 보충에서 빼도록 표시한다."""
+    before = len(result.facts)
+    result.number(*args, **kwargs)
+    if len(result.facts) > before:
+        result.computed_fact_ids.add(len(result.facts) - 1)
+
+
 def _prediction_screen_fields(result: ScreenEvidence, raw: dict) -> None:
     """요청에 이미 있는 예측 필드를 화면 정밀도로 근거에 남긴다."""
     scale = raw.get("response_scale")
     if isinstance(scale, str) and scale in _SCALE_KO:
         result.notes.append(f"반응 척도: {_SCALE_KO[scale]}")
-    result.number("조정 R²", raw.get("adj_r_squared"), digits=3)
+    _tag_computed(result, "조정 R²", raw.get("adj_r_squared"), digits=3)
     for row in _rows(raw.get("continuous_assessments"))[:12]:
         label = str(row.get("label") or row.get("name") or "입력").strip()[:40]
         if not label:
@@ -842,7 +850,7 @@ def _prediction_screen_fields(result: ScreenEvidence, raw: dict) -> None:
         result.notes.append(f"외삽 수준: {extrap}")
     duan = raw.get("duan_factor")
     if isinstance(duan, (int, float)) and not isinstance(duan, bool) and math.isfinite(float(duan)):
-        result.number("Duan 보정계수", float(duan), digits=3)
+        _tag_computed(result, "Duan 보정계수", float(duan), digits=3)
     year = _whole_number(raw.get("price_base_year"))
     if year is not None:
         result.number("가격 기준 연도", year, "년")

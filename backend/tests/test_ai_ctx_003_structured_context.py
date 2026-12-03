@@ -375,3 +375,26 @@ def test_array_basis_skips_the_row_only():
     assert "50.0만원/㎡" in "\n".join(evidence.facts)
     normalize_prediction({"structured": bundle, "unit_estimates": {"values": {"basis": ["land_area"]}}})
 
+
+def test_flat_adjusted_r2_and_duan_leave_a_rejected_current_question():
+    rejected = _bundle()
+    rejected["model"]["signature"] = "fit-b"
+    flat = {"y_hat": 900, "pi_lower": 800, "pi_upper": 1000, "ci_lower": 850, "ci_upper": 950, "adj_r_squared": 0.741, "duan_factor": 1.125}
+    current = _screen(AiContext(
+        app="built", panel="PredictionCard", scope={"region_label": "대소읍"},
+        facts={"structured": rejected, "y_hat": 1000, "base_screen": {
+            "panel": "PredictionCard", "scope": {"region_label": "대소읍"}, "facts": flat,
+        }},
+    ))
+    previous = _screen(AiContext(app="built", panel="PredictionCard", scope={"region_label": "대소읍"}, facts=flat))
+    quiet = suppress_rejected_prediction_history(current, previous, "이 추정 알려줘")
+    sources = _sources("이 추정 알려줘", current, quiet)
+    combined = "\n".join(sources["base"].facts + sources["previous"].facts)
+    assert "조정 R² 0.741" not in combined
+    assert "Duan 보정계수 1.125" not in combined
+    assert "모형 추정값 900만원" in "\n".join(quiet.facts)
+    asked = suppress_rejected_prediction_history(current, previous, "아까 분석의 적합도는?")
+    kept = "\n".join(asked.facts)
+    assert "조정 R² 0.741" in kept
+    assert "Duan 보정계수 1.125" in kept
+
