@@ -386,6 +386,74 @@ export function publishedBuiltPredictionContext(
   return buildBuiltPredictionContext(prediction, { ...opts, regression });
 }
 
+function assessmentRows(raw: unknown) {
+  return copyRows(raw, (row) => {
+    const copy: Record<string, unknown> = {};
+    put(copy, "label", text(row.label));
+    put(copy, "name", text(row.name));
+    put(copy, "value", finite(row.value));
+    put(copy, "min", finite(row.min));
+    put(copy, "max", finite(row.max));
+    put(copy, "level", finite(row.level));
+    return copy;
+  });
+}
+
+function warningLines(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => text(item) !== undefined);
+}
+
+function nestedPrediction(raw: unknown): Record<string, unknown> | undefined {
+  const source = record(raw);
+  if (!source) return undefined;
+  const copy: Record<string, unknown> = {};
+  for (const key of ["y_hat", "pi_lower", "pi_upper", "ci_lower", "ci_upper", "interval_level", "extrapolation_level", "duan_factor", "price_base_year", "n", "regression_n", "adj_r_squared"]) {
+    put(copy, key, finite(source[key]));
+  }
+  put(copy, "response_scale", text(source.response_scale));
+  put(copy, "admin_level", text(source.admin_level));
+  for (const key of ["y_hat_suppressed", "nonpositive_estimate", "negative_lower_bound"]) {
+    put(copy, key, flag(source[key]));
+  }
+  const warnings = warningLines(source.warnings);
+  if (warnings.length > 0) copy.warnings = warnings;
+  return filled(copy);
+}
+
+/** 평면 경로는 서버가 읽는 키만 담는다. 예측 응답을 통째로 펼치지 않는다. */
+function flatPredictionFacts(
+  predict: RegressionPredictResponse,
+  opts: { regressionN?: number; adjR2?: number | null },
+): Record<string, unknown> {
+  const source = record(predict) ?? {};
+  const facts: Record<string, unknown> = {
+    y_hat: screenManwon(predict.y_hat),
+    pi_lower: screenManwon(predict.pi_lower),
+    pi_upper: screenManwon(predict.pi_upper),
+    ci_lower: screenManwon(predict.ci_lower),
+    ci_upper: screenManwon(predict.ci_upper),
+    interval_level: predict.interval_level,
+    regression_n: opts.regressionN,
+    adj_r_squared: opts.adjR2 ?? undefined,
+  };
+  for (const key of ["extrapolation_level", "duan_factor", "price_base_year", "n"]) {
+    put(facts, key, finite(source[key]));
+  }
+  put(facts, "response_scale", text(source.response_scale));
+  put(facts, "admin_level", text(source.admin_level));
+  for (const key of ["y_hat_suppressed", "nonpositive_estimate", "negative_lower_bound"]) {
+    put(facts, key, flag(source[key]));
+  }
+  const warnings = warningLines(source.warnings);
+  if (warnings.length > 0) facts.warnings = warnings;
+  const assessments = assessmentRows(source.continuous_assessments);
+  if (assessments.length > 0) facts.continuous_assessments = assessments;
+  const nested = nestedPrediction(source.prediction);
+  if (nested) facts.prediction = nested;
+  return facts;
+}
+
 export function buildBuiltPredictionContext(
   predict: RegressionPredictResponse,
   opts: {
@@ -397,8 +465,6 @@ export function buildBuiltPredictionContext(
     regression?: RegressionLevelResult;
   },
 ): AiContextPayload {
-  const flat = { ...predict } as RegressionPredictResponse & Record<string, unknown>;
-  delete flat.structured;
   const structured = opts.regression ? buildStructuredPrediction(opts.regression, predict, opts.assetType) : undefined;
   return {
     app: "built",
@@ -409,15 +475,7 @@ export function buildBuiltPredictionContext(
       asset_type: opts.assetType,
     },
     facts: {
-      ...flat,
-      y_hat: screenManwon(predict.y_hat),
-      pi_lower: screenManwon(predict.pi_lower),
-      pi_upper: screenManwon(predict.pi_upper),
-      ci_lower: screenManwon(predict.ci_lower),
-      ci_upper: screenManwon(predict.ci_upper),
-      interval_level: predict.interval_level,
-      regression_n: opts.regressionN,
-      adj_r_squared: opts.adjR2 ?? undefined,
+      ...flatPredictionFacts(predict, opts),
       ...(structured ? { structured } : {}),
     },
   };

@@ -16,7 +16,7 @@ require.extensions[".ts"] = function compileTypeScript(mod, filename) {
   mod._compile(output, filename);
 };
 
-const { buildStructuredPrediction, publishedBuiltPredictionContext } = require("../src/api/aiContext.ts");
+const { buildStructuredPrediction, buildBuiltPredictionContext, publishedBuiltPredictionContext } = require("../src/api/aiContext.ts");
 const { contentSignature } = require("../../shared/regression-ui/signature.ts");
 
 const ALLOWED = new Set([
@@ -187,6 +187,40 @@ function requestSignature(regBody, intervalLevel, model = "fit-a") {
 
 const body = { region_code: "41590", variables: { gross_area: true }, selected_twin_codes: [] };
 const opts = { regionLabel: "대소읍", assetType: "commercial", regressionN: 50, adjR2: 0.6954 };
+
+test("평면 게시는 서버가 읽는 키만 남긴다", () => {
+  const junk = {
+    transaction_id: "TX-999",
+    residuals: { points: [{ tx_id: "PT-1", y: 2 }] },
+    influential: [{ transaction_id: "INF-1" }],
+    failures: [{ code: "SECRET-FOLD" }],
+    explain: { summary: "설명 원문 LEAK-EXPLAIN" },
+    continuous_assessments: [{ name: "gross_area", label: "연면적", value: 180, min: 40, max: 800, level: 0, bound_ratio: 9 }],
+  };
+  const fit = regression();
+  fit.residuals.points = [{ tx_id: "PT-1" }];
+  fit.residuals.influential = [{ transaction_id: "INF-1" }];
+  fit.analysis.metrics[1].validation.failures = [{ code: "SECRET-FOLD" }];
+  const current = requestSignature(body, 0.8);
+  const posted = publishedBuiltPredictionContext(
+    fit,
+    { ...prediction(junk), inputSignature: current },
+    current,
+    opts,
+  );
+  const dumped = JSON.stringify(posted);
+  for (const secret of ["TX-999", "PT-1", "INF-1", "SECRET-FOLD", "LEAK-EXPLAIN", "bound_ratio"]) {
+    assert.equal(dumped.includes(secret), false, secret);
+  }
+  assert.equal(posted.facts.continuous_assessments[0].label, "연면적");
+  assert.equal(posted.facts.adj_r_squared, 0.6954);
+  const flat = buildBuiltPredictionContext(prediction({ ...junk, verified_model_signature: null }), {
+    regionLabel: "대소읍", assetType: "commercial", regressionN: 50, adjR2: 0.6954, regression: fit,
+  });
+  assert.equal(flat.facts.structured, undefined);
+  assert.equal(flat.facts.adj_r_squared, 0.6954);
+  assert.equal(JSON.stringify(flat).includes("TX-999"), false);
+});
 
 test("요청 서명이 같은 실행만 게시하고 평면 금액 반올림은 유지한다", () => {
   const current = requestSignature(body, 0.8);
