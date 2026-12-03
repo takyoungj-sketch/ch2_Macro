@@ -95,7 +95,7 @@
       <header class="hero hero--document">
         <p class="hero__eyebrow">CH2 Pro</p>
         <h1 class="hero__title">웹 구독</h1>
-        <p class="hero__lead">CH2 월 구독은 10,000원입니다. 이용 상태는 서버가 알려 주는 값만 표시합니다.</p>
+        <p class="hero__lead">CH2 구독은 월 10,000원이며 Macro와 FieldNote 유료 기능을 포함합니다. 이용 상태는 서버가 알려 주는 값만 표시합니다.</p>
       </header>
 
       <main class="policy-card">
@@ -224,7 +224,7 @@
         const reason = status && status.reason;
         if (newSubscriptionClosed()) return "지금은 새 구독을 받지 않습니다.";
         if (state === "admin") return "관리자 계정은 결제 없이 이용합니다.";
-        if (!tossEnabled) return "토스 테스트 키가 서버에 설정되면 구독 버튼이 활성화됩니다.";
+        if (!tossEnabled) return "현재 카드 구독을 준비 중입니다.";
         if (reason === "payment_processing") return "결제 결과를 확인하는 중입니다.";
         if (reason === "payment_failed" || billing === "failed") return "카드를 다시 등록하면 결제가 진행됩니다.";
         if (billing === "scheduled_canceled") return "체험이 끝나는 날 첫 결제를 하지 않습니다. 해지 시점에 첫 결제가 이미 처리 중이었다면 그 결제는 진행되고, 이번 기간은 이용하며 다음 자동결제부터 멈춥니다.";
@@ -259,14 +259,14 @@
         if (plan) {
           const card = document.createElement("div");
           card.className = "plan-card";
-          card.innerHTML = `<h3>CH2 월 구독</h3><p>${plan.price.toLocaleString()}원 / 월</p>`;
+          card.innerHTML = `<h3>CH2 월 구독 · Macro와 FieldNote 포함</h3><p>${plan.price.toLocaleString()}원 / 월</p>`;
           const actions = document.createElement("div");
           actions.className = "pay-actions";
           const cardBtn = document.createElement("button");
           cardBtn.type = "button";
           cardBtn.className = "btn-pay btn-pay--card";
           const closed = newSubscriptionClosed();
-          cardBtn.textContent = closed || !tossEnabled ? "카드 구독 준비 중" : "카드로 구독하기";
+          cardBtn.textContent = closed ? "신규 구독 일시 중지" : !tossEnabled ? "카드 구독 준비 중" : "CH2 카드 구독하기";
           cardBtn.disabled = closed || !tossEnabled || !me;
           cardBtn.addEventListener("click", () => startBilling(plan));
           actions.append(cardBtn);
