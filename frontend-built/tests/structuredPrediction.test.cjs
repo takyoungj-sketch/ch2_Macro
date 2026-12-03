@@ -46,6 +46,7 @@ function regression() {
       model_signature: "fit-a",
       response_scale: "log",
       target: "price",
+      target_unit: "만원",
       fit_years: [2025, 2021],
       variables: [{ name: "gross_area", state: "included" }, { name: "zone_type_dummy", state: "not_in_model" }],
       metrics: [
@@ -96,7 +97,7 @@ test("정상 조합은 계약 키만 담고 없는 값과 금지 항목은 뺀�
   assert.ok(structured);
   for (const key of Object.keys(structured)) assert.ok(ALLOWED.has(key), key);
   assert.equal(structured.model.signature, "fit-a");
-  assert.equal(structured.model.dependent, "price");
+  assert.equal(structured.model.dependent, "거래금액 (만원)");
   assert.equal(structured.model.transforms, undefined);
   assert.equal(structured.estimate.verified_model_signature, "fit-a");
   assert.equal(structured.estimate.y_hat, 1000.6);
@@ -125,6 +126,19 @@ test("정상 조합은 계약 키만 담고 없는 값과 금지 항목은 뺀�
   assert.equal(dumped.includes("TX-999"), false);
   assert.equal(dumped.includes("INF-1"), false);
   assert.equal(dumped.includes("SECRET-FOLD"), false);
+});
+
+test("종속변수는 화면 한글 라벨이고 price는 출력에 없다", () => {
+  const structured = buildStructuredPrediction(regression(), prediction());
+  assert.equal(structured.model.dependent, "거래금액 (만원)");
+  assert.equal(JSON.stringify(structured).includes('"price"'), false);
+  const unknown = regression();
+  unknown.analysis.target = "other_target";
+  assert.equal(buildStructuredPrediction(unknown, prediction()).model.dependent, undefined);
+  const land = regression();
+  land.analysis.target = "unit_price";
+  land.analysis.target_unit = "만원/㎡";
+  assert.equal(buildStructuredPrediction(land, prediction()).model.dependent, "토지 단가 (만원/㎡)");
 });
 
 test("계수 라벨은 화면 표와 같다", () => {

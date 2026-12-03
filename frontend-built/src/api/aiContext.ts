@@ -129,6 +129,17 @@ function filled(value: Record<string, unknown>): Record<string, unknown> | undef
   return Object.keys(value).length > 0 ? value : undefined;
 }
 
+function dependentLabel(analysis: Record<string, unknown> | undefined): string | undefined {
+  const target = analysis?.target;
+  const name = target === "complex_median_unit_price" ? "단지 중앙단가"
+    : target === "unit_price" ? "토지 단가"
+    : target === "price" ? "거래금액"
+    : undefined;
+  if (!name) return undefined;
+  const unit = text(analysis?.target_unit);
+  return unit ? `${name} (${unit})` : name;
+}
+
 function knownScale(value: unknown): ResponseScale | undefined {
   return value === "linear" || value === "log" || value === "loglog" ? value : undefined;
 }
@@ -212,7 +223,7 @@ export function buildStructuredPrediction(
   const scale = knownScale(analysis?.response_scale);
   const model: Record<string, unknown> = { signature: modelSignature };
   put(model, "response_scale", scale);
-  put(model, "dependent", text(analysis?.target));
+  put(model, "dependent", dependentLabel(analysis));
   if (Array.isArray(analysis?.transforms)) {
     const transforms = analysis.transforms.filter((item): item is string => text(item) !== undefined);
     if (transforms.length > 0) model.transforms = transforms;
