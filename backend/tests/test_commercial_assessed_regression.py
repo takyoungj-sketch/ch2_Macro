@@ -6,8 +6,15 @@
 
 import pandas as pd
 
-from app.collective_commercial.regression.engine import run_commercial_regression
-from app.collective_commercial.schemas import CommercialRegressionRequest, CommercialRegressionSpec
+from app.collective_commercial.regression.engine import (
+    predict_commercial_regression,
+    run_commercial_regression,
+)
+from app.collective_commercial.schemas import (
+    CommercialRegressionPredictInputs,
+    CommercialRegressionRequest,
+    CommercialRegressionSpec,
+)
 
 
 def _frame() -> pd.DataFrame:
@@ -72,3 +79,22 @@ def test_assessed_price_off_keeps_rows():
     names = [c.name for c in result.coefficients]
     assert "assessed_land_price" not in names
     assert result.n == 8
+
+
+def test_assessed_price_request_predicts_without_value_when_ignored():
+    inputs = CommercialRegressionPredictInputs(gross_area=84)
+    for is_shop in (True, False):
+        on = predict_commercial_regression(
+            _frame(),
+            _req(assessed=True),
+            inputs,
+            is_shop=is_shop,
+        )
+        off = predict_commercial_regression(
+            _frame(),
+            _req(assessed=False),
+            inputs,
+            is_shop=is_shop,
+        )
+        for key in ("y_hat", "ci_lower", "ci_upper", "pi_lower", "pi_upper"):
+            assert on[key] == off[key]

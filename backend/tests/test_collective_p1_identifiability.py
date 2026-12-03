@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -17,6 +18,7 @@ from sqlalchemy import text
 from app.collective.floor_index_regression import compute_residential_floor_index_regression
 from app.collective.regression import engine
 from app.collective.schemas import (
+    CohortRegressionPredictRequest,
     CollectiveRegressionPredictInputs,
     CollectiveRegressionRequest,
     CollectiveRegressionSpec,
@@ -183,6 +185,170 @@ def test_predict_without_excluded_area_input_matches_area_disabled_model():
     disabled = engine.predict_regression(df, no_area_req, inputs)
     for key in ("y_hat", "ci_lower", "ci_upper", "pi_lower", "pi_upper"):
         assert excluded[key] == pytest.approx(disabled[key], rel=1e-9, abs=1e-9)
+
+
+def test_predict_allows_known_excluded_period_but_rejects_unknown_period():
+    df = pd.concat(
+        [
+            _rows(30, year=2024, month=3, age=10, area=60.0, seed=1),
+            _rows(30, year=2024, month=9, age=10, area=80.0, seed=2),
+        ],
+        ignore_index=True,
+    )
+    req, fit = _fit(df, contract_period=True)
+    assert any(e.column == "time_2024H2" for e in fit.excluded_variables)
+
+    excluded = engine.predict_regression(
+        df,
+        req,
+        CollectiveRegressionPredictInputs(exclusive_area=80, contract_period="2024H2"),
+    )
+    reference = engine.predict_regression(
+        df,
+        req,
+        CollectiveRegressionPredictInputs(exclusive_area=80, contract_period="2024H1"),
+    )
+    assert excluded["y_hat"] == pytest.approx(reference["y_hat"])
+    assert any("모형에서 제외되어 기준 범주로 계산했습니다" in w for w in excluded["warnings"])
+    with pytest.raises(ValueError, match="모형에 포함된 거래시점을 선택해 주세요"):
+        engine.predict_regression(
+            df,
+            req,
+            CollectiveRegressionPredictInputs(exclusive_area=80, contract_period="1900H1"),
+        )
+
+
+def test_predict_allows_excluded_dong_unknown_and_restores_note():
+    df = pd.concat(
+        [
+            _rows(15, year=2024, month=3, age=10, dong="101동", seed=1),
+            _rows(15, year=2024, month=3, age=10, dong="102동", effect=500, seed=2),
+            _rows(15, year=2024, month=9, age=10, dong="101동", seed=3),
+            _rows(15, year=2024, month=9, age=10, dong="102동", effect=500, seed=4),
+            _rows(12, year=2026, month=9, age=10, dong=None, effect=900, seed=5),
+        ],
+        ignore_index=True,
+    )
+    req, fit = _fit(df, dong=True, contract_period=True)
+    assert [e.variable for e in fit.excluded_variables] == ["dong_unknown"]
+
+    result = engine.predict_regression(
+        df,
+        req,
+        CollectiveRegressionPredictInputs(
+            exclusive_area=80,
+            dong="미상",
+            contract_period="2026H2",
+        ),
+    )
+
+    assert result["n"] == len(df)
+    assert any("동 미상은(는) 모형에서 제외되어 기준 범주로 계산했습니다" in w for w in result["warnings"])
+
+
+def test_predict_excluded_inputs_do_not_emit_extrapolation_warnings():
+    age_df = pd.concat(
+        [
+            _rows(20, year=y, month=m, age=y - 2010, effect=300 * i, seed=i)
+            for i, (y, m) in enumerate([(2022, 3), (2022, 9), (2023, 3), (2023, 9)])
+        ],
+        ignore_index=True,
+    )
+    age_req, _age_fit = _fit(age_df, building_age=True, contract_period=True)
+    age_result = engine.predict_regression(
+        age_df,
+        age_req,
+        CollectiveRegressionPredictInputs(
+            exclusive_area=80,
+            building_age=99,
+            contract_period="2023H1",
+        ),
+    )
+    assert any("연식 입력은 반영하지 않았습니다" in w for w in age_result["warnings"])
+    assert not any("building_age=99" in w for w in age_result["warnings"])
+
+    area_df = pd.concat(
+        [
+            _rows(25, year=2024, month=m, age=10, area=84.0, effect=200 * i, seed=i)
+            for i, m in enumerate([3, 9])
+        ],
+        ignore_index=True,
+    )
+    area_req, _area_fit = _fit(area_df, exclusive_area=True, contract_period=True)
+    area_result = engine.predict_regression(
+        area_df,
+        area_req,
+        CollectiveRegressionPredictInputs(exclusive_area=0, contract_period="2024H2"),
+    )
+    assert any("면적 입력은 반영하지 않았습니다" in w for w in area_result["warnings"])
+    assert not any("exclusive_area=0" in w for w in area_result["warnings"])
+
+    retained_df = pd.concat(
+        [
+            _rows(20, year=y, month=m, age=10, effect=300 * i, seed=i)
+            for i, (y, m) in enumerate([(2022, 3), (2022, 9), (2023, 3), (2023, 9)])
+        ],
+        ignore_index=True,
+    )
+    retained_df["building_age"] = 10.0 + (np.arange(len(retained_df)) % 7)
+    retained_req, retained_fit = _fit(retained_df, building_age=True, contract_period=True)
+    assert retained_fit.excluded_variables == []
+    retained_result = engine.predict_regression(
+        retained_df,
+        retained_req,
+        CollectiveRegressionPredictInputs(
+            exclusive_area=500,
+            building_age=10,
+            contract_period="2023H1",
+        ),
+    )
+    assert any("exclusive_area=500" in w and "외삽" in w for w in retained_result["warnings"])
+
+
+def test_cohort_predict_api_allows_known_excluded_period(monkeypatch):
+    from app.collective import cohort_router
+
+    one = pd.concat(
+        [
+            _rows(30, year=2024, month=3, age=10, area=60.0, seed=1),
+            _rows(30, year=2024, month=9, age=10, area=80.0, seed=2),
+        ],
+        ignore_index=True,
+    )
+    df = pd.concat(
+        [
+            one.assign(building_key="a"),
+            one.assign(building_key="b", transaction_id=one["transaction_id"] + 10000),
+        ],
+        ignore_index=True,
+    )
+    monkeypatch.setattr(cohort_router, "_cohort_keys", lambda _body: ["a", "b"])
+    monkeypatch.setattr(
+        cohort_router,
+        "_cohort_regression_frame",
+        lambda _db, _body, _keys: (df, []),
+    )
+    monkeypatch.setattr(
+        cohort_router,
+        "count_recent_transactions",
+        lambda *_args, **_kwargs: len(df),
+    )
+    monkeypatch.setattr(
+        cohort_router,
+        "evaluate_analysis_gates",
+        lambda *_args, **_kwargs: SimpleNamespace(regression_eligible=True, messages=[]),
+    )
+    body = CohortRegressionPredictRequest(
+        building_keys=["a", "b"],
+        asset_type="apartment",
+        variables=_spec(contract_period=True),
+        inputs=CollectiveRegressionPredictInputs(exclusive_area=80, contract_period="2024H2"),
+    )
+
+    result = cohort_router.cohort_regression_predict(body, object())
+
+    assert result.n == len(df)
+    assert any("모형에서 제외되어 기준 범주로 계산했습니다" in w for w in result.warnings)
 
 
 def test_predict_still_requires_age_when_age_remains_in_design():

@@ -372,7 +372,7 @@ def _inputs_to_x_row(
         raise ValueError("모형에 포함된 도로를 선택해 주세요.")
     row = {c: 0.0 for c in X.columns}
     for name in ("gross_area", "building_age", "floor", "road_code"):
-        if name not in meta.continuous_ranges:
+        if name not in X.columns or name not in meta.continuous_ranges:
             continue
         value = getattr(inputs, name)
         if value is None or not np.isfinite(value):
@@ -391,7 +391,7 @@ def _inputs_to_x_row(
         row["building_age"] = float(inputs.building_age)
     if req.variables.road_code and inputs.road_code is not None:
         row["road_code"] = float(inputs.road_code)
-    if req.variables.assessed_land_price:
+    if "assessed_land_price" in X.columns and req.variables.assessed_land_price:
         if inputs.assessed_land_price is None or float(inputs.assessed_land_price) <= 0:
             raise ValueError("개별공시지가(원/㎡)를 입력해 주세요.")
         row["assessed_land_price"] = float(inputs.assessed_land_price)
