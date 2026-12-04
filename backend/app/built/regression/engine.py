@@ -2409,7 +2409,13 @@ def run_regression(conn, req: RegressionRunRequest) -> RegressionRunResponse:
     )
 
     focus = _focus_admin_level(req, addr4_city)
-    focus_df = _scope_for_level(wide_df, req, focus, addr4_city, mode, conn=conn)
+    before_iqr_scope = None
+    if before_iqr and focus == "eupmyeondong" and _has_unit_region_scope(req) and not wide_df.empty:
+        # The canonical-code filter is independent of IQR. Resolve the same units once.
+        before_iqr_scope = _scope_for_level(before_iqr[0], req, focus, addr4_city, mode, conn=conn)
+        focus_df = wide_df.loc[wide_df.index.isin(before_iqr_scope.index)]
+    else:
+        focus_df = _scope_for_level(wide_df, req, focus, addr4_city, mode, conn=conn)
     focus_df = _lock_recommendation_sample(
         focus_df, req, admin_level=focus, addr4_city=addr4_city, mode=mode, unified=unified
     )
@@ -2419,7 +2425,9 @@ def run_regression(conn, req: RegressionRunRequest) -> RegressionRunResponse:
     missing_table = None
     try:
         if before_iqr:
-            base = _scope_for_level(before_iqr[0], req, focus, addr4_city, mode, conn=conn)
+            base = before_iqr_scope
+            if base is None:
+                base = _scope_for_level(before_iqr[0], req, focus, addr4_city, mode)
             base = _lock_recommendation_sample(
                 base, req, admin_level=focus, addr4_city=addr4_city, mode=mode, unified=unified
             )
