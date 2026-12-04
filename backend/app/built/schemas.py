@@ -231,7 +231,7 @@ class RegressionRunRequest(BaseModel):
     include_partial: bool = False  # D-049 분석 기본 제외. 목록과 분리.
     # B-05: 분석 표본에서 직거래 제외 (기본 OFF). 거래목록은 전체 유지.
     exclude_direct_trades: bool = False
-    enrich: bool = False  # D-051. 기본 끄기. 켜면 표시 용도지역=필터.
+    enrich: bool = True  # IMP-010. 기본 상시 결합. false는 진단용 명시 요청.
     # 범주 빈칸. keep_unknown=미상으로 유지(기본). drop=그 식에서 해당 거래 제외.
     categorical_missing: Literal["keep_unknown", "drop"] = "keep_unknown"
     # 추천 추정. 이 블록 전체로 숫자 결측을 한 번 뺀 뒤, variables만 적합한다.
@@ -305,6 +305,39 @@ class SampleBreakdown(BaseModel):
     n_pool: int
     n_fit: int
     funnel: list[FunnelStep] = Field(default_factory=list)
+
+
+class SampleCompositionGroup(BaseModel):
+    n: int
+    median_price: Optional[float] = None
+    contract_year_counts: dict[str, int] = Field(default_factory=dict)
+    asset_type_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class SampleComposition(BaseModel):
+    excluded: Optional[SampleCompositionGroup] = None
+    retained: SampleCompositionGroup
+
+
+class CoverageVariable(BaseModel):
+    key: str
+    valid: int
+    missing: int
+    fill_rate: float
+
+
+class CoverageDropGain(BaseModel):
+    key: str
+    gain: int
+
+
+class RegressionCoverageResponse(BaseModel):
+    base_n: int
+    variables: list[CoverageVariable] = Field(default_factory=list)
+    analyzable_n: int
+    drop_gain: list[CoverageDropGain] = Field(default_factory=list)
+    iqr_note: Optional[str] = None
+    sample_composition: Optional[SampleComposition] = None
 
 
 class PredictOptions(BaseModel):
@@ -489,6 +522,7 @@ class RegressionRunResponse(BaseModel):
     include_partial: bool = False
     partial_tx_count: int = 0
     partial_n_note: Optional[str] = None
+    sample_composition: Optional[SampleComposition] = None
 
 
 class RegressionScopeResponse(BaseModel):

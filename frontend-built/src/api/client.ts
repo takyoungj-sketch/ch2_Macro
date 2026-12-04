@@ -9,6 +9,7 @@ import type {
   RegionStructure,
   RegressionRunRequest,
   RegressionRunResponse,
+  RegressionCoverageResponse,
   RegressionPredictRequest,
   RegressionPredictResponse,
   RegressionSelectionRequest,
@@ -66,7 +67,6 @@ export interface TransactionQueryParams {
   window_years?: number;
   page?: number;
   page_size?: number;
-  enrich?: boolean;
 }
 
 function toSearchParams(params: TransactionQueryParams): string {
@@ -233,7 +233,6 @@ export async function fetchScopeSampleFilters(params: {
   contract_year_to?: number;
   as_of_month?: string;
   window_years?: number;
-  enrich?: boolean;
 }): Promise<ScopeSampleFilterResponse> {
   const sp = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => {
@@ -304,6 +303,18 @@ export async function downloadBuiltTransactionsCsv(
 
 export async function runRegression(body: RegressionRunRequest) {
   const { data } = await api.post<RegressionRunResponse>("/regression/run", body);
+  return data;
+}
+
+export async function fetchRegressionCoverage(
+  body: RegressionRunRequest,
+  signal?: AbortSignal,
+) {
+  const { data } = await api.post<RegressionCoverageResponse>(
+    "/regression/coverage",
+    body,
+    { signal },
+  );
   return data;
 }
 

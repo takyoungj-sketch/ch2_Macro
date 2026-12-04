@@ -265,7 +265,7 @@ export default function BuiltTransactionListModal({
                     items={items}
                     total={total}
                     truncated={truncated}
-                    showStructure={Boolean(exportParams.enrich)}
+                    showStructure
                     showAsset={isUnifiedAsset(assetType)}
                     useLabel={isOnlyDetached(assetType) ? "주택유형" : "건축물용도"}
                     allocation={allocation}
@@ -282,7 +282,6 @@ export default function BuiltTransactionListModal({
                     items={items}
                     assetType={assetType}
                     truncated={truncated}
-                    enrich={Boolean(exportParams.enrich)}
                     allocation={allocation}
                     bands={bands}
                     rowOverrides={rowOverrides}
@@ -319,7 +318,6 @@ export default function BuiltTransactionListModal({
       <AllocationDetailDialog
         row={detailRow}
         bands={bands}
-        enrich={Boolean(exportParams.enrich)}
         override={detailId == null ? undefined : rowOverrides[detailId]}
         onOverride={patchOverride}
         onClear={(id) => {

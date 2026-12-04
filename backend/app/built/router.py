@@ -20,7 +20,7 @@ from app.built.time_scope import resolve_latest_as_of
 from app.flat_sido_region import list_addr2_for_sido
 from app.built.region_structure import detect_region_structure
 from app.region_sido import is_retired_sido_name, list_sido_names
-from app.built.regression.engine import predict_regression, run_regression
+from app.built.regression.engine import predict_regression, regression_coverage, run_regression
 from app.built.regression.selection.service import compare_regression, suggest_regression
 from app.recommendation.adapters.built import recommend_built_regression
 from app.recommendation.recommend2 import recommend2_built
@@ -48,6 +48,7 @@ from app.built.schemas import (
     RegressionCompareResponse,
     RegressionRunRequest,
     RegressionRunResponse,
+    RegressionCoverageResponse,
     RegressionScopeResponse,
     RegressionRecommendResponse,
     Recommend2Response,
@@ -200,7 +201,7 @@ def scope_sample_filters(
     contract_year_to: Optional[int] = None,
     as_of_month: Optional[str] = None,
     window_years: Optional[int] = None,
-    enrich: bool = Query(False),
+    enrich: bool = Query(True),
 ):
     """현재 지역·연도 scope 내 표본 필터 옵션(건수·연속 min/max)."""
     where, params = build_transaction_where(
@@ -318,7 +319,7 @@ def list_transactions(
     building_age_max: Optional[float] = None,
     road_code_min: Optional[float] = None,
     road_code_max: Optional[float] = None,
-    enrich: bool = Query(False),
+    enrich: bool = Query(True),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=500),
 ):
@@ -425,7 +426,7 @@ def export_transactions(
     building_age_max: Optional[float] = None,
     road_code_min: Optional[float] = None,
     road_code_max: Optional[float] = None,
-    enrich: bool = Query(False),
+    enrich: bool = Query(True),
 ):
     """목록 API와 동일 필터로 전체 거래를 CSV(UTF-8 BOM)로 반환."""
     inner_zones, outer_zones = split_zone_filter(enrich=enrich, zone_types=zone_types)
@@ -1039,6 +1040,17 @@ def regression_run(body: RegressionRunRequest, db: Session = Depends(get_built_d
         raise HTTPException(status_code=400, detail=str(e)) from e
     except ImportError as e:
         raise HTTPException(status_code=500, detail=f"statsmodels 필요: {e}") from e
+
+
+@router.post("/regression/coverage", response_model=RegressionCoverageResponse)
+def regression_coverage_route(
+    body: RegressionRunRequest,
+    db: Session = Depends(get_built_db),
+):
+    try:
+        return regression_coverage(db.connection(), body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @router.post("/regression/scope", response_model=RegressionScopeResponse)

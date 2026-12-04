@@ -42,6 +42,8 @@ from app.built.schemas import (
     RegressionVariableSpec,
     ResponseScale,
     RiPick,
+    SampleComposition,
+    SampleCompositionGroup,
     VifEntry,
 )
 
@@ -457,6 +459,8 @@ def _finalize_addr4_city(
 def _prepare_regression_scope(
     conn,
     req: RegressionRunRequest,
+    *,
+    apply_iqr: bool = True,
 ) -> tuple[pd.DataFrame, RegressionRunRequest, bool, CompareMode, int]:
     from sqlalchemy import text
 
@@ -493,7 +497,7 @@ def _prepare_regression_scope(
             or 0
         )
     wide_df = _fetch_df(conn, req, include_subregion=False)
-    if req.exclude_outliers_iqr:
+    if apply_iqr and req.exclude_outliers_iqr:
         wide_df = _iqr_filter(wide_df, "price", req.outlier_iqr_multiplier)
     wide_df.attrs["direct_excluded_n"] = direct_excluded
     addr4_city_hint = _resolve_addr4_city(conn, req, wide_df)
@@ -1346,6 +1350,161 @@ def build_sample_funnel(
     return SampleBreakdown(n_pool=n_pool, n_fit=n_fit, funnel=funnel)
 
 
+def _sample_composition_group(df: pd.DataFrame) -> SampleCompositionGroup:
+    if df.empty:
+        return SampleCompositionGroup(n=0)
+    prices = pd.to_numeric(df.get("price"), errors="coerce").dropna()
+    years = pd.to_numeric(df.get("contract_year"), errors="coerce").dropna().astype(int)
+    year_counts = {str(year): int(count) for year, count in years.value_counts().sort_index().items()}
+    type_counts = {"상가": 0, "공장": 0, "단독": 0, "다가구": 0}
+    for asset, use in zip(df.get("asset_type", pd.Series(index=df.index)), df.get("building_use", pd.Series(index=df.index))):
+        asset_name = str(asset or "").strip()
+        use_name = str(use or "").strip()
+        if asset_name == "commercial":
+            type_counts["상가"] += 1
+        elif asset_name == "factory":
+            type_counts["공장"] += 1
+        elif "다가구" in use_name:
+            type_counts["다가구"] += 1
+        elif asset_name == "detached":
+            type_counts["단독"] += 1
+    return SampleCompositionGroup(
+        n=int(len(df)),
+        median_price=float(prices.median()) if len(prices) else None,
+        contract_year_counts=year_counts,
+        asset_type_counts=type_counts,
+    )
+
+
+def build_sample_composition(df: pd.DataFrame, retained_index: pd.Index) -> SampleComposition:
+    retained = df.loc[df.index.intersection(retained_index)]
+    excluded = df.loc[df.index.difference(retained_index)]
+    return SampleComposition(
+        excluded=_sample_composition_group(excluded) if len(excluded) else None,
+        retained=_sample_composition_group(retained),
+    )
+
+
+_COVERAGE_VARIABLE_COLUMNS = {
+    "gross_area": "gross_area",
+    "land_area": "land_area",
+    "building_age": "building_age",
+    "road_code": "road_code",
+    "assessed_land_price": "assessed_land_price",
+    "road_width_dummy": "road_width_label",
+    "zone_type_dummy": "zone_type",
+    "building_use_dummy": "building_use",
+    "structure_dummy": "structure_group",
+    "asset_type_dummy": "asset_type",
+    "region_leaf_dummy": "__region__",
+}
+
+
+def _coverage_valid_mask(df: pd.DataFrame, key: str) -> pd.Series:
+    from app.regression_missing import UNKNOWN, normalize_categories
+
+    column = _COVERAGE_VARIABLE_COLUMNS.get(key)
+    if key == "region_leaf_dummy":
+        if "addr4" in df.columns and df["addr4"].astype("string").str.strip().ne("").any():
+            return df["addr4"].astype("string").str.strip().ne("")
+        if "addr3" in df.columns:
+            return df["addr3"].astype("string").str.strip().ne("")
+        return pd.Series(False, index=df.index)
+    if column is None or column not in df.columns:
+        return pd.Series(False, index=df.index)
+    if key.endswith("_dummy"):
+        return normalize_categories(df[column]).ne(UNKNOWN)
+    values = pd.to_numeric(df[column], errors="coerce")
+    if key == "assessed_land_price":
+        return values.notna() & values.gt(0)
+    return values.notna()
+
+
+def _coverage_focus(
+    conn,
+    req: RegressionRunRequest,
+) -> tuple[pd.DataFrame, RegressionRunRequest, str | None, bool]:
+    wide_df, normalized, addr4_city, mode, _ = _prepare_regression_scope(
+        conn, req, apply_iqr=False
+    )
+    normalized = _with_recommendation_missing_policy(normalized)
+    unified = is_unified(normalized.asset_type)
+    focus = _focus_admin_level(normalized, addr4_city)
+    focus_df = _scope_for_level(
+        wide_df, normalized, focus, addr4_city, mode, conn=conn
+    )
+    focus_df = _lock_recommendation_sample(
+        focus_df,
+        normalized,
+        admin_level=focus,
+        addr4_city=addr4_city,
+        mode=mode,
+        unified=unified,
+    )
+    region_col = _region_dummy_column(
+        normalized.variables,
+        focus,
+        addr4_city=addr4_city,
+    )
+    return focus_df, normalized, region_col, unified
+
+
+def regression_coverage(conn, req: RegressionRunRequest):
+    from app.built.schemas import CoverageDropGain, CoverageVariable, RegressionCoverageResponse
+
+    df, normalized, region_col, unified = _coverage_focus(conn, req)
+    vars_spec = normalized.variables
+    response_scale = normalized.response_scale
+
+    def analyzable(spec: RegressionVariableSpec) -> pd.Index:
+        y, _, _ = _build_design_matrix(
+            df,
+            spec,
+            unified=unified,
+            response_scale=response_scale,
+            region_col=region_col,
+            categorical_missing=normalized.categorical_missing,
+        )
+        return y.index
+
+    fit_index = analyzable(vars_spec)
+    variables = []
+    for key, column in _COVERAGE_VARIABLE_COLUMNS.items():
+        valid = int(_coverage_valid_mask(df, key).sum())
+        variables.append(
+            CoverageVariable(
+                key=key,
+                valid=valid,
+                missing=int(len(df) - valid),
+                fill_rate=(valid / len(df) if len(df) else 0.0),
+            )
+        )
+
+    drop_gain = []
+    for key, enabled in vars_spec.model_dump().items():
+        if not enabled or key not in _COVERAGE_VARIABLE_COLUMNS:
+            continue
+        valid_mask = _coverage_valid_mask(df, key)
+        if bool(valid_mask.all()):
+            continue
+        spec_without = vars_spec.model_copy(update={key: False})
+        gain = max(0, len(analyzable(spec_without)) - len(fit_index))
+        drop_gain.append(CoverageDropGain(key=key, gain=int(gain)))
+
+    return RegressionCoverageResponse(
+        base_n=int(len(df)),
+        variables=variables,
+        analyzable_n=int(len(fit_index)),
+        drop_gain=drop_gain,
+        iqr_note=(
+            "분석 가능 표본은 IQR 제외 전 수치입니다. IQR을 켜면 회귀 실행 뒤 제외 건수가 확정됩니다."
+            if normalized.exclude_outliers_iqr
+            else None
+        ),
+        sample_composition=build_sample_composition(df, fit_index),
+    )
+
+
 def _input_to_x_row(
     meta: DesignMeta,
     vars_spec: RegressionVariableSpec,
@@ -2109,10 +2268,19 @@ def _run_pool_refit(conn, req: RegressionRunRequest, refit: PoolRefit) -> Regres
         unified=pool.unified, response_scale=req.response_scale, addr4_city=pool.addr4_city,
         year_index=year_index, pool_refit=refit,
     )
+    y, _, _ = _build_design_matrix(
+        pool.df,
+        req.variables,
+        unified=pool.unified,
+        response_scale=req.response_scale,
+        region_col=refit.region_column,
+        categorical_missing=req.categorical_missing,
+    )
     require_model_signature(refit.model_signature, primary.analysis.model_signature if primary.analysis else None)
     return RegressionRunResponse(
         primary=primary, focus_admin_level=pool.admin_level, focus_scope_label=pool.scope_label,
         include_partial=req.include_partial,
+        sample_composition=build_sample_composition(pool.df, y.index),
     )
 
 
@@ -2150,6 +2318,15 @@ def run_regression(conn, req: RegressionRunRequest) -> RegressionRunResponse:
         focus_df, req, admin_level=focus, addr4_city=addr4_city, mode=mode, unified=unified
     )
     focus_label = _label_for_level(req, wide_df, focus, addr4_city)
+    focus_region_col = _region_dummy_column(req.variables, focus, addr4_city=addr4_city)
+    focus_y, _, _ = _build_design_matrix(
+        focus_df,
+        req.variables,
+        unified=unified,
+        response_scale=scale,
+        region_col=focus_region_col,
+        categorical_missing=req.categorical_missing,
+    )
     primary = _fit_ols(
         focus_df,
         req.variables,
@@ -2206,6 +2383,7 @@ def run_regression(conn, req: RegressionRunRequest) -> RegressionRunResponse:
         partial_n_note=format_partial_n_note(
             include_partial=include_partial, partial_tx_count=partial_tx_count
         ),
+        sample_composition=build_sample_composition(focus_df, focus_y.index),
     )
 
 

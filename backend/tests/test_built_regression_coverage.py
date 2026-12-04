@@ -1,0 +1,88 @@
+import pandas as pd
+
+from app.built.regression import engine
+from app.built.schemas import RegressionRunRequest, RegressionVariableSpec
+
+
+def _frame():
+    return pd.DataFrame(
+        {
+            "price": [100.0, 200.0, 300.0, 400.0],
+            "gross_area": [10.0, None, 30.0, 40.0],
+            "land_area": [1.0, 2.0, 3.0, 4.0],
+            "building_age": [1.0, 2.0, 3.0, 4.0],
+            "road_width_label": ["8m", None, "8m", "8m"],
+            "zone_type": ["주거", None, "상업", "상업"],
+            "building_use": ["상가", "상가", "상가", "상가"],
+            "structure_group": ["철근", "철근", None, "철근"],
+            "asset_type": ["commercial"] * 4,
+            "contract_year": [2023, 2023, 2024, 2024],
+            "addr3": ["가", "가", "나", "나"],
+            "addr4": [None, None, None, None],
+        }
+    )
+
+
+def test_coverage_drop_gain_uses_joint_missingness(monkeypatch):
+    frame = _frame()
+    request = RegressionRunRequest(
+        asset_type="commercial",
+        variables=RegressionVariableSpec(
+            gross_area=True,
+            land_area=False,
+            building_age=False,
+            road_width_dummy=False,
+            building_use_dummy=False,
+            structure_dummy=False,
+            asset_type_dummy=False,
+            assessed_land_price=False,
+            zone_type_dummy=True,
+        ),
+        exclude_outliers_iqr=False,
+    )
+    monkeypatch.setattr(
+        engine,
+        "_coverage_focus",
+        lambda _conn, _req: (frame, request, None, False),
+    )
+
+    result = engine.regression_coverage(None, request)
+    assert result.analyzable_n == 3
+    assert {item.key: item.gain for item in result.drop_gain}["gross_area"] == 1
+    assert {item.key: item.gain for item in result.drop_gain}["zone_type_dummy"] == 0
+
+
+def test_coverage_keeps_categorical_unknown_rows(monkeypatch):
+    frame = _frame()
+    request = RegressionRunRequest(
+        asset_type="commercial",
+        categorical_missing="keep_unknown",
+        variables=RegressionVariableSpec(
+            gross_area=False,
+            land_area=False,
+            building_age=False,
+            road_width_dummy=False,
+            building_use_dummy=False,
+            structure_dummy=False,
+            asset_type_dummy=False,
+            zone_type_dummy=True,
+        ),
+        exclude_outliers_iqr=False,
+    )
+    monkeypatch.setattr(
+        engine,
+        "_coverage_focus",
+        lambda _conn, _req: (frame, request, None, False),
+    )
+
+    result = engine.regression_coverage(None, request)
+    assert result.analyzable_n == len(frame)
+    assert result.sample_composition.excluded is None
+
+
+def test_composition_returns_null_when_no_rows_are_excluded():
+    frame = _frame()
+    composition = engine.build_sample_composition(frame, frame.index)
+    assert composition.excluded is None
+    assert composition.retained.n == len(frame)
+    assert composition.retained.asset_type_counts["상가"] == len(frame)

@@ -42,7 +42,7 @@ const ASSET_LABELS: Record<string, string> = {
   detached: "단독",
 };
 
-function buildCols(assetType: AssetType, enrich: boolean, allocation: boolean): ColDef[] {
+function buildCols(assetType: AssetType, allocation: boolean): ColDef[] {
   const cols: ColDef[] = [
     { key: "contract_date", label: "계약일", filterType: "select" },
     { key: "sigungu", label: "시군구", filterType: "select" },
@@ -66,10 +66,8 @@ function buildCols(assetType: AssetType, enrich: boolean, allocation: boolean): 
     label: isOnlyDetached(assetType) ? "주택유형" : "건축물용도",
     filterType: "select",
   });
-  if (enrich) {
-    cols.push({ key: "structure_group", label: "구조", filterType: "select" });
-    cols.push({ key: "assessed_land_price", label: "공시지가", filterType: "sort-only" });
-  }
+  cols.push({ key: "structure_group", label: "구조", filterType: "select" });
+  cols.push({ key: "assessed_land_price", label: "공시지가", filterType: "sort-only" });
   cols.push(
     { key: "price", label: "금액(만)", align: "right", filterType: "sort-only" },
     { key: "gross_area", label: "연면적", align: "right", filterType: "sort-only" },
@@ -257,7 +255,6 @@ export default function BuiltTransactionTable({
   items,
   assetType,
   truncated,
-  enrich = false,
   allocation = false,
   bands,
   rowOverrides,
@@ -274,7 +271,6 @@ export default function BuiltTransactionTable({
   items: BuiltTransactionRow[];
   assetType: AssetType;
   truncated?: boolean;
-  enrich?: boolean;
   allocation?: boolean;
   bands?: BandMap;
   rowOverrides?: Record<number, RowOverride>;
@@ -289,7 +285,7 @@ export default function BuiltTransactionTable({
   /** 값이 바뀌면 externalSelectFilters를 목록 필터에 적용한다. */
   externalFilterToken?: number;
 }) {
-  const COLS = useMemo(() => buildCols(assetType, enrich, allocation), [assetType, enrich, allocation]);
+  const COLS = useMemo(() => buildCols(assetType, allocation), [assetType, allocation]);
   const SELECT_COLS = useMemo(() => COLS.filter((c) => c.filterType === "select"), [COLS]);
   const TEXT_COLS = useMemo(() => COLS.filter((c) => c.filterType === "text"), [COLS]);
 
@@ -541,7 +537,7 @@ export default function BuiltTransactionTable({
                         </span>
                       )}
                     </button>
-                    {col.key === "zone_type" && enrich && <AnalysisHelpPanel explain={TRANSACTION_ZONE_HELP} />}
+                    {col.key === "zone_type" && <AnalysisHelpPanel explain={TRANSACTION_ZONE_HELP} />}
                     {col.key === "assessed_land_price" && <AnalysisHelpPanel explain={TRANSACTION_ASSESSED_PRICE_HELP} />}
                     </div>
 
@@ -757,7 +753,7 @@ export default function BuiltTransactionTable({
                       <span title={r.zone_source === "title" ? "용도지역 출처: 계약연도 토지대장 보강 자료" : r.zone_source === "ledger" ? "용도지역 출처: 실거래 자료" : undefined}>
                         {formatBuiltTxCell(r.zone_type)}
                       </span>
-                      {enrich && r.zone_source === "title" && r.zone_type?.trim() && (
+                      {r.zone_source === "title" && r.zone_type?.trim() && (
                         <span
                           className="ml-1 cursor-help text-slate-500 dark:text-slate-300"
                           title="용도지역 보강: 계약연도 토지대장 자료"
@@ -771,12 +767,12 @@ export default function BuiltTransactionTable({
                     <td className="border px-2 py-1 whitespace-nowrap">
                       {formatBuiltTxCell(r.building_use)}
                     </td>
-                    {enrich && (
+                    {(
                       <td className="border px-2 py-1 whitespace-nowrap">
                         {formatBuiltTxStructure(r.structure_group)}
                       </td>
                     )}
-                    {enrich && (
+                    {(
                       <td className="border px-2 py-1 w-[8.5rem] max-w-[8.5rem] text-right tabular-nums truncate" title={r.assessed_land_price == null ? undefined : priceYearInfo.title}>
                         {r.assessed_land_price == null
                           ? "—"

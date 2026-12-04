@@ -35,7 +35,7 @@ export function builtAnalysisScopeKey(body: RegressionRunRequest): string {
   });
 }
 
-/** scope + 변수·척도·보강 — 화면에 뜬 결과가 지금 선택으로 나온 것인지 비교용 */
+/** scope + 변수·척도 — 화면에 뜬 결과가 지금 선택으로 나온 것인지 비교용 */
 export function builtRegressionRequestKey(body: RegressionRunRequest): string {
   const enabled = Object.entries(body.variables ?? {})
     .filter(([, on]) => on)
@@ -45,6 +45,5 @@ export function builtRegressionRequestKey(body: RegressionRunRequest): string {
     scope: builtAnalysisScopeKey(body),
     variables: enabled,
     response_scale: body.response_scale ?? "linear",
-    enrich: body.enrich ?? false,
   });
 }

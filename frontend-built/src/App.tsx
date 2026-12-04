@@ -10,6 +10,7 @@ import {
   fetchAddr2,
   fetchAddr3WithCounts,
   fetchFilterMeta,
+  fetchRegressionCoverage,
   fetchLeafRegions,
   fetchRegionStructure,
   fetchRiRegions,
@@ -52,7 +53,6 @@ import {
 } from "./utils/assetTypes";
 import { fetchBuiltMapResolveCodes } from "./api/mapClient";
 import BuiltTransactionListModal from "./components/BuiltTransactionListModal";
-import EnrichConsentModal from "./components/EnrichConsentModal";
 import BuiltRegionMapHub, { type MapPanelMode } from "./components/BuiltRegionMapHub";
 import { ActiveAiViewProvider, emptyAiContext, PublishAiContext } from "@ch2/ai-assistant/ActiveAiView";
 import {
@@ -330,7 +330,7 @@ const DEFAULT_VARS_BY_KIND: Record<BuiltAssetKind, RegressionVariableSpec> = {
     road_width_dummy: true,
     zone_type_dummy: true,
     building_use_dummy: true,
-    structure_dummy: true,
+    structure_dummy: false,
     assessed_land_price: false,
     asset_type_dummy: false,
     region_leaf_dummy: false,
@@ -342,7 +342,7 @@ const DEFAULT_VARS_BY_KIND: Record<BuiltAssetKind, RegressionVariableSpec> = {
     road_width_dummy: true,
     zone_type_dummy: true,
     building_use_dummy: true,
-    structure_dummy: true,
+    structure_dummy: false,
     assessed_land_price: false,
     asset_type_dummy: false,
     region_leaf_dummy: false,
@@ -354,7 +354,7 @@ const DEFAULT_VARS_BY_KIND: Record<BuiltAssetKind, RegressionVariableSpec> = {
     road_width_dummy: true,
     zone_type_dummy: true,
     building_use_dummy: true,
-    structure_dummy: true,
+  structure_dummy: false,
     assessed_land_price: false,
     asset_type_dummy: false,
     region_leaf_dummy: false,
@@ -388,6 +388,19 @@ function fmtNum(n?: number | null, digits = 0) {
     maximumFractionDigits: digits,
   });
 }
+
+const COVERAGE_LABELS: Record<string, string> = {
+  gross_area: "연면적",
+  land_area: "대지면적",
+  building_age: "연식",
+  road_code: "도로코드",
+  road_width_dummy: "도로조건",
+  zone_type_dummy: "용도지역",
+  building_use_dummy: "건축물용도",
+  structure_dummy: "구조",
+  assessed_land_price: "개별공시지가",
+  asset_type_dummy: "유형",
+};
 
 /** 왼쪽 지역(구·읍면동·리) 칩 복수 UI. false면 「전체 선택」숨김 — 복수는 지도 인접 추가. */
 const LEFT_REGION_MULTI_SELECT = false;
@@ -549,21 +562,14 @@ export default function App() {
   const [excludeOutliers, setExcludeOutliers] = useState(false);
   const [includePartial, setIncludePartial] = useState(false);
   const [excludeDirect, setExcludeDirect] = useState(false);
-  const [enrich, setEnrich] = useState(false);
   const [categoricalMissing, setCategoricalMissing] = useState<"keep_unknown" | "drop">("keep_unknown");
-  const [pendingLedgerVariable, setPendingLedgerVariable] = useState<"structure_dummy" | "assessed_land_price" | null>(null);
   const [iqrMultiplier, setIqrMultiplier] = useState<IqrMultiplier>(3);
   const [sampleFilter, setSampleFilter] = useState<SampleFilterState>(EMPTY_SAMPLE_FILTER);
   const [windowYears, setWindowYears] = useState<StatsWindowYears>(5);
   const [responseScale, setResponseScale] = useState<ResponseScale>("linear");
   /** 마지막 「통계분석」에 실제 쓰인 요청 — 선택만으로 결과 표시가 바뀌지 않게 */
   const [appliedBody, setAppliedBody] = useState<RegressionRunRequest | null>(null);
-  /** 연결 안내를 확인하기 전에는 대장 변수를 요청에 포함하지 않는다. */
-  const effectiveVars = useMemo<RegressionVariableSpec>(
-    () => (enrich ? vars : { ...vars, structure_dummy: false, assessed_land_price: false }),
-    [vars, enrich],
-  );
-  const canLogLog = effectiveVars.gross_area || effectiveVars.land_area;
+  const canLogLog = vars.gross_area || vars.land_area;
   const [loglogReverted, setLoglogReverted] = useState(false);
 
   useEffect(() => {
@@ -961,7 +967,7 @@ export default function App() {
   ]);
 
   const scopeFilterQ = useQuery({
-    queryKey: ["scope-filters", scopeBaseParams, enrich],
+    queryKey: ["scope-filters", scopeBaseParams],
     queryFn: () =>
       fetchScopeSampleFilters({
         asset_type: scopeBaseParams.asset_type,
@@ -977,7 +983,6 @@ export default function App() {
         contract_year_to: scopeBaseParams.contract_year_to,
         as_of_month: scopeBaseParams.as_of_month,
         window_years: scopeBaseParams.window_years,
-        enrich: enrich || undefined,
       }),
   });
 
@@ -1007,9 +1012,8 @@ export default function App() {
     () => ({
       ...scopeBaseParams,
       ...sampleApiParams,
-      ...(enrich ? { enrich: true } : {}),
     }),
-    [scopeBaseParams, sampleApiParams, enrich],
+    [scopeBaseParams, sampleApiParams],
   );
 
   const txCountQ = useQuery({
@@ -1033,14 +1037,13 @@ export default function App() {
       contract_year_to: yearTo === "" ? undefined : yearTo,
       ...rollingParams,
       ...sampleApiParams,
-      variables: effectiveVars,
+      variables: vars,
       response_scale: responseScale,
       categorical_missing: categoricalMissing,
       exclude_outliers_iqr: excludeOutliers,
       outlier_iqr_multiplier: iqrMultiplier,
       include_partial: includePartial,
       exclude_direct_trades: excludeDirect,
-      enrich,
     };
   }, [
     assetType,
@@ -1054,15 +1057,25 @@ export default function App() {
     yearTo,
     rollingParams,
     sampleApiParams,
-    effectiveVars,
+    vars,
     responseScale,
     categoricalMissing,
     excludeOutliers,
     iqrMultiplier,
     includePartial,
     excludeDirect,
-    enrich,
   ]);
+
+  const [coverageBody, setCoverageBody] = useState(regBody);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setCoverageBody(regBody), 300);
+    return () => window.clearTimeout(timer);
+  }, [regBody]);
+  const coverageQ = useQuery({
+    queryKey: ["built-regression-coverage", coverageBody],
+    queryFn: ({ signal }) => fetchRegressionCoverage(coverageBody, signal),
+    staleTime: 15_000,
+  });
 
   const regM = useMutation({
     mutationFn: runRegression,
@@ -1088,7 +1101,7 @@ export default function App() {
   /** 예측·상위지역·산점도는 화면에 뜬 결과와 같은 조건을 써야 한다 */
   const resultRegBody = appliedBody ?? regBody;
   const appliedResponseScale = resultRegBody.response_scale ?? "linear";
-  const appliedVars = resultRegBody.variables ?? effectiveVars;
+  const appliedVars = resultRegBody.variables ?? vars;
 
   /** 결과를 받은 뒤 선택이 바뀌었는가 — 바뀌면 화면 숫자는 예전 조건이다 */
   const regressionStale = useMemo(
@@ -1493,8 +1506,59 @@ export default function App() {
                 1. 변수 선택
                 <AnalysisHelpPanel explain={BUILT_VAR_SELECT_HELP} title="변수 선택 설명" />
               </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                구조·공시지가·사용승인연도와 단독·다가구 용도지역은 건축물대장과 연결된 거래에만 있습니다.
+              </p>
+              {coverageQ.data && (
+                <div className="rounded-md bg-slate-50 dark:bg-slate-800/60 px-2.5 py-2 text-xs">
+                  <p className={clsx(
+                    coverageQ.data.base_n > 0 &&
+                      ((coverageQ.data.base_n - coverageQ.data.analyzable_n) / coverageQ.data.base_n) >= 0.3 &&
+                      "text-amber-700 dark:text-amber-300",
+                  )}>
+                    기본 표본 {fmtNum(coverageQ.data.base_n)}건 · 분석 가능 표본 {fmtNum(coverageQ.data.analyzable_n)}건
+                    {coverageQ.data.base_n > 0 &&
+                      ` (−${(((coverageQ.data.base_n - coverageQ.data.analyzable_n) / coverageQ.data.base_n) * 100).toFixed(1)}%)`}
+                  </p>
+                  {coverageQ.data.drop_gain.length > 0 && (
+                    <p className="mt-1 text-slate-500 dark:text-slate-400">
+                      {coverageQ.data.drop_gain
+                        .filter((item) => item.gain > 0)
+                        .map((item) => `${item.key}을(를) 빼면 +${fmtNum(item.gain)}건`)
+                        .join(", ")}
+                    </p>
+                  )}
+                  {coverageQ.data.iqr_note && (
+                    <p className="mt-1 text-slate-500 dark:text-slate-400">{coverageQ.data.iqr_note}</p>
+                  )}
+                </div>
+              )}
+              {coverageQ.data && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="text-left text-slate-500">
+                        <th className="py-1 pr-2">변수</th>
+                        <th className="py-1 pr-2 text-right">유효</th>
+                        <th className="py-1 pr-2 text-right">결측</th>
+                        <th className="py-1 text-right">충족률</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {coverageQ.data.variables.map((item) => (
+                        <tr key={item.key} className="border-t border-slate-200 dark:border-slate-700">
+                          <td className="py-1 pr-2">{COVERAGE_LABELS[item.key] ?? item.key}</td>
+                          <td className="py-1 pr-2 text-right">{fmtNum(item.valid)}</td>
+                          <td className="py-1 pr-2 text-right">{fmtNum(item.missing)}</td>
+                          <td className="py-1 text-right">{(item.fill_rate * 100).toFixed(1)}%</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
               <fieldset className="space-y-2">
-                <legend className="text-xs font-semibold text-slate-600 dark:text-slate-300 mb-2">실거래자료</legend>
+                <legend className="sr-only">회귀 변수</legend>
                 <div className="flex flex-wrap gap-x-3 gap-y-2 text-sm">
                   {(
                     [
@@ -1507,59 +1571,37 @@ export default function App() {
                         "building_use_dummy",
                         isOnlyDetached(assetType) ? "주택유형 더미" : "건축물용도 더미",
                       ],
-                      ...(isUnifiedAsset(assetType)
-                        ? ([["asset_type_dummy", "유형 더미"]] as const)
-                        : []),
+                      ["structure_dummy", "구조 더미"],
+                      ["assessed_land_price", "개별공시지가"],
+                      ...(isUnifiedAsset(assetType) ? ([["asset_type_dummy", "유형 더미"]] as const) : []),
                       ...(leafList.length >= 2 || riList.length >= 2
-                        ? ([
-                            [
-                              "region_leaf_dummy",
-                              riList.length >= 2 ? "법정리 더미" : "지역(읍·면·동) 더미",
-                            ],
-                          ] as const)
+                        ? ([[
+                            "region_leaf_dummy",
+                            riList.length >= 2 ? "법정리 더미" : "지역(읍·면·동) 더미",
+                          ]] as const)
                         : []),
                     ] as const
                   ).map(([key, label]) => (
-                    <label
-                      key={key}
-                      className="flex items-center gap-1"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={Boolean(effectiveVars[key as keyof RegressionVariableSpec])}
-                        onChange={(e) =>
-                          setVars((v) => ({ ...v, [key]: e.target.checked }))
-                        }
-                      />
-                      {label}
-                    </label>
-                  ))}
-                </div>
-              </fieldset>
-              <fieldset className="border-t border-slate-200 dark:border-slate-600 pt-2 space-y-2">
-                <legend className="text-xs font-semibold text-slate-600 dark:text-slate-300 px-1">대장자료</legend>
-                <div className="flex flex-wrap gap-x-3 gap-y-2 text-sm">
-                  {([
-                    ["structure_dummy", "구조 더미"],
-                    ["assessed_land_price", "개별공시지가"],
-                  ] as const).map(([key, label]) => (
                     <label key={key} className="flex items-center gap-1">
                       <input
                         type="checkbox"
-                        checked={Boolean(effectiveVars[key])}
-                        onChange={(e) => {
-                          if (e.target.checked && !enrich) {
-                            setPendingLedgerVariable(key);
-                            return;
-                          }
-                          setVars((v) => ({ ...v, [key]: e.target.checked }));
-                        }}
+                        checked={Boolean(vars[key as keyof RegressionVariableSpec])}
+                        onChange={(e) => setVars((v) => ({ ...v, [key]: e.target.checked }))}
                       />
                       {label}
                     </label>
                   ))}
                 </div>
               </fieldset>
+              {coverageQ.data?.sample_composition?.excluded && (
+                <details className="text-xs text-slate-600 dark:text-slate-300">
+                  <summary className="cursor-pointer">표본 구성 변화</summary>
+                  <div className="mt-2 grid grid-cols-2 gap-2">
+                    <div>빠지는 거래 {fmtNum(coverageQ.data.sample_composition.excluded.n)}건 · 중앙값 {fmtNum(coverageQ.data.sample_composition.excluded.median_price)}만원</div>
+                    <div>남는 거래 {fmtNum(coverageQ.data.sample_composition.retained.n)}건 · 중앙값 {fmtNum(coverageQ.data.sample_composition.retained.median_price)}만원</div>
+                  </div>
+                </details>
+              )}
             </section>
 
             <section className="rounded-lg border border-slate-200 dark:border-slate-600 p-2.5 space-y-2">
@@ -1964,16 +2006,6 @@ export default function App() {
         assetType={assetType}
         exportParams={txExportParams}
         summary={txModalSummary}
-      />
-      <EnrichConsentModal
-        open={pendingLedgerVariable !== null}
-        onCancel={() => setPendingLedgerVariable(null)}
-        onConfirm={() => {
-          if (pendingLedgerVariable === null) return;
-          setEnrich(true);
-          setVars((v) => ({ ...v, structure_dummy: false, assessed_land_price: false, [pendingLedgerVariable]: true }));
-          setPendingLedgerVariable(null);
-        }}
       />
       </div>
     </div>

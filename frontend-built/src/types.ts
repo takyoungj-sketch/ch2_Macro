@@ -517,7 +517,6 @@ export interface RegressionRunRequest {
   include_partial?: boolean;
   /** B-05: 분석 표본에서 직거래 제외 (기본 OFF). 거래목록은 전체 유지. */
   exclude_direct_trades?: boolean;
-  enrich?: boolean;
   /** R0 — analysis_scope anchor (analysisUnits[0] non-crossParent) */
   anchor_region_code?: string;
   region_unit_hints?: AnalysisRegionUnitHint[];
@@ -635,6 +634,39 @@ export interface SampleBreakdown {
   n_pool: number;
   n_fit: number;
   funnel: FunnelStep[];
+}
+
+export interface SampleCompositionGroup {
+  n: number;
+  median_price?: number | null;
+  contract_year_counts: Record<string, number>;
+  asset_type_counts: Record<string, number>;
+}
+
+export interface SampleComposition {
+  excluded?: SampleCompositionGroup | null;
+  retained: SampleCompositionGroup;
+}
+
+export interface CoverageVariable {
+  key: string;
+  valid: number;
+  missing: number;
+  fill_rate: number;
+}
+
+export interface CoverageDropGain {
+  key: string;
+  gain: number;
+}
+
+export interface RegressionCoverageResponse {
+  base_n: number;
+  variables: CoverageVariable[];
+  analyzable_n: number;
+  drop_gain: CoverageDropGain[];
+  iqr_note?: string | null;
+  sample_composition?: SampleComposition | null;
 }
 
 export interface CorrelationPoint {
@@ -791,6 +823,7 @@ export interface RegressionRunResponse {
   include_partial?: boolean;
   partial_tx_count?: number;
   partial_n_note?: string | null;
+  sample_composition?: SampleComposition | null;
 }
 
 export interface RegressionPredictRequest extends RegressionRunRequest {
