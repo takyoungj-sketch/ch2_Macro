@@ -461,24 +461,27 @@ def _prepare_regression_scope(
     req: RegressionRunRequest,
     *,
     apply_iqr: bool = True,
+    count_partial: bool = True,
 ) -> tuple[pd.DataFrame, RegressionRunRequest, bool, CompareMode, int]:
     from sqlalchemy import text
 
-    where_all, params_all = _build_where(
-        req, conn=conn, include_subregion=True, include_partial=True
-    )
-    partial_tx_count = int(
-        conn.execute(
-            text(
-                f"""
-                SELECT COUNT(*) FROM built_transactions
-                WHERE {where_all} AND is_partial_ownership IS TRUE
-                """
-            ),
-            params_all,
-        ).scalar()
-        or 0
-    )
+    partial_tx_count = 0
+    if count_partial:
+        where_all, params_all = _build_where(
+            req, conn=conn, include_subregion=True, include_partial=True
+        )
+        partial_tx_count = int(
+            conn.execute(
+                text(
+                    f"""
+                    SELECT COUNT(*) FROM built_transactions
+                    WHERE {where_all} AND is_partial_ownership IS TRUE
+                    """
+                ),
+                params_all,
+            ).scalar()
+            or 0
+        )
     direct_excluded = 0
     if bool(getattr(req, "exclude_direct_trades", False)):
         where_direct, params_direct = _build_where(
@@ -1441,9 +1444,9 @@ def _coverage_valid_mask(df: pd.DataFrame, key: str) -> pd.Series:
 def _coverage_focus(
     conn,
     req: RegressionRunRequest,
-) -> tuple[pd.DataFrame, RegressionRunRequest, str | None, bool, int]:
-    wide_df, normalized, addr4_city, mode, partial_tx_count = _prepare_regression_scope(
-        conn, req, apply_iqr=False
+) -> tuple[pd.DataFrame, RegressionRunRequest, str | None, bool]:
+    wide_df, normalized, addr4_city, mode, _ = _prepare_regression_scope(
+        conn, req, apply_iqr=False, count_partial=False
     )
     normalized = _with_recommendation_missing_policy(normalized)
     unified = is_unified(normalized.asset_type)
@@ -1464,8 +1467,7 @@ def _coverage_focus(
         focus,
         addr4_city=addr4_city,
     )
-    partial_excluded = 0 if normalized.include_partial else partial_tx_count
-    return focus_df, normalized, region_col, unified, partial_excluded
+    return focus_df, normalized, region_col, unified
 
 
 def regression_coverage(conn, req: RegressionRunRequest):
@@ -1474,9 +1476,17 @@ def regression_coverage(conn, req: RegressionRunRequest):
     coverage_focus = _coverage_focus(conn, req)
     if len(coverage_focus) == 4:
         df, normalized, region_col, unified = coverage_focus
-        partial_excluded = 0
     else:
-        df, normalized, region_col, unified, partial_excluded = coverage_focus
+        # 하위 호환: fix1 시점의 테스트 double이 다섯 번째 값을 반환할 수 있다.
+        df, normalized, region_col, unified, _ = coverage_focus
+    partial_excluded = 0
+    if not normalized.include_partial:
+        included_focus = _coverage_focus(
+            conn,
+            normalized.model_copy(update={"include_partial": True}),
+        )
+        included_df = included_focus[0]
+        partial_excluded = max(0, int(len(included_df) - len(df)))
     vars_spec = normalized.variables
     response_scale = normalized.response_scale
 

@@ -98,11 +98,12 @@ def test_coverage_reports_partial_excluded_separately(monkeypatch):
         ),
         exclude_outliers_iqr=False,
     )
-    monkeypatch.setattr(
-        engine,
-        "_coverage_focus",
-        lambda _conn, _req: (frame, request, None, False, 2),
-    )
+    def coverage_focus(_conn, req):
+        if req.include_partial:
+            return (pd.concat([frame, frame.iloc[:2]], ignore_index=True), req, None, False)
+        return (frame, req, None, False)
+
+    monkeypatch.setattr(engine, "_coverage_focus", coverage_focus)
 
     result = engine.regression_coverage(None, request)
     assert result.base_n == len(frame)
