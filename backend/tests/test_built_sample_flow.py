@@ -52,3 +52,26 @@ def test_iqr_removal_before_design_is_not_counted_twice():
     assert result.iqr_removed == 1
     assert result.variables[0].sequential_excluded == 0
     assert result.variables[0].recover_if_dropped == 0
+
+
+@pytest.mark.parametrize("scale", ["linear", "log", "loglog"])
+@pytest.mark.parametrize("policy", ["keep_unknown", "drop"])
+def test_primary_design_reuses_missing_table_without_changing_the_model_sample(scale, policy):
+    from app.built.regression.engine import _build_design_matrix, _selected_sample_variables
+    from app.built.schemas import RegressionVariableSpec
+
+    df = pd.DataFrame({
+        "price": [100, 200, 0, None, 500, 600],
+        "gross_area": [10, 11, 12, 13, 0, None],
+        "zone_type": ["상업", None, "공업", "주거", "상업", "주거"],
+        "assessed_land_price": [None, 4, 5, 0, 6, 7],
+    })
+    spec = RegressionVariableSpec(zone_type_dummy=True, assessed_land_price=True)
+    cats, nums, positive = _selected_sample_variables(df, spec, None, False, policy, scale)
+    missing = SampleMissing.collect(df, cats, nums, positive, scale != "linear")
+    original_y, original_x, _ = _build_design_matrix(df, spec, response_scale=scale, categorical_missing=policy)
+    y, x, _ = _build_design_matrix(
+        df, spec, response_scale=scale, categorical_missing=policy, missing_table=missing,
+    )
+    pd.testing.assert_series_equal(y, original_y)
+    pd.testing.assert_frame_equal(x, original_x)
