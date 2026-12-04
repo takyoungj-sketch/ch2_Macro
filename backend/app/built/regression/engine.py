@@ -68,7 +68,7 @@ CONTINUOUS_VARS = frozenset(
         "assessed_land_price",
     }
 )
-LOGLOG_X_COLS = ("gross_area", "land_area")
+LOGLOG_X_COLS = frozenset({"gross_area", "land_area"})
 _CONT_LABELS = {
     "gross_area": "연면적",
     "land_area": "대지면적",
@@ -936,7 +936,7 @@ def _selected_sample_variables(df, vars_spec, region_col, unified, categorical_m
         if getattr(vars_spec, key) and column in df.columns
         and (key != "asset_type_dummy" or unified or categorical_missing == "drop")
     ]
-    positivity_order = [*[col for col in LOGLOG_X_COLS if _is_loglog(response_scale)], "assessed_land_price"]
+    positivity_order = [*[col for col in sorted(LOGLOG_X_COLS) if _is_loglog(response_scale)], "assessed_land_price"]
     numeric_order = [key for key in _CONT_LABELS if key != "road_code"] + ["road_code"]
     numbers = [
         SampleVariable(key, _CONT_LABELS[key], key)
@@ -1134,7 +1134,7 @@ def _build_design_matrix(
 
     log_cols: set[str] = set()
     if _is_loglog(response_scale):
-        for col in LOGLOG_X_COLS:
+        for col in sorted(LOGLOG_X_COLS):
             if col not in X.columns:
                 continue
             s = pd.to_numeric(X[col], errors="coerce")
