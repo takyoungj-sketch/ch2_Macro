@@ -1353,13 +1353,23 @@ def build_sample_funnel(
 def _sample_composition_group(df: pd.DataFrame) -> SampleCompositionGroup:
     if df.empty:
         return SampleCompositionGroup(n=0)
-    prices = pd.to_numeric(df.get("price"), errors="coerce").dropna()
-    years = pd.to_numeric(df.get("contract_year"), errors="coerce").dropna().astype(int)
+    prices = (
+        pd.to_numeric(df["price"], errors="coerce").dropna()
+        if "price" in df.columns
+        else pd.Series(dtype=float)
+    )
+    years = (
+        pd.to_numeric(df["contract_year"], errors="coerce").dropna().astype(int)
+        if "contract_year" in df.columns
+        else pd.Series(dtype=int)
+    )
     year_counts = {str(year): int(count) for year, count in years.value_counts().sort_index().items()}
     type_counts = {"상가": 0, "공장": 0, "단독": 0, "다가구": 0}
-    for asset, use in zip(df.get("asset_type", pd.Series(index=df.index)), df.get("building_use", pd.Series(index=df.index))):
-        asset_name = str(asset or "").strip()
-        use_name = str(use or "").strip()
+    assets = df["asset_type"] if "asset_type" in df.columns else pd.Series(index=df.index, dtype=object)
+    uses = df["building_use"] if "building_use" in df.columns else pd.Series(index=df.index, dtype=object)
+    for asset, use in zip(assets, uses):
+        asset_name = "" if pd.isna(asset) else str(asset).strip()
+        use_name = "" if pd.isna(use) else str(use).strip()
         if asset_name == "commercial":
             type_counts["상가"] += 1
         elif asset_name == "factory":
@@ -1376,13 +1386,20 @@ def _sample_composition_group(df: pd.DataFrame) -> SampleCompositionGroup:
     )
 
 
-def build_sample_composition(df: pd.DataFrame, retained_index: pd.Index) -> SampleComposition:
+def build_sample_composition(
+    df: pd.DataFrame, retained_index: pd.Index
+) -> SampleComposition | None:
     retained = df.loc[df.index.intersection(retained_index)]
     excluded = df.loc[df.index.difference(retained_index)]
-    return SampleComposition(
-        excluded=_sample_composition_group(excluded) if len(excluded) else None,
-        retained=_sample_composition_group(retained),
-    )
+    if not len(excluded):
+        return None
+    try:
+        return SampleComposition(
+            excluded=_sample_composition_group(excluded),
+            retained=_sample_composition_group(retained),
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
 
 
 _COVERAGE_VARIABLE_COLUMNS = {
@@ -1424,8 +1441,8 @@ def _coverage_valid_mask(df: pd.DataFrame, key: str) -> pd.Series:
 def _coverage_focus(
     conn,
     req: RegressionRunRequest,
-) -> tuple[pd.DataFrame, RegressionRunRequest, str | None, bool]:
-    wide_df, normalized, addr4_city, mode, _ = _prepare_regression_scope(
+) -> tuple[pd.DataFrame, RegressionRunRequest, str | None, bool, int]:
+    wide_df, normalized, addr4_city, mode, partial_tx_count = _prepare_regression_scope(
         conn, req, apply_iqr=False
     )
     normalized = _with_recommendation_missing_policy(normalized)
@@ -1447,13 +1464,19 @@ def _coverage_focus(
         focus,
         addr4_city=addr4_city,
     )
-    return focus_df, normalized, region_col, unified
+    partial_excluded = 0 if normalized.include_partial else partial_tx_count
+    return focus_df, normalized, region_col, unified, partial_excluded
 
 
 def regression_coverage(conn, req: RegressionRunRequest):
     from app.built.schemas import CoverageDropGain, CoverageVariable, RegressionCoverageResponse
 
-    df, normalized, region_col, unified = _coverage_focus(conn, req)
+    coverage_focus = _coverage_focus(conn, req)
+    if len(coverage_focus) == 4:
+        df, normalized, region_col, unified = coverage_focus
+        partial_excluded = 0
+    else:
+        df, normalized, region_col, unified, partial_excluded = coverage_focus
     vars_spec = normalized.variables
     response_scale = normalized.response_scale
 
@@ -1469,6 +1492,9 @@ def regression_coverage(conn, req: RegressionRunRequest):
         return y.index
 
     fit_index = analyzable(vars_spec)
+    from app.built.regression.age_backfill import ledger_backfill_count
+
+    age_backfilled = ledger_backfill_count(df, df.index)
     variables = []
     for key, column in _COVERAGE_VARIABLE_COLUMNS.items():
         valid = int(_coverage_valid_mask(df, key).sum())
@@ -1478,6 +1504,7 @@ def regression_coverage(conn, req: RegressionRunRequest):
                 valid=valid,
                 missing=int(len(df) - valid),
                 fill_rate=(valid / len(df) if len(df) else 0.0),
+                backfilled=age_backfilled if key == "building_age" else 0,
             )
         )
 
@@ -1494,6 +1521,7 @@ def regression_coverage(conn, req: RegressionRunRequest):
 
     return RegressionCoverageResponse(
         base_n=int(len(df)),
+        partial_excluded=int(partial_excluded),
         variables=variables,
         analyzable_n=int(len(fit_index)),
         drop_gain=drop_gain,
@@ -2278,9 +2306,12 @@ def _run_pool_refit(conn, req: RegressionRunRequest, refit: PoolRefit) -> Regres
         categorical_missing=req.categorical_missing,
     )
     require_model_signature(refit.model_signature, primary.analysis.model_signature if primary.analysis else None)
+    from app.built.regression.age_backfill import ledger_backfill_count
+
     return RegressionRunResponse(
         primary=primary, focus_admin_level=pool.admin_level, focus_scope_label=pool.scope_label,
         include_partial=req.include_partial,
+        age_backfilled=ledger_backfill_count(pool.df, y.index),
         sample_composition=build_sample_composition(pool.df, y.index),
     )
 
@@ -2366,6 +2397,7 @@ def run_regression(conn, req: RegressionRunRequest) -> RegressionRunResponse:
         conn=conn,
     )
     from app.built.partial_ownership import format_partial_n_note
+    from app.built.regression.age_backfill import ledger_backfill_count
 
     include_partial = bool(getattr(req, "include_partial", False))
     return RegressionRunResponse(
@@ -2384,6 +2416,7 @@ def run_regression(conn, req: RegressionRunRequest) -> RegressionRunResponse:
         partial_n_note=format_partial_n_note(
             include_partial=include_partial, partial_tx_count=partial_tx_count
         ),
+        age_backfilled=ledger_backfill_count(focus_df, focus_y.index),
         sample_composition=build_sample_composition(focus_df, focus_y.index),
     )
 

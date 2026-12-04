@@ -653,6 +653,7 @@ export interface CoverageVariable {
   valid: number;
   missing: number;
   fill_rate: number;
+  backfilled?: number;
 }
 
 export interface CoverageDropGain {
@@ -662,6 +663,7 @@ export interface CoverageDropGain {
 
 export interface RegressionCoverageResponse {
   base_n: number;
+  partial_excluded: number;
   variables: CoverageVariable[];
   analyzable_n: number;
   drop_gain: CoverageDropGain[];
@@ -823,6 +825,7 @@ export interface RegressionRunResponse {
   include_partial?: boolean;
   partial_tx_count?: number;
   partial_n_note?: string | null;
+  age_backfilled?: number | null;
   sample_composition?: SampleComposition | null;
 }
 

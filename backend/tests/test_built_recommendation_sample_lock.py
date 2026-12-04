@@ -106,6 +106,7 @@ def test_twin_fetch_keeps_the_analysis_filters():
 
     req = RegressionRunRequest(
         asset_type="commercial",
+        enrich=False,
         road_width_labels=["narrow"],
         zone_types=["상업지역"],
         building_uses=["근린생활"],
@@ -141,6 +142,24 @@ def test_twin_fetch_binds_enriched_zone_filter():
             return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: []))
 
     req = RegressionRunRequest(asset_type="commercial", enrich=True, zone_types=["상업지역"])
+    fetch_candidate_rows(
+        Conn(), admin_level="eupmyeondong", region_codes=("30140101",),
+        asset_type=req.asset_type, req=req,
+    )
+
+
+def test_twin_fetch_default_uses_enriched_zone_filter():
+    from types import SimpleNamespace
+
+    from app.built.regression.candidates.factory import fetch_candidate_rows
+
+    class Conn:
+        def execute(self, sql, params):
+            assert "WHERE c.canon = ANY(:zone_types)" in str(sql)
+            assert "zone_type = ANY(:zone_types)" not in str(sql)
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: []))
+
+    req = RegressionRunRequest(asset_type="commercial", zone_types=["상업지역"])
     fetch_candidate_rows(
         Conn(), admin_level="eupmyeondong", region_codes=("30140101",),
         asset_type=req.asset_type, req=req,
@@ -192,6 +211,7 @@ def test_twin_eligibility_counts_actual_pool_rows(cause):
 
     req = RegressionSelectionRequest(
         asset_type="commercial", region_codes=[anchor], profile_version="v2.1-national",
+        enrich=False,
         include_partial=cause != "partial", zone_types=["상업지역"] if cause == "zone" else [],
         exclude_direct_trades=cause == "direct",
         profile_twin_neighbors=[{"region_code": code} for code in (first, second)],

@@ -324,6 +324,7 @@ class CoverageVariable(BaseModel):
     valid: int
     missing: int
     fill_rate: float
+    backfilled: int = 0
 
 
 class CoverageDropGain(BaseModel):
@@ -333,6 +334,7 @@ class CoverageDropGain(BaseModel):
 
 class RegressionCoverageResponse(BaseModel):
     base_n: int
+    partial_excluded: int = 0
     variables: list[CoverageVariable] = Field(default_factory=list)
     analyzable_n: int
     drop_gain: list[CoverageDropGain] = Field(default_factory=list)
@@ -522,6 +524,7 @@ class RegressionRunResponse(BaseModel):
     include_partial: bool = False
     partial_tx_count: int = 0
     partial_n_note: Optional[str] = None
+    age_backfilled: Optional[int] = None
     sample_composition: Optional[SampleComposition] = None
 
 

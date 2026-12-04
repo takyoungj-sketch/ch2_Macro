@@ -368,7 +368,7 @@ const DEFAULT_VARS_MULTI: RegressionVariableSpec = {
   road_width_dummy: true,
   zone_type_dummy: true,
   building_use_dummy: true,
-    structure_dummy: true,
+  structure_dummy: false,
     assessed_land_price: false,
     asset_type_dummy: true,
     region_leaf_dummy: false,
@@ -394,6 +394,12 @@ function formatDistribution(values: Record<string, number>, empty = "없음"): s
   return entries.length
     ? entries.map(([label, count]) => `${label} ${fmtNum(count)}건`).join(" · ")
     : empty;
+}
+
+function objectParticle(label: string): string {
+  const last = label.charCodeAt(label.length - 1);
+  const hasBatchim = last >= 0xac00 && last <= 0xd7a3 && (last - 0xac00) % 28 !== 0;
+  return `${label}${hasBatchim ? "을" : "를"}`;
 }
 
 const COVERAGE_LABELS: Record<string, string> = {
@@ -1515,20 +1521,30 @@ export default function App() {
                 1. 변수 선택
                 <AnalysisHelpPanel explain={BUILT_VAR_SELECT_HELP} title="변수 선택 설명" />
               </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                구조·공시지가·사용승인연도와 단독·다가구 용도지역은 건축물대장과 연결된 거래에만 있습니다.
-              </p>
+              <details className="text-xs text-slate-500 dark:text-slate-400">
+                <summary className="cursor-pointer">출처 및 연식 보강 안내</summary>
+                <p className="mt-1">
+                  구조·공시지가·사용승인연도와 단독·다가구 용도지역은 건축물대장과 연결된 거래에만 있습니다.
+                  원장에 연식이 없는 거래는 건축물대장 사용승인연도로 채울 수 있습니다.
+                </p>
+              </details>
               {coverageQ.data && (
                 <div className={clsx(
                   "rounded-md bg-slate-50 dark:bg-slate-800/60 px-2.5 py-2 text-xs transition-opacity",
                   coverageQ.isFetching && "opacity-60",
                 )}>
-                  <p className={clsx(
-                    coverageQ.data.base_n > 0 &&
-                      ((coverageQ.data.base_n - coverageQ.data.analyzable_n) / coverageQ.data.base_n) >= 0.3 &&
-                      "text-amber-700 dark:text-amber-300",
-                  )}>
-                    기본 표본 {fmtNum(coverageQ.data.base_n)}건 · 분석 가능 표본 {fmtNum(coverageQ.data.analyzable_n)}건
+                  <p>
+                    기본 표본 {fmtNum(coverageQ.data.base_n)}건
+                    {coverageQ.data.partial_excluded > 0 &&
+                      ` (지분거래 ${fmtNum(coverageQ.data.partial_excluded)}건 분석 제외)`}
+                    {" · "}
+                    <span className={clsx(
+                      coverageQ.data.base_n > 0 &&
+                        ((coverageQ.data.base_n - coverageQ.data.analyzable_n) / coverageQ.data.base_n) >= 0.3 &&
+                        "text-amber-700 dark:text-amber-300",
+                    )}>
+                      분석 가능 표본 {fmtNum(coverageQ.data.analyzable_n)}건
+                    </span>
                     {coverageQ.data.base_n > 0 &&
                       ` (−${(((coverageQ.data.base_n - coverageQ.data.analyzable_n) / coverageQ.data.base_n) * 100).toFixed(1)}%)`}
                   </p>
@@ -1536,9 +1552,9 @@ export default function App() {
                     (() => {
                       const gains = coverageQ.data.drop_gain.filter((item) => item.gain > 0);
                       return gains.length ? (
-                        <p className="mt-1 text-slate-500 dark:text-slate-400">
+                        <p className="mt-1 text-amber-700 dark:text-amber-300">
                           {gains
-                            .map((item) => `${COVERAGE_LABELS[item.key] ?? item.key}을(를) 빼면 +${fmtNum(item.gain)}건`)
+                            .map((item) => `${objectParticle(COVERAGE_LABELS[item.key] ?? item.key)} 빼면 +${fmtNum(item.gain)}건`)
                             .join(", ")}
                         </p>
                       ) : null;
@@ -1563,7 +1579,17 @@ export default function App() {
                     <tbody>
                       {coverageQ.data.variables.map((item) => (
                         <tr key={item.key} className="border-t border-slate-200 dark:border-slate-700">
-                          <td className="py-1 pr-2">{COVERAGE_LABELS[item.key] ?? item.key}</td>
+                          <td className="py-1 pr-2">
+                            <span>{COVERAGE_LABELS[item.key] ?? item.key}</span>
+                            {item.key === "building_age" && (item.backfilled ?? 0) > 0 && (
+                              <details className="ml-1 inline-block align-middle">
+                                <summary className="cursor-pointer text-slate-400" title="연식 보강 안내">ⓘ</summary>
+                                <span className="ml-1 text-slate-500">
+                                  원장에 연식이 없는 {fmtNum(item.backfilled)}건은 건축물대장 사용승인연도로 채웠습니다.
+                                </span>
+                              </details>
+                            )}
+                          </td>
                           <td className="py-1 pr-2 text-right">{fmtNum(item.valid)}</td>
                           <td className="py-1 pr-2 text-right">{fmtNum(item.missing)}</td>
                           <td className="py-1 text-right">{(item.fill_rate * 100).toFixed(1)}%</td>

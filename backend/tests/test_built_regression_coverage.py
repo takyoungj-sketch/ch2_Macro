@@ -78,12 +78,47 @@ def test_coverage_keeps_categorical_unknown_rows(monkeypatch):
 
     result = engine.regression_coverage(None, request)
     assert result.analyzable_n == len(frame)
-    assert result.sample_composition.excluded is None
+    assert result.sample_composition is None
+
+
+def test_coverage_reports_partial_excluded_separately(monkeypatch):
+    frame = _frame()
+    request = RegressionRunRequest(
+        asset_type="commercial",
+        variables=RegressionVariableSpec(
+            gross_area=False,
+            land_area=False,
+            building_age=False,
+            road_width_dummy=False,
+            building_use_dummy=False,
+            structure_dummy=False,
+            asset_type_dummy=False,
+            assessed_land_price=False,
+            zone_type_dummy=False,
+        ),
+        exclude_outliers_iqr=False,
+    )
+    monkeypatch.setattr(
+        engine,
+        "_coverage_focus",
+        lambda _conn, _req: (frame, request, None, False, 2),
+    )
+
+    result = engine.regression_coverage(None, request)
+    assert result.base_n == len(frame)
+    assert result.partial_excluded == 2
+    assert result.base_n + result.partial_excluded == 6
 
 
 def test_composition_returns_null_when_no_rows_are_excluded():
     frame = _frame()
     composition = engine.build_sample_composition(frame, frame.index)
-    assert composition.excluded is None
-    assert composition.retained.n == len(frame)
-    assert composition.retained.asset_type_counts["상가"] == len(frame)
+    assert composition is None
+
+
+def test_composition_without_contract_year_returns_empty_distribution():
+    frame = _frame().drop(columns=["contract_year"])
+    composition = engine.build_sample_composition(frame, frame.index[:-1])
+    assert composition is not None
+    assert composition.excluded is not None
+    assert composition.excluded.contract_year_counts == {}

@@ -30,5 +30,6 @@ export const BUILT_FILTER_HELP = builtSettingsHelp("filter", "표본 필터", "�
 ]);
 export const BUILT_ENRICHMENT_HELP = builtSettingsHelp("enrichment", "건축물대장 정보 활용 기준", "실거래 원장과 건축물대장을 가능한 거래에 상시 결합합니다.", [
   "원장 값이 있으면 원장을 우선하고, 없으면 계약연도 기준의 건축물대장 값을 사용합니다.",
+  "용도지역·연식 등 비어 있던 항목을 건축물대장으로 채우므로, 같은 조건이라도 표본 수와 결과가 일부 달라질 수 있습니다.",
   "연결되지 않거나 확인되지 않은 정보는 임의로 채우지 않습니다. 변수별 충족률과 분석 가능 표본을 함께 확인하세요.",
 ]);
