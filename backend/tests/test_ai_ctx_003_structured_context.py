@@ -178,7 +178,7 @@ def test_new_definition_is_a_fact_and_only_the_prediction_pack_changes():
     # RegressionCard 해시는 AI-CTX-004가 분석 설정 문장을 넣은 뒤의 값이다.
     same = {
         "": "bf08345f88913e4a00e7290c0fe14584be7e24692b6056fd910377eb04a24767",
-        "RegressionCard": "83a175b005bdf122e36f205870a6e5856db0b2cbfcc891fdfb40c2dc6156fcaa",
+        "RegressionCard": "4a0d615e574390ef527014ba97af45aaa6255a1d2dc055d0f24d729afdcdfe70",
         "RecommendationCard": "4766b5dd60037dfa5d74fdb05bb7a21a31e8cd8dc77371166a84abd3ad25f43d",
     }
     for panel, digest in same.items():

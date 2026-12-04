@@ -238,7 +238,7 @@ def _one_validation(metric: Any, numbers: list[SettingNumber], notes: list[str])
         return
     status = _known(_STATUS_KO, report.get("status"))
     if role and status:
-        notes.append(f"{role} 검증 상태: {status}")
+        notes.append(f"{role} 검증 전체 CV-MAPE: {status}")
     fold = f"{role} " if role else ""
     if "requested_folds" in report:
         _add_count(numbers, f"{fold}요청 폴드", report.get("requested_folds"), "개")
@@ -354,5 +354,5 @@ def _direct(raw: dict, notes: list[str], numbers: list[SettingNumber]) -> None:
         flag = _flag(scope.get("exclude_direct_trades"))
         if flag is not None:
             notes.append("직거래 제외: " + ("켬" if flag else "끔"))
-    if "direct_tx_excluded" in scope:
-        _add_count(numbers, "직거래 제외", scope.get("direct_tx_excluded"), "건")
+        if flag is True and "direct_tx_excluded" in scope:
+            _add_count(numbers, "직거래 제외", scope.get("direct_tx_excluded"), "건")

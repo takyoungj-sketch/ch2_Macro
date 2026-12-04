@@ -67,7 +67,7 @@ def test_collective_settings_are_registered_without_raw_keys():
     assert "범주 결측 처리: 범주 결측은 미상 범주로 유지" in notes
     assert "범주 결측으로 제외된 거래 59건" in facts
     assert "자동 제외 변수: 동 미상 — 값이 한 가지뿐이라 계수를 나눌 수 없다" in notes
-    assert "탐색 검증 상태: 일부 제공" in notes
+    assert "탐색 검증 전체 CV-MAPE: 일부 제공" in notes
     assert "탐색 요청 폴드 4개" in facts
     assert "탐색 완료 폴드 3개" in facts
     assert "실패 폴드 사유: 해당 분할에서 모형 적합이 실패했습니다." in notes
@@ -101,7 +101,7 @@ def test_missing_and_mistyped_settings_are_skipped():
     assert "IQR 배수" not in facts
     assert "범주 결측으로 제외된 거래" not in facts
     assert "표본 단계" not in facts
-    assert "탐색 검증 상태" not in notes
+    assert "탐색 검증 전체 CV-MAPE" not in notes
     assert "탐색 완료 폴드" not in facts
     assert "실패 폴드 사유" not in notes
     assert "탐색 요청 폴드 4개" in facts
@@ -157,7 +157,7 @@ def test_commercial_response_omits_keys_it_does_not_have():
     facts, notes, _ = _screen_text("CommercialRegressionPanel", raw)
     assert "IQR 금액 이상치 제외: 끔" in notes
     assert "IQR 배수 1.5" in facts
-    assert "탐색 검증 상태: 완료" in notes
+    assert "탐색 검증 전체 CV-MAPE: 완료" in notes
     assert "표본 단계: 조회 조건에 맞는 입력 거래 50건" in facts
     assert "전용면적" not in facts
     assert "자동 제외 변수" not in notes
@@ -223,8 +223,8 @@ def test_built_settings_match_the_snapshot_numbers():
     assert "연면적 적합 범위 최대 400㎡" in facts
     assert "표본 단계: 조회 거래 120건" in facts
     assert "제외 사유: 연식 결측 30건" in facts
-    assert "탐색 검증 상태: 완료" in notes
-    assert "확인 검증 상태: 미제공" in notes
+    assert "탐색 검증 전체 CV-MAPE: 완료" in notes
+    assert "확인 검증 전체 CV-MAPE: 미제공" in notes
     assert "실패 폴드 사유: 마지막 연도 적합이 실패했습니다." in notes
     assert "학습 검증 상태" not in notes
     assert "용도지역 기준 범주 제2종일반주거" in notes
@@ -240,6 +240,27 @@ def test_built_settings_match_the_snapshot_numbers():
         assert line in evidence.facts
     assert snapshot["regression_settings"]["notes"] == [note for note in evidence.notes if note in snapshot["regression_settings"]["notes"]]
     assert "IQR 배수 1.5" in snapshot["regression_settings"]["facts"]
+
+
+def test_direct_trade_count_is_registered_only_when_exclusion_is_on():
+    raw = {
+        "include_partial": True,
+        "partial_tx_count": 2,
+        "analysis_scope": {"exclude_direct_trades": False, "direct_tx_excluded": 0},
+        "primary": {"n": 10},
+    }
+    facts, notes, _ = _screen_text("RegressionCard", raw, app="built")
+    assert "직거래 제외: 끔" in notes
+    assert "직거래 제외 0건" not in facts
+    assert not any(line.startswith("직거래 제외 ") and line.endswith("건") for line in facts.splitlines())
+    assert "지분거래 2건" in facts
+    on_facts, on_notes, _ = _screen_text(
+        "RegressionCard",
+        {"analysis_scope": {"exclude_direct_trades": True, "direct_tx_excluded": 4}, "primary": {"n": 10}},
+        app="built",
+    )
+    assert "직거래 제외: 켬" in on_notes
+    assert "직거래 제외 4건" in on_facts
 
 
 def test_settings_knowledge_states_only_the_new_facts():
@@ -260,6 +281,11 @@ def test_settings_knowledge_states_only_the_new_facts():
     assert "밖 금액 거래" in built
     assert "'지분거래: 포함'" in built and "'직거래 제외: 켬'" in built and "'직거래 제외 N건'" in built
     assert "실패 폴드 사유'가 있으면" in building
+    assert "요청한 폴드가 모두 완료되어야" in building
+    assert "요청한 폴드가 모두 완료되어야" in commercial
+    assert "일부 제공은 일부 연도를 마치지 못했지만" in built
+    assert "요청한 폴드가 모두 완료되어야" not in built
+    assert "직거래 유형을 이유로 거래를 빼지 않는다" in built
     assert "제외된 설계 열" in built and "제외된 설계 열" in scatter
     assert "제외된 설계 열" not in prediction
     assert "IQR 금액 이상치 제외" not in product_knowledge_pack(app="built", panel="")
