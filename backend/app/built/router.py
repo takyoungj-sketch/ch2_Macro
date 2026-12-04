@@ -225,7 +225,7 @@ def scope_sample_filters(
         zone_sql = f"""
             SELECT zone_type_filled AS name, COUNT(*)::int AS count
             FROM ({wrap_tx_enrichment(
-                f"SELECT transaction_hash, zone_type FROM built_transactions WHERE {where}",
+                f"SELECT transaction_hash, contract_year, zone_type FROM built_transactions WHERE {where}",
                 enrich=True,
             )}) q
             WHERE zone_type_filled IS NOT NULL AND btrim(zone_type_filled::text) <> ''

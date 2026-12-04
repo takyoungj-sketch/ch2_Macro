@@ -48,6 +48,7 @@ def test_coverage_drop_gain_uses_joint_missingness(monkeypatch):
 
     result = engine.regression_coverage(None, request)
     assert result.analyzable_n == 3
+    assert "approve_year" in {item.key for item in result.variables}
     assert {item.key: item.gain for item in result.drop_gain}["gross_area"] == 1
     assert {item.key: item.gain for item in result.drop_gain}["zone_type_dummy"] == 0
 

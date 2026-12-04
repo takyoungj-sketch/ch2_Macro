@@ -116,8 +116,20 @@ def wrap_tx_enrichment(
         SELECT s.*,
                c.canon AS zone_type_filled,
                c.canon AS zone_type_first,
-               e.structure_group,
-               e.approve_year,
+               CASE
+                 WHEN e.approve_year IS NOT NULL
+                  AND s.contract_year IS NOT NULL
+                  AND e.approve_year > s.contract_year
+                 THEN NULL
+                 ELSE e.structure_group
+               END AS structure_group,
+               CASE
+                 WHEN e.approve_year IS NOT NULL
+                  AND s.contract_year IS NOT NULL
+                  AND e.approve_year > s.contract_year
+                 THEN NULL
+                 ELSE e.approve_year
+               END AS approve_year,
                e.assessed_land_price,
                e.assessed_land_price_year,
                {RECOVERED_LOT_SQL} AS recovered_lot,

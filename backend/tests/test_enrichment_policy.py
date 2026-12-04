@@ -8,8 +8,8 @@ def test_notice_explains_enrich_and_unmatched_passthrough():
     assert "구조" in body
     assert "용도지역" in body
     assert "그대로" in body
-    assert "75.0%" in MATCH_RATE
-    assert "현재 매칭률" in MATCH_RATE
+    assert "변수별 충족률" in MATCH_RATE
+    assert "현재 매칭률" not in MATCH_RATE
     assert "14년" not in body
 
 

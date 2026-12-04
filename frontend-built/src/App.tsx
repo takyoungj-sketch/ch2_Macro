@@ -389,10 +389,18 @@ function fmtNum(n?: number | null, digits = 0) {
   });
 }
 
+function formatDistribution(values: Record<string, number>, empty = "없음"): string {
+  const entries = Object.entries(values).filter(([, count]) => count > 0);
+  return entries.length
+    ? entries.map(([label, count]) => `${label} ${fmtNum(count)}건`).join(" · ")
+    : empty;
+}
+
 const COVERAGE_LABELS: Record<string, string> = {
   gross_area: "연면적",
   land_area: "대지면적",
   building_age: "연식",
+  approve_year: "사용승인연도",
   road_code: "도로코드",
   road_width_dummy: "도로조건",
   zone_type_dummy: "용도지역",
@@ -1074,6 +1082,7 @@ export default function App() {
   const coverageQ = useQuery({
     queryKey: ["built-regression-coverage", coverageBody],
     queryFn: ({ signal }) => fetchRegressionCoverage(coverageBody, signal),
+    placeholderData: (previous) => previous,
     staleTime: 15_000,
   });
 
@@ -1510,7 +1519,10 @@ export default function App() {
                 구조·공시지가·사용승인연도와 단독·다가구 용도지역은 건축물대장과 연결된 거래에만 있습니다.
               </p>
               {coverageQ.data && (
-                <div className="rounded-md bg-slate-50 dark:bg-slate-800/60 px-2.5 py-2 text-xs">
+                <div className={clsx(
+                  "rounded-md bg-slate-50 dark:bg-slate-800/60 px-2.5 py-2 text-xs transition-opacity",
+                  coverageQ.isFetching && "opacity-60",
+                )}>
                   <p className={clsx(
                     coverageQ.data.base_n > 0 &&
                       ((coverageQ.data.base_n - coverageQ.data.analyzable_n) / coverageQ.data.base_n) >= 0.3 &&
@@ -1521,12 +1533,16 @@ export default function App() {
                       ` (−${(((coverageQ.data.base_n - coverageQ.data.analyzable_n) / coverageQ.data.base_n) * 100).toFixed(1)}%)`}
                   </p>
                   {coverageQ.data.drop_gain.length > 0 && (
-                    <p className="mt-1 text-slate-500 dark:text-slate-400">
-                      {coverageQ.data.drop_gain
-                        .filter((item) => item.gain > 0)
-                        .map((item) => `${item.key}을(를) 빼면 +${fmtNum(item.gain)}건`)
-                        .join(", ")}
-                    </p>
+                    (() => {
+                      const gains = coverageQ.data.drop_gain.filter((item) => item.gain > 0);
+                      return gains.length ? (
+                        <p className="mt-1 text-slate-500 dark:text-slate-400">
+                          {gains
+                            .map((item) => `${COVERAGE_LABELS[item.key] ?? item.key}을(를) 빼면 +${fmtNum(item.gain)}건`)
+                            .join(", ")}
+                        </p>
+                      ) : null;
+                    })()
                   )}
                   {coverageQ.data.iqr_note && (
                     <p className="mt-1 text-slate-500 dark:text-slate-400">{coverageQ.data.iqr_note}</p>
@@ -1534,7 +1550,7 @@ export default function App() {
                 </div>
               )}
               {coverageQ.data && (
-                <div className="overflow-x-auto">
+                <div className={clsx("overflow-x-auto transition-opacity", coverageQ.isFetching && "opacity-60")}>
                   <table className="w-full text-xs">
                     <thead>
                       <tr className="text-left text-slate-500">
@@ -1596,9 +1612,34 @@ export default function App() {
               {coverageQ.data?.sample_composition?.excluded && (
                 <details className="text-xs text-slate-600 dark:text-slate-300">
                   <summary className="cursor-pointer">표본 구성 변화</summary>
-                  <div className="mt-2 grid grid-cols-2 gap-2">
-                    <div>빠지는 거래 {fmtNum(coverageQ.data.sample_composition.excluded.n)}건 · 중앙값 {fmtNum(coverageQ.data.sample_composition.excluded.median_price)}만원</div>
-                    <div>남는 거래 {fmtNum(coverageQ.data.sample_composition.retained.n)}건 · 중앙값 {fmtNum(coverageQ.data.sample_composition.retained.median_price)}만원</div>
+                  <div className="mt-2 overflow-x-auto">
+                    <table className="w-full min-w-[560px] text-[11px]">
+                      <thead>
+                        <tr className="text-left text-slate-500">
+                          <th className="py-1 pr-2">구분</th>
+                          <th className="py-1 pr-2 text-right">건수</th>
+                          <th className="py-1 pr-2 text-right">거래금액 중앙값</th>
+                          <th className="py-1 pr-2">계약연도 분포</th>
+                          <th className="py-1">유형 구성</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {([
+                          ["빠지는 거래", coverageQ.data.sample_composition.excluded],
+                          ["남는 거래", coverageQ.data.sample_composition.retained],
+                        ] as const).map(([label, group]) => (
+                          <tr key={label} className="border-t border-slate-200 dark:border-slate-700">
+                            <td className="py-1 pr-2 whitespace-nowrap">{label}</td>
+                            <td className="py-1 pr-2 text-right tabular-nums">{fmtNum(group.n)}건</td>
+                            <td className="py-1 pr-2 text-right tabular-nums">
+                              {fmtNum(group.median_price)}만원
+                            </td>
+                            <td className="py-1 pr-2">{formatDistribution(group.contract_year_counts)}</td>
+                            <td className="py-1">{formatDistribution(group.asset_type_counts)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
                 </details>
               )}

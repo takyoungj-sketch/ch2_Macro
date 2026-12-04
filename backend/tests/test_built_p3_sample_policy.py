@@ -95,7 +95,7 @@ def test_f1_cheongju_factory_ledger_age(built_conn):
     from app.built.schemas import RegressionRunRequest
 
     base = dict(asset_type="factory", addr1="충청북도", addr2="청주시", as_of_month=_as_of(built_conn), window_years=5)
-    off = run_regression(built_conn, RegressionRunRequest(**base)).primary
+    off = run_regression(built_conn, RegressionRunRequest(**base, enrich=False)).primary
     on = run_regression(built_conn, RegressionRunRequest(**base, enrich=True)).primary
     assert not any(s.code == "ledger_age" for s in off.sample.funnel)  # 동의 안 하면 기존과 동일
     step = next((s for s in on.sample.funnel if s.code == "ledger_age"), None)

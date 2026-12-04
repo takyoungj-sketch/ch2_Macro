@@ -1395,6 +1395,7 @@ _COVERAGE_VARIABLE_COLUMNS = {
     "zone_type_dummy": "zone_type",
     "building_use_dummy": "building_use",
     "structure_dummy": "structure_group",
+    "approve_year": "approve_year",
     "asset_type_dummy": "asset_type",
     "region_leaf_dummy": "__region__",
 }
