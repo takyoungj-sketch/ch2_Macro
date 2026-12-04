@@ -92,9 +92,30 @@ def _real(value: Any) -> float | None:
 
 def _whole(value: Any) -> int | None:
     number = _real(value)
-    if number is None or number != int(number):
+    if number is None:
         return None
-    return int(number)
+    try:
+        whole = int(number)
+    except (OverflowError, ValueError):
+        return None
+    if number != whole:
+        return None
+    return whole
+
+
+def _known(table: dict[str, str], value: Any) -> str | None:
+    """화면 문구가 있는 문자열만 매핑한다. 배열·dict는 조회하지 않는다."""
+    if not isinstance(value, str):
+        return None
+    return table.get(value)
+
+
+def _keep(call) -> None:
+    """한 읽기가 예외를 내도 이미 모은 항목과 다음 읽기는 남긴다."""
+    try:
+        call()
+    except Exception:
+        return
 
 
 def _flag(value: Any) -> bool | None:
@@ -124,19 +145,19 @@ def _add_real(numbers: list[SettingNumber], label: str, value: Any, unit: str = 
 
 def _read(raw: dict, numbers: list[SettingNumber], notes: list[str]) -> None:
     body = _body(raw)
-    _iqr(raw, numbers, notes)
-    _missing(body, numbers, notes)
-    _excluded(raw, notes)
+    _keep(lambda: _iqr(raw, numbers, notes))
+    _keep(lambda: _missing(body, numbers, notes))
+    _keep(lambda: _excluded(raw, notes))
     if body is not raw:
-        _excluded(body, notes)
-    _dropped(body, notes)
-    _validation(body, numbers, notes)
-    _confirm_mape(body, numbers)
-    _ranges(body, numbers)
-    _steps(body, numbers)
-    _funnel(body, numbers)
-    _partial(raw, numbers, notes)
-    _direct(raw, notes, numbers)
+        _keep(lambda: _excluded(body, notes))
+    _keep(lambda: _dropped(body, notes))
+    _keep(lambda: _validation(body, numbers, notes))
+    _keep(lambda: _confirm_mape(body, numbers))
+    _keep(lambda: _ranges(body, numbers))
+    _keep(lambda: _steps(body, numbers))
+    _keep(lambda: _funnel(body, numbers))
+    _keep(lambda: _partial(raw, numbers, notes))
+    _keep(lambda: _direct(raw, notes, numbers))
 
 
 def _iqr(raw: dict, numbers: list[SettingNumber], notes: list[str]) -> None:
@@ -201,27 +222,36 @@ def _validation(body: dict, numbers: list[SettingNumber], notes: list[str]) -> N
     if not isinstance(metrics, list):
         return
     for metric in metrics[:12]:
-        item = _dict(metric)
-        if item is None:
+        try:
+            _one_validation(metric, numbers, notes)
+        except Exception:
             continue
-        role = _ROLE_KO.get(item.get("role"))
-        report = _dict(item.get("validation"))
-        if role is None or report is None:
-            continue
-        status = _STATUS_KO.get(report.get("status"))
-        if status:
-            notes.append(f"{role} 검증 상태: {status}")
-        if "requested_folds" in report:
-            _add_count(numbers, f"{role} 요청 폴드", report.get("requested_folds"), "개")
-        if "completed_folds" in report:
-            _add_count(numbers, f"{role} 완료 폴드", report.get("completed_folds"), "개")
-        failures = report.get("failures")
-        if not isinstance(failures, list):
-            continue
-        for failure in failures[:40]:
-            reason = _text(_dict(failure).get("reason")) if _dict(failure) else None
-            if reason:
-                notes.append(f"실패 폴드 사유: {reason}")
+
+
+def _one_validation(metric: Any, numbers: list[SettingNumber], notes: list[str]) -> None:
+    item = _dict(metric)
+    if item is None:
+        return
+    role = _known(_ROLE_KO, item.get("role"))
+    report = _dict(item.get("validation"))
+    if report is None:
+        return
+    status = _known(_STATUS_KO, report.get("status"))
+    if role and status:
+        notes.append(f"{role} 검증 상태: {status}")
+    fold = f"{role} " if role else ""
+    if "requested_folds" in report:
+        _add_count(numbers, f"{fold}요청 폴드", report.get("requested_folds"), "개")
+    if "completed_folds" in report:
+        _add_count(numbers, f"{fold}완료 폴드", report.get("completed_folds"), "개")
+    failures = report.get("failures")
+    if not isinstance(failures, list):
+        return
+    for failure in failures[:40]:
+        row = _dict(failure)
+        reason = _text(row.get("reason")) if row else None
+        if reason:
+            notes.append(f"실패 폴드 사유: {reason}")
 
 
 def _confirm_mape(body: dict, numbers: list[SettingNumber]) -> None:

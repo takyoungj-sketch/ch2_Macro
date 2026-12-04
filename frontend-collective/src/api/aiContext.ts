@@ -201,6 +201,29 @@ function settingFilled(value: Record<string, unknown>): Record<string, unknown> 
   return Object.keys(value).length > 0 ? value : undefined;
 }
 
+function collectiveDiagnostics(raw: unknown) {
+  const source = settingRecord(raw);
+  if (!source) return undefined;
+  const copy: Record<string, unknown> = {};
+  settingPut(copy, "status", settingText(source.status));
+  settingPut(copy, "method", settingText(source.method));
+  settingPut(copy, "observation_unit", settingText(source.observation_unit));
+  for (const key of ["requested_folds", "attempted_folds", "completed_folds", "eligible_n", "evaluated_n", "excluded_n"]) {
+    settingPut(copy, key, settingFinite(source[key]));
+  }
+  settingPut(copy, "reason_code", settingText(source.reason_code));
+  settingPut(copy, "reason", settingText(source.reason));
+  const failures = settingRows(source.failures, (row) => {
+    const item: Record<string, unknown> = {};
+    settingPut(item, "fold", settingFinite(row.fold));
+    settingPut(item, "code", settingText(row.code));
+    settingPut(item, "reason", settingText(row.reason));
+    return settingFilled(item);
+  });
+  if (failures.length > 0) copy.failures = failures;
+  return settingFilled(copy);
+}
+
 function collectiveValidation(raw: unknown) {
   const source = settingRecord(raw);
   if (!source) return undefined;
@@ -271,6 +294,8 @@ function collectiveRegressionFacts(raw: unknown): Record<string, unknown> {
     settingPut(item, "estimate", settingFinite(row.estimate));
     settingPut(item, "p", settingFinite(row.p));
     settingPut(item, "p_value", settingFinite(row.p_value));
+    settingPut(item, "effect_plain", settingText(row.effect_plain));
+    settingPut(item, "significant", settingFlag(row.significant));
     return settingFilled(item);
   });
   if (coefficients.length > 0) facts.coefficients = coefficients;
@@ -301,9 +326,12 @@ function collectiveRegressionFacts(raw: unknown): Record<string, unknown> {
       if (!row) continue;
       const item: Record<string, unknown> = {};
       settingPut(item, "model_type", settingText(row.model_type));
+      settingPut(item, "cv_method", settingText(row.cv_method));
       for (const metric of ["adj_r_squared", "mape", "rmse", "cv_mape", "cv_folds"]) {
         settingPut(item, metric, settingFinite(row[metric]));
       }
+      const diagnostics = collectiveDiagnostics(row.cv_diagnostics);
+      if (diagnostics) item.cv_diagnostics = diagnostics;
       if (Object.keys(item).length > 0) kept[side] = item;
     }
     if (Object.keys(kept).length > 0) facts.model_comparison = kept;
@@ -677,10 +705,7 @@ export function buildCommercialRegressionContext(
       region_label: opts.regionLabel,
       asset_type: opts.assetType,
     },
-    facts: {
-      ...regData,
-      cohort: opts.cohort ?? false,
-    },
+    facts: collectiveRegressionFacts(regData),
   };
 }
 

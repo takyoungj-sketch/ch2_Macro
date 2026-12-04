@@ -108,6 +108,41 @@ def test_missing_and_mistyped_settings_are_skipped():
     assert "적합 표본 100건" in facts
 
 
+def test_one_bad_validation_field_keeps_the_other_settings():
+    area = {"exclusive_area": {"min": 73, "max": 90}}
+    steps = [{"label": "조회", "n": 42}]
+
+    def payload(role, status):
+        return {
+            "predict_options": area,
+            "analysis": {
+                "sample_steps": steps,
+                "metrics": [{
+                    "role": role,
+                    "validation": {
+                        "status": status,
+                        "requested_folds": 4,
+                        "completed_folds": 4,
+                        "failures": [{"fold": 1, "reason": "분할 실패", "transaction_id": "TX-1"}],
+                    },
+                }],
+            },
+        }
+
+    for role, status, fold_line in (
+        (["selection_validation"], "available", "요청 폴드 4개"),
+        ("selection_validation", ["available"], "탐색 요청 폴드 4개"),
+        ("selection_validation", {"code": "available"}, "탐색 요청 폴드 4개"),
+    ):
+        facts, notes, _ = _screen_text("BuildingRegressionPanel", payload(role, status))
+        assert fold_line in facts
+        assert "완료 폴드 4개" in facts
+        assert "전용면적 적합 범위 최소 73㎡" in facts
+        assert "표본 단계: 조회 42건" in facts
+        assert "TX-1" not in facts and "TX-1" not in notes
+        assert "검증 상태" not in notes
+
+
 def test_commercial_response_omits_keys_it_does_not_have():
     raw = {
         "n": 40,
@@ -217,8 +252,14 @@ def test_settings_knowledge_states_only_the_new_facts():
     scatter = product_knowledge_pack(app="built", panel="RegressionScatterCard")
     prediction = product_knowledge_pack(app="built", panel="PredictionCard")
     assert "전용면적 적합 범위 최소" in building
+    assert "밖 단가 거래" in building and "집합은" not in COLLECTIVE_BUILDING_SETTINGS
+    assert "밖 단가 거래" in commercial
     assert "자동 제외 변수" not in commercial
     assert "전용면적 적합 범위" not in commercial
+    assert "집합" not in BUILT_REGRESSION_SETTINGS
+    assert "밖 금액 거래" in built
+    assert "'지분거래: 포함'" in built and "'직거래 제외: 켬'" in built and "'직거래 제외 N건'" in built
+    assert "실패 폴드 사유'가 있으면" in building
     assert "제외된 설계 열" in built and "제외된 설계 열" in scatter
     assert "제외된 설계 열" not in prediction
     assert "IQR 금액 이상치 제외" not in product_knowledge_pack(app="built", panel="")
