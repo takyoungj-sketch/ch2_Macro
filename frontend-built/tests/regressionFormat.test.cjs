@@ -89,6 +89,17 @@ test('일부 분할의 정상 예측을 전체 교차검증 완료로 표현하�
   assert.match(validationCaption({ ...report, method: 'rolling_year', status: 'partial' }), /연도별 검증 일부 제공.*4\/5연도/);
 });
 
+test('교차검증 원인 그룹이 있을 때만 원인 문구를 덧붙이고 legacy 응답은 보존한다', () => {
+  const report = { status: 'unavailable', requested_folds: 5, completed_folds: 4,
+    eligible_n: 80, evaluated_n: 64, reason: '전체 교차검증 오차는 제공하지 않습니다.' };
+  const legacy = validationCaption(report);
+  assert.equal(validationCaption({ ...report, failures: [] }), legacy);
+  assert.equal(validationCaption({ ...report, failures: [{ fold: 1, code: 'unseen_category',
+    reason: '범주 없음', cause_groups: [] }] }), legacy);
+  assert.match(validationCaption({ ...report, failures: [{ fold: 1, code: 'unseen_category',
+    reason: '범주 없음', cause_groups: ['floor'] }] }), /1개 분할은 학습 자료에 없는 층이/);
+});
+
 test('느린 이전 성공·실패 응답이 최신 성공 결과와 로딩 상태를 덮지 않는다', async () => {
   for (const rejected of [false, true]) {
     const gate = createRequestGate();

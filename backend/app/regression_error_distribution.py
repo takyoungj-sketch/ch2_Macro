@@ -22,6 +22,6 @@ def error_distribution(actual, fitted) -> dict[str, float | int | None]:
         median_ape=round(float(np.median(ape)) * 100, 2),
         p90_ape=round(float(np.percentile(ape, 90)) * 100, 2),
         max_ape=round(float(ape.max()) * 100, 2),
-        top5pct_share=round(float(ordered[-top_n:].sum() / total) * 100, 2) if total else 0.0,
+        top5pct_share=round(float(ordered[-top_n:].sum() / total), 4) if total else 0.0,
         top5pct_n=top_n,
     )

@@ -137,6 +137,21 @@ def test_one_row_dummy_makes_cv_unavailable():
     assert any(item["code"] == "unseen_category" for item in report["failures"])
 
 
+def test_unseen_category_reports_feature_cause_group():
+    y = np.linspace(100, 200, 40)
+    rare = np.zeros(40)
+    rare[0] = 1.0
+    x = np.column_stack([np.ones(40), np.linspace(1, 2, 40), rare])
+    report = {}
+    engine._cv_price_metrics(
+        y, x, "linear", diagnostics=report,
+        feature_names=["const", "exclusive_area", "floor_5"],
+    )
+    unseen = [item for item in report["failures"] if item["code"] == "unseen_category"]
+    assert unseen
+    assert any("floor" in item["cause_groups"] for item in unseen)
+
+
 def test_subject_pair_withholds_cv_when_a_category_is_held_out():
     n = 80
     y = pd.Series(np.linspace(100, 200, n))

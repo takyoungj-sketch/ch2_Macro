@@ -18,6 +18,7 @@ from app.structure_labels import structure_display
 from app.collective.schemas import (
     BuildingFeOption,
     CollectivePredictOptions,
+    CollectiveDataDiagnostics,
     CollectiveRegressionPredictInputs,
     CollectiveRegressionRequest,
     CollectiveRegressionResponse,
@@ -228,7 +229,7 @@ def count_significant_coefficients(coefs: list[RegressionCoeff], *, p_threshold:
 
 
 def _build_model_comparison(
-    y_price: pd.Series, x_const: pd.DataFrame
+    y_price: pd.Series, x_const: pd.DataFrame, meta: RegressionDesignMeta | None = None
 ) -> ModelComparison | None:
     """로그·선형 모델을 모두 적합해 원척도 지표로 비교·권장."""
     y = y_price.astype(float)
@@ -250,7 +251,8 @@ def _build_model_comparison(
         pred = _insample_price_pred(model, x_const, mt)
         adj, mape, rmse = _orig_scale_metrics(y.to_numpy(), pred, k_params)
         diagnostics = {}
-        cmape, crmse = _cv_price_metrics(y.to_numpy(), x_const.to_numpy(), mt, diagnostics=diagnostics)
+        cmape, crmse = _cv_price_metrics(y.to_numpy(), x_const.to_numpy(), mt, diagnostics=diagnostics,
+            feature_names=[str(c) for c in x_const.columns], meta=meta)
         cv_mape[mt] = cmape
         metrics[mt] = ModelMetrics(
             model_type=mt,
@@ -898,15 +900,30 @@ def _data_diagnostics(
         peers = price[(periods == periods.loc[idx]) & brokered]
         if not peers.empty and peers.median() != 0:
             ratios.append(float(price.loc[idx] / peers.median()))
-    residual = price.to_numpy(dtype=float) / np.asarray(fitted, dtype=float) - 1
-    top = np.argsort(np.abs(residual))[::-1][:5]
+    price_values = price.to_numpy(dtype=float)
+    fitted_values = np.asarray(fitted, dtype=float)
+    residual = np.full(len(price_values), np.nan, dtype=float)
+    np.divide(price_values, fitted_values, out=residual, where=np.isfinite(fitted_values) & (fitted_values != 0))
+    residual -= 1
+    finite_residual = np.isfinite(residual)
+    top = np.argsort(np.where(finite_residual, np.abs(residual), -1))[::-1]
     top_rows = []
     for pos in top:
+        if not finite_residual[pos]:
+            continue
         row = fit_rows.iloc[int(pos)]
-        top_rows.append(dict(contract_date=str(row.get("contract_date")) if pd.notna(row.get("contract_date")) else None,
+        contract_date = row.get("contract_date")
+        if pd.isna(contract_date):
+            contract_date_value = None
+        else:
+            parsed_date = pd.to_datetime(contract_date, errors="coerce")
+            contract_date_value = parsed_date.date().isoformat() if pd.notna(parsed_date) else str(contract_date)
+        top_rows.append(dict(contract_date=contract_date_value,
             floor=float(row["floor"]) if pd.notna(row.get("floor")) else None,
             dong=None if unknown.iloc[int(pos)] else row.get("dong"), deal_type=row.get("deal_type"),
-            price=float(price.iloc[int(pos)]), fitted=round(float(fitted[pos]), 1), residual_pct=round(float(residual[pos]) * 100, 2)))
+            price=float(price.iloc[int(pos)]), fitted=round(float(fitted_values[pos]), 1), residual_pct=round(float(residual[pos]) * 100, 2)))
+        if len(top_rows) == 5:
+            break
     return dict(n_fit=len(fit_rows), price_cv=round(float(price.std(ddof=1) / price.mean()), 3) if len(price) > 1 and price.mean() else None,
         exclusive_area=dict(distinct=int(area.round(2).nunique()), min=float(valid_area.min()) if not valid_area.empty else None, max=float(valid_area.max()) if not valid_area.empty else None),
         dong_unknown=dict(count=int(unknown.sum()), by_period={str(k): int(v) for k, v in unknown_periods.items()}),
@@ -1627,7 +1644,7 @@ def _fit_regression(
     sig_count = count_significant_coefficients(coefs)
 
     predict_options = _meta_to_predict_options(meta, req)
-    comparison = _build_model_comparison(y, X_const)
+    comparison = _build_model_comparison(y, X_const, meta)
     from app.regression_contracts import build_analysis_context
     analysis_rows = pd.concat([y.rename("price"), X], axis=1).loc[model.model.data.row_labels]
     if observations is not None and "transaction_id" in observations.columns:
@@ -1899,7 +1916,9 @@ def run_building_regression(
             prepared = _prepare_work(df, req)
             prepared, _ = _without_categorical_missing(prepared, req)
             fitted_rows = prepared.loc[model.model.data.row_labels]
-            resp.data_diagnostics = _data_diagnostics(df, fitted_rows, model, req, resp.model_type)
+            resp.data_diagnostics = CollectiveDataDiagnostics.model_validate(
+                _data_diagnostics(df, fitted_rows, model, req, resp.model_type)
+            )
         except Exception:
             resp.data_diagnostics = None
     if resp.analysis is not None and model is not None and not resp.analysis.sample_groups:
