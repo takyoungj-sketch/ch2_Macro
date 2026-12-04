@@ -648,6 +648,36 @@ export interface SampleComposition {
   retained: SampleCompositionGroup;
 }
 
+export interface SampleFlowVariable {
+  key: keyof RegressionVariableSpec;
+  label: string;
+  kind: "continuous" | "categorical";
+  handling: "excluded" | "unknown_kept";
+  missing: number;
+  recover_if_dropped: number;
+  sequential_excluded: number;
+  unknown_kept: number;
+}
+
+export interface SampleFlow {
+  scope_n: number;
+  partial_excluded: number;
+  base_n: number;
+  age_backfilled: number;
+  variables: SampleFlowVariable[];
+  missing_excluded_total: number;
+  iqr_removed: number;
+  final_n: number;
+  dropped_from_formula: { key: string; label: string; reason: string }[];
+  notices: {
+    kind: "variable_loss" | "total_loss";
+    key?: keyof RegressionVariableSpec | null;
+    pct: number;
+    count: number;
+    recover_if_dropped?: number | null;
+  }[];
+}
+
 export interface CoverageVariable {
   key: string;
   valid: number;
@@ -827,6 +857,7 @@ export interface RegressionRunResponse {
   partial_n_note?: string | null;
   age_backfilled?: number | null;
   sample_composition?: SampleComposition | null;
+  sample_flow?: SampleFlow | null;
 }
 
 export interface RegressionPredictRequest extends RegressionRunRequest {

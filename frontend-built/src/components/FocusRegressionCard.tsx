@@ -5,11 +5,11 @@ import { formatProbability } from "../../../shared/regression-ui/format";
 import { StatsGlossaryHelp } from "./StatsGlossaryHelp";
 import AnalysisHelpPanel from "./AnalysisHelpPanel";
 import type { AnalysisExplain } from "../../../shared/analysis-help/types";
-import type { AssetType, RegressionLevelResult, ResponseScale } from "../types";
+import type { AssetType, RegressionLevelResult, RegressionVariableSpec, ResponseScale, SampleComposition, SampleFlow } from "../types";
 import { formatPartialNNote } from "../utils/recommendationLabels";
 import { ADMIN_LABELS, formatCoefName, fmtDecimal, fmtNum, levelCardTitle } from "../utils/regressionFormat";
 import { BasicRegressionCoefficients, BasicRegressionEquation } from "./BasicRegressionDetails";
-import SampleFunnel from "./SampleFunnel";
+import SampleFunnel, { SampleFlowNotices } from "./SampleFunnel";
 import DesignIdentificationNotes from "./DesignIdentificationNotes";
 import { sampleSummaryLine } from "../utils/sampleSummary";
 
@@ -20,6 +20,11 @@ type Props = {
   includePartial?: boolean;
   partialTxCount?: number | null;
   partialNNote?: string | null;
+  sampleFlow?: SampleFlow | null;
+  composition?: SampleComposition | null;
+  allowRerun?: boolean;
+  onDropVariable?: (key: keyof RegressionVariableSpec) => void;
+  onKeepUnknown?: () => void;
 };
 
 function explain(id: string, title: string, summary: string, interpretation: string[] = [], limitations: string[] = []): AnalysisExplain {
@@ -36,7 +41,10 @@ const ZONE_HELP = explain("zone", "용도지역을 해석할 때", "여러 용�
   "여러 용도지역에 해당하는 거래는 이 자료의 한계를 함께 고려해 해석해 주세요.",
 ]);
 
-export default function FocusRegressionCard({ result, assetType, responseScale, includePartial = false, partialTxCount, partialNNote }: Props) {
+export default function FocusRegressionCard({
+  result, assetType, responseScale, includePartial = false, partialTxCount, partialNNote,
+  sampleFlow, composition, allowRerun = false, onDropVariable, onKeepUnknown,
+}: Props) {
   const analysis = result.analysis;
   const limited = Boolean(analysis?.provision?.identification_limited || (analysis?.design_rank != null && analysis.design_rank < analysis.coefficient_n));
   const caution = limited ? "일부 변수의 효과를 따로 구분하기 어렵습니다. 계수 해석에 주의해 주세요."
@@ -70,6 +78,7 @@ export default function FocusRegressionCard({ result, assetType, responseScale, 
         {sampleSummaryLine(result.sample) && <p className="mt-1 max-w-md text-xs text-slate-500 dark:text-slate-400" data-sample-summary>{sampleSummaryLine(result.sample)}</p>}
       </div>
     </header>
+    {sampleFlow && <SampleFlowNotices flow={sampleFlow} allowRerun={allowRerun} onDropVariable={onDropVariable} onKeepUnknown={onKeepUnknown} />}
     <section className="space-y-3" aria-label="결과 요약">
       <div className="flex items-center justify-between gap-2">
         <h4 className="text-sm font-semibold">결과 요약</h4>
@@ -112,10 +121,10 @@ export default function FocusRegressionCard({ result, assetType, responseScale, 
         </details>
       </section>}
       <details className="text-xs">
-        <summary className="cursor-pointer py-1 font-medium text-slate-600 dark:text-slate-300">분석에 사용한 자료와 표본</summary>
+        <summary className="cursor-pointer py-1 font-medium text-slate-600 dark:text-slate-300">회귀분석 표본 구성</summary>
         <div className="mt-2 space-y-3">
-          {result.sample && <SampleFunnel sample={result.sample} />}
-          {(partialNNote || partialTxCount != null) && <p>{partialNNote || formatPartialNNote(includePartial, partialTxCount)}</p>}
+          <SampleFunnel sample={result.sample} flow={sampleFlow} composition={composition} />
+          {!sampleFlow && (partialNNote || partialTxCount != null) && <p>{partialNNote || formatPartialNNote(includePartial, partialTxCount)}</p>}
           <AnalysisSummary analysis={analysis} />
         </div>
       </details>

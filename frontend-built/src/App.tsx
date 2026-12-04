@@ -10,7 +10,6 @@ import {
   fetchAddr2,
   fetchAddr3WithCounts,
   fetchFilterMeta,
-  fetchRegressionCoverage,
   fetchLeafRegions,
   fetchRegionStructure,
   fetchRiRegions,
@@ -388,33 +387,6 @@ function fmtNum(n?: number | null, digits = 0) {
     maximumFractionDigits: digits,
   });
 }
-
-function formatDistribution(values: Record<string, number>, empty = "없음"): string {
-  const entries = Object.entries(values).filter(([, count]) => count > 0);
-  return entries.length
-    ? entries.map(([label, count]) => `${label} ${fmtNum(count)}건`).join(" · ")
-    : empty;
-}
-
-function objectParticle(label: string): string {
-  const last = label.charCodeAt(label.length - 1);
-  const hasBatchim = last >= 0xac00 && last <= 0xd7a3 && (last - 0xac00) % 28 !== 0;
-  return `${label}${hasBatchim ? "을" : "를"}`;
-}
-
-const COVERAGE_LABELS: Record<string, string> = {
-  gross_area: "연면적",
-  land_area: "대지면적",
-  building_age: "연식",
-  approve_year: "사용승인연도",
-  road_code: "도로코드",
-  road_width_dummy: "도로조건",
-  zone_type_dummy: "용도지역",
-  building_use_dummy: "건축물용도",
-  structure_dummy: "구조",
-  assessed_land_price: "개별공시지가",
-  asset_type_dummy: "유형",
-};
 
 /** 왼쪽 지역(구·읍면동·리) 칩 복수 UI. false면 「전체 선택」숨김 — 복수는 지도 인접 추가. */
 const LEFT_REGION_MULTI_SELECT = false;
@@ -1080,18 +1052,6 @@ export default function App() {
     excludeDirect,
   ]);
 
-  const [coverageBody, setCoverageBody] = useState(regBody);
-  useEffect(() => {
-    const timer = window.setTimeout(() => setCoverageBody(regBody), 300);
-    return () => window.clearTimeout(timer);
-  }, [regBody]);
-  const coverageQ = useQuery({
-    queryKey: ["built-regression-coverage", coverageBody],
-    queryFn: ({ signal }) => fetchRegressionCoverage(coverageBody, signal),
-    placeholderData: (previous) => previous,
-    staleTime: 15_000,
-  });
-
   const regM = useMutation({
     mutationFn: runRegression,
     onSuccess: (_data, sent) => {
@@ -1521,84 +1481,6 @@ export default function App() {
                 1. 변수 선택
                 <AnalysisHelpPanel explain={BUILT_VAR_SELECT_HELP} title="변수 선택 설명" />
               </p>
-              <details className="text-xs text-slate-500 dark:text-slate-400">
-                <summary className="cursor-pointer">출처 및 연식 보강 안내</summary>
-                <p className="mt-1">
-                  구조·공시지가·사용승인연도와 단독·다가구 용도지역은 건축물대장과 연결된 거래에만 있습니다.
-                  원장에 연식이 없는 거래는 건축물대장 사용승인연도로 채울 수 있습니다.
-                </p>
-              </details>
-              {coverageQ.data && (
-                <div className={clsx(
-                  "rounded-md bg-slate-50 dark:bg-slate-800/60 px-2.5 py-2 text-xs transition-opacity",
-                  coverageQ.isFetching && "opacity-60",
-                )}>
-                  <p>
-                    기본 표본 {fmtNum(coverageQ.data.base_n)}건
-                    {coverageQ.data.partial_excluded > 0 &&
-                      ` (지분거래 ${fmtNum(coverageQ.data.partial_excluded)}건 분석 제외)`}
-                    {" · "}
-                    <span className={clsx(
-                      coverageQ.data.base_n > 0 &&
-                        ((coverageQ.data.base_n - coverageQ.data.analyzable_n) / coverageQ.data.base_n) >= 0.3 &&
-                        "text-amber-700 dark:text-amber-300",
-                    )}>
-                      분석 가능 표본 {fmtNum(coverageQ.data.analyzable_n)}건
-                    </span>
-                    {coverageQ.data.base_n > 0 &&
-                      ` (−${(((coverageQ.data.base_n - coverageQ.data.analyzable_n) / coverageQ.data.base_n) * 100).toFixed(1)}%)`}
-                  </p>
-                  {coverageQ.data.drop_gain.length > 0 && (
-                    (() => {
-                      const gains = coverageQ.data.drop_gain.filter((item) => item.gain > 0);
-                      return gains.length ? (
-                        <p className="mt-1 text-amber-700 dark:text-amber-300">
-                          {gains
-                            .map((item) => `${objectParticle(COVERAGE_LABELS[item.key] ?? item.key)} 빼면 +${fmtNum(item.gain)}건`)
-                            .join(", ")}
-                        </p>
-                      ) : null;
-                    })()
-                  )}
-                  {coverageQ.data.iqr_note && (
-                    <p className="mt-1 text-slate-500 dark:text-slate-400">{coverageQ.data.iqr_note}</p>
-                  )}
-                </div>
-              )}
-              {coverageQ.data && (
-                <div className={clsx("overflow-x-auto transition-opacity", coverageQ.isFetching && "opacity-60")}>
-                  <table className="w-full text-xs">
-                    <thead>
-                      <tr className="text-left text-slate-500">
-                        <th className="py-1 pr-2">변수</th>
-                        <th className="py-1 pr-2 text-right">유효</th>
-                        <th className="py-1 pr-2 text-right">결측</th>
-                        <th className="py-1 text-right">충족률</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {coverageQ.data.variables.map((item) => (
-                        <tr key={item.key} className="border-t border-slate-200 dark:border-slate-700">
-                          <td className="py-1 pr-2">
-                            <span>{COVERAGE_LABELS[item.key] ?? item.key}</span>
-                            {item.key === "building_age" && (item.backfilled ?? 0) > 0 && (
-                              <details className="ml-1 inline-block align-middle">
-                                <summary className="cursor-pointer text-slate-400" title="연식 보강 안내">ⓘ</summary>
-                                <span className="ml-1 text-slate-500">
-                                  원장에 연식이 없는 {fmtNum(item.backfilled)}건은 건축물대장 사용승인연도로 채웠습니다.
-                                </span>
-                              </details>
-                            )}
-                          </td>
-                          <td className="py-1 pr-2 text-right">{fmtNum(item.valid)}</td>
-                          <td className="py-1 pr-2 text-right">{fmtNum(item.missing)}</td>
-                          <td className="py-1 text-right">{(item.fill_rate * 100).toFixed(1)}%</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
               <fieldset className="space-y-2">
                 <legend className="sr-only">회귀 변수</legend>
                 <div className="flex flex-wrap gap-x-3 gap-y-2 text-sm">
@@ -1635,40 +1517,6 @@ export default function App() {
                   ))}
                 </div>
               </fieldset>
-              {coverageQ.data?.sample_composition?.excluded && (
-                <details className="text-xs text-slate-600 dark:text-slate-300">
-                  <summary className="cursor-pointer">표본 구성 변화</summary>
-                  <div className="mt-2 overflow-x-auto">
-                    <table className="w-full min-w-[560px] text-[11px]">
-                      <thead>
-                        <tr className="text-left text-slate-500">
-                          <th className="py-1 pr-2">구분</th>
-                          <th className="py-1 pr-2 text-right">건수</th>
-                          <th className="py-1 pr-2 text-right">거래금액 중앙값</th>
-                          <th className="py-1 pr-2">계약연도 분포</th>
-                          <th className="py-1">유형 구성</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {([
-                          ["빠지는 거래", coverageQ.data.sample_composition.excluded],
-                          ["남는 거래", coverageQ.data.sample_composition.retained],
-                        ] as const).map(([label, group]) => (
-                          <tr key={label} className="border-t border-slate-200 dark:border-slate-700">
-                            <td className="py-1 pr-2 whitespace-nowrap">{label}</td>
-                            <td className="py-1 pr-2 text-right tabular-nums">{fmtNum(group.n)}건</td>
-                            <td className="py-1 pr-2 text-right tabular-nums">
-                              {fmtNum(group.median_price)}만원
-                            </td>
-                            <td className="py-1 pr-2">{formatDistribution(group.contract_year_counts)}</td>
-                            <td className="py-1">{formatDistribution(group.asset_type_counts)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </details>
-              )}
             </section>
 
             <section className="rounded-lg border border-slate-200 dark:border-slate-600 p-2.5 space-y-2">
@@ -2017,6 +1865,21 @@ export default function App() {
                     includePartial={regM.data.include_partial}
                     partialTxCount={regM.data.partial_tx_count}
                     partialNNote={regM.data.partial_n_note}
+                    sampleFlow={regM.data.sample_flow}
+                    composition={regM.data.sample_composition}
+                    allowRerun={!regressionStale && !regM.isPending && resultRegBody.categorical_missing === categoricalMissing}
+                    onDropVariable={(key) => {
+                      const next = { ...vars, [key]: false };
+                      const nextScale = responseScale === "loglog" && !next.gross_area && !next.land_area
+                        ? "linear" : responseScale;
+                      setVars(next);
+                      setResponseScale(nextScale);
+                      regM.mutate({ ...regBody, variables: next, response_scale: nextScale });
+                    }}
+                    onKeepUnknown={() => {
+                      setCategoricalMissing("keep_unknown");
+                      regM.mutate({ ...regBody, categorical_missing: "keep_unknown" });
+                    }}
                   />
                   <RegressionScatterSection
                     data={regM.data}
