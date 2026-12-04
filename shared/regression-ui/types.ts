@@ -40,7 +40,7 @@ export interface RegressionValidationContext {
   requested_folds: number; attempted_folds: number; completed_folds: number;
   eligible_n: number; evaluated_n: number; excluded_n: number;
   reason_code?: string | null; reason?: string | null;
-  failures: Array<{ fold: number; year?: number; code: string; reason: string }>;
+  failures: Array<{ fold: number; year?: number; code: string; reason: string; cause_groups?: string[] }>;
 }
 
 export interface RegressionSampleGroup {

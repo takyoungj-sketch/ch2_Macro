@@ -99,7 +99,7 @@ def _orig_scale_metrics(
 
 def _cv_price_metrics(
     y_price: np.ndarray, x_const: np.ndarray, model_type: str, *, k: int = 5, seed: int = 42,
-    diagnostics: dict | None = None,
+    diagnostics: dict | None = None, feature_names: list[str] | None = None, meta: RegressionDesignMeta | None = None,
 ) -> tuple[float | None, float | None]:
     """전체 평가 거래를 검증한 경우만 원척도 MAPE·RMSE를 반환한다."""
     y = np.asarray(y_price, dtype=float)
@@ -154,7 +154,18 @@ def _cv_price_metrics(
             except Exception:
                 code, reason = "fit_failure", "해당 분할에서 모형 적합 또는 예측이 실패했습니다."
         if code:
-            report["failures"].append(dict(fold=fold_number, code=code, reason=reason))
+            failure = dict(fold=fold_number, code=code, reason=reason)
+            if code == "unseen_category" and feature_names:
+                groups = []
+                for idx_col, name in enumerate(feature_names):
+                    train_col, test_col = X[train, idx_col], X[test, idx_col]
+                    if np.allclose(train_col, train_col[0]) and not np.allclose(test_col, train_col[0]):
+                        group = _exclusion_group(name, meta) if meta is not None else (
+                            "floor" if name.startswith("floor") else "dong" if name.startswith("dong_") else "contract_period" if name.startswith("time_") else name)
+                        if group and group not in groups:
+                            groups.append(group)
+                failure["cause_groups"] = groups
+            report["failures"].append(failure)
     if report["completed_folds"] != k or not np.isfinite(preds).all():
         codes = {f["code"] for f in report["failures"]}
         code = next(iter(codes)) if len(codes) == 1 else "incomplete_validation"
@@ -187,13 +198,15 @@ def fit_model_price_metrics(
     x_const: pd.DataFrame,
     model,
     model_type: str,
+    meta: RegressionDesignMeta | None = None,
 ) -> dict[str, Any]:
     """선택 모델 1회 적합 기준 원척도 MAPE·adj R² (이중 OLS 비교 없음)."""
     k_params = max(x_const.shape[1] - 1, 0)
     pred = _insample_price_pred(model, x_const, model_type)
     adj, mape, rmse = _orig_scale_metrics(y.to_numpy(), pred, k_params)
     diagnostics = {}
-    cv_mape, cv_rmse = _cv_price_metrics(y.to_numpy(), x_const.to_numpy(), model_type, diagnostics=diagnostics)
+    cv_mape, cv_rmse = _cv_price_metrics(y.to_numpy(), x_const.to_numpy(), model_type, diagnostics=diagnostics,
+        feature_names=[str(c) for c in x_const.columns], meta=meta)
     basis: str = "cv" if cv_mape is not None else "insample"
     return {
         "price_adj_r_squared": adj,
@@ -841,6 +854,65 @@ def _prepare_work(df: pd.DataFrame, req: CollectiveRegressionRequest) -> pd.Data
         lo, hi = q1 - mult * iqr, q3 + mult * iqr
         work = work[(up >= lo) & (up <= hi)]
     return work
+
+
+def _period_code(row: pd.Series) -> str | None:
+    year, month = row.get("contract_year"), row.get("contract_month")
+    if pd.isna(year) or pd.isna(month):
+        return None
+    return f"{int(year)}H{1 if int(month) <= 6 else 2}"
+
+
+def _data_diagnostics(
+    df: pd.DataFrame,
+    fit_rows: pd.DataFrame,
+    model,
+    req: CollectiveRegressionRequest,
+    model_type: str,
+) -> dict[str, Any]:
+    """Additive description of the final OLS sample; never changes fit inputs."""
+    from app.regression_error_distribution import error_distribution
+    from app.regression_missing import normalize_categories
+
+    price = pd.to_numeric(fit_rows["price"], errors="coerce")
+    area = pd.to_numeric(fit_rows.get("exclusive_area", pd.Series(index=fit_rows.index, dtype=float)), errors="coerce")
+    fitted = _insample_price_pred(model, model.model.exog, model_type)
+    valid_area = area.dropna()
+    unknown = normalize_categories(fit_rows.get("dong", pd.Series(index=fit_rows.index, dtype=object))) == "미상"
+    unknown_periods = fit_rows.loc[unknown].apply(_period_code, axis=1).dropna().value_counts().sort_index().to_dict()
+
+    raw = df.dropna(subset=["price"]).copy()
+    removed = raw.iloc[0:0]
+    if req.exclude_outliers_iqr and len(raw) >= 4 and "unit_price" in raw:
+        unit = pd.to_numeric(raw["unit_price"], errors="coerce")
+        q1, q3 = unit.quantile(.25), unit.quantile(.75)
+        lo, hi = q1 - req.outlier_iqr_multiplier * (q3 - q1), q3 + req.outlier_iqr_multiplier * (q3 - q1)
+        removed = raw.loc[~((unit >= lo) & (unit <= hi))]
+
+    deal = fit_rows.get("deal_type", pd.Series(index=fit_rows.index, dtype=object)).fillna("")
+    direct = deal.astype(str).str.strip().eq("직거래")
+    brokered = deal.astype(str).str.strip().eq("중개거래")
+    ratios: list[float] = []
+    periods = fit_rows.apply(_period_code, axis=1)
+    for idx in fit_rows.index[direct]:
+        peers = price[(periods == periods.loc[idx]) & brokered]
+        if not peers.empty and peers.median() != 0:
+            ratios.append(float(price.loc[idx] / peers.median()))
+    residual = price.to_numpy(dtype=float) / np.asarray(fitted, dtype=float) - 1
+    top = np.argsort(np.abs(residual))[::-1][:5]
+    top_rows = []
+    for pos in top:
+        row = fit_rows.iloc[int(pos)]
+        top_rows.append(dict(contract_date=str(row.get("contract_date")) if pd.notna(row.get("contract_date")) else None,
+            floor=float(row["floor"]) if pd.notna(row.get("floor")) else None,
+            dong=None if unknown.iloc[int(pos)] else row.get("dong"), deal_type=row.get("deal_type"),
+            price=float(price.iloc[int(pos)]), fitted=round(float(fitted[pos]), 1), residual_pct=round(float(residual[pos]) * 100, 2)))
+    return dict(n_fit=len(fit_rows), price_cv=round(float(price.std(ddof=1) / price.mean()), 3) if len(price) > 1 and price.mean() else None,
+        exclusive_area=dict(distinct=int(area.round(2).nunique()), min=float(valid_area.min()) if not valid_area.empty else None, max=float(valid_area.max()) if not valid_area.empty else None),
+        dong_unknown=dict(count=int(unknown.sum()), by_period={str(k): int(v) for k, v in unknown_periods.items()}),
+        deal_type=dict(brokered=int(brokered.sum()), direct=int(direct.sum()), direct_price_ratio_median=round(float(np.median(ratios)), 3) if ratios else None, compared_n=len(ratios)),
+        iqr=dict(applied=bool(req.exclude_outliers_iqr), multiplier=req.outlier_iqr_multiplier if req.exclude_outliers_iqr else 0, removed=len(removed), removed_by_period={str(k): int(v) for k, v in removed.apply(_period_code, axis=1).dropna().value_counts().sort_index().items()}),
+        error_distribution=error_distribution(price.to_numpy(), fitted), top_residuals=top_rows)
 
 
 def _continuous_range(work: pd.DataFrame, col: str) -> ContinuousRange | None:
@@ -1528,7 +1600,7 @@ def _fit_regression(
         )
     warnings.extend(notes)
 
-    metrics = fit_model_price_metrics(y, X_const, model, model_type)
+    metrics = fit_model_price_metrics(y, X_const, model, model_type, meta)
 
     coefs: list[RegressionCoeff] = []
     for name in X_const.columns:
@@ -1822,6 +1894,14 @@ def run_building_regression(
     req: CollectiveRegressionRequest,
 ) -> CollectiveRegressionResponse:
     model, _, _, resp = _run_regression_core(df, req, cohort_mode=False)
+    if model is not None:
+        try:
+            prepared = _prepare_work(df, req)
+            prepared, _ = _without_categorical_missing(prepared, req)
+            fitted_rows = prepared.loc[model.model.data.row_labels]
+            resp.data_diagnostics = _data_diagnostics(df, fitted_rows, model, req, resp.model_type)
+        except Exception:
+            resp.data_diagnostics = None
     if resp.analysis is not None and model is not None and not resp.analysis.sample_groups:
         from app.regression_contracts import grouped_sample_details
         prepared = _prepare_work(df, req)

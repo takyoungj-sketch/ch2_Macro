@@ -7,6 +7,12 @@ export function validationCaption(report?: RegressionValidationContext | null): 
   const foldUnit = report.method === "rolling_year" || report.method === "last_year" ? "연도" : "분할";
   if (report.status === "not_run") return `${label} 미실행 · ${report.reason ?? "실행 기록이 없습니다."}`;
   const coverage = `완료 ${report.completed_folds}/${report.requested_folds}${foldUnit} · 정상 예측 ${report.evaluated_n.toLocaleString("ko-KR")}/${report.eligible_n.toLocaleString("ko-KR")}${unit}`;
-  return report.status === "available" ? `${label} ${coverage}`
-    : `${label} ${report.status === "partial" ? "일부 제공" : "미제공"} · ${coverage} · ${report.reason ?? "전체 평가를 완료하지 못했습니다."}`;
+  if (report.status === "available") return `${label} ${coverage}`;
+  const groups = [...new Set((report.failures ?? []).flatMap((f) => f.cause_groups ?? []))];
+  const labels: Record<string, string> = { floor: "층", dong: "동", contract_period: "거래시점" };
+  const named = groups.map((group) => labels[group] ?? group);
+  const suffix = named.length
+    ? ` · ${named.join("·")} 학습 자료에 없는 범주가 검증에 나와 평가하지 못했습니다`
+    : "";
+  return `${label} ${report.status === "partial" ? "일부 제공" : "미제공"} · ${coverage} · ${report.reason ?? "전체 평가를 완료하지 못했습니다."}${suffix}`;
 }
