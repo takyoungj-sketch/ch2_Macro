@@ -161,9 +161,15 @@ def _cv_price_metrics(
                 for idx_col, name in enumerate(feature_names):
                     train_col, test_col = X[train, idx_col], X[test, idx_col]
                     if np.allclose(train_col, train_col[0]) and not np.allclose(test_col, train_col[0]):
-                        group = _exclusion_group(name, meta) if meta is not None else (
-                            "floor" if name.startswith("floor") else "dong" if name.startswith("dong_") else "contract_period" if name.startswith("time_") else name)
-                        if group and group not in groups:
+                        group = _exclusion_group(name, meta) if meta is not None else None
+                        if group is None:
+                            group = (
+                                "floor" if name == "floor" or name.startswith("floor_")
+                                else "dong" if name.startswith("dong_")
+                                else "contract_period" if name.startswith("time_")
+                                else name
+                            )
+                        if group not in groups:
                             groups.append(group)
                 failure["cause_groups"] = groups
             report["failures"].append(failure)

@@ -100,6 +100,20 @@ test('교차검증 원인 그룹이 있을 때만 원인 문구를 덧붙이고 
     reason: '범주 없음', cause_groups: ['floor'] }] }), /1개 분할은 학습 자료에 없는 층이/);
 });
 
+test('교차검증 원인 그룹의 화면 라벨을 중복 없이 표시하고 미지 그룹은 묶는다', () => {
+  const report = { status: 'unavailable', requested_folds: 5, completed_folds: 4,
+    eligible_n: 80, evaluated_n: 64, reason: '전체 교차검증 오차는 제공하지 않습니다.' };
+  const mixed = validationCaption({ ...report, failures: [{ fold: 1, code: 'unseen_category',
+    reason: '범주 없음', cause_groups: ['floor', 'dong', 'dong_unknown'] }] });
+  assert.match(mixed, /층·동이/);
+  assert.doesNotMatch(mixed, /동·동/);
+  assert.match(validationCaption({ ...report, failures: [{ fold: 1, code: 'unseen_category',
+    reason: '범주 없음', cause_groups: ['dong_unknown'] }] }), /없는 동이/);
+  assert.match(validationCaption({ ...report, failures: [{ fold: 1, code: 'unseen_category',
+    reason: '범주 없음', cause_groups: ['floor', 'housing_subtype_연립'] }] }), /층·다른 범주이/);
+  assert.equal(validationCaption({ ...report, failures: [] }), validationCaption(report));
+});
+
 test('느린 이전 성공·실패 응답이 최신 성공 결과와 로딩 상태를 덮지 않는다', async () => {
   for (const rejected of [false, true]) {
     const gate = createRequestGate();

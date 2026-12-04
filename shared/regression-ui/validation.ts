@@ -11,7 +11,7 @@ export function validationCaption(report?: RegressionValidationContext | null): 
   const causes = (report.failures ?? []).filter((failure) => (failure.cause_groups ?? []).length > 0);
   const groups = [...new Set(causes.flatMap((failure) => failure.cause_groups ?? []))];
   const labels: Record<string, string> = { floor: "층", dong: "동", dong_unknown: "동", contract_period: "거래시점" };
-  const named = groups.map((group) => labels[group] ?? group);
+  const named = [...new Set(groups.map((group) => labels[group] ?? "다른 범주"))];
   const suffix = named.length
     ? ` · ${causes.length}개 분할은 학습 자료에 없는 ${named.join("·")}이 검증에 나와 평가하지 못했습니다`
     : "";

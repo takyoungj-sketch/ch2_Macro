@@ -152,6 +152,24 @@ def test_unseen_category_reports_feature_cause_group():
     assert any("floor" in item["cause_groups"] for item in unseen)
 
 
+def test_unseen_category_reports_unknown_feature_name_and_deduplicates_group():
+    y = np.linspace(100, 200, 100)
+    rare = np.zeros(100)
+    rare[0] = 1.0
+    matrix = np.column_stack([np.ones(100), rare, rare])
+    report = {}
+    engine._cv_price_metrics(
+        y,
+        matrix,
+        "linear",
+        diagnostics=report,
+        feature_names=["const", "housing_subtype_연립", "housing_subtype_연립"],
+    )
+    unseen = [item for item in report["failures"] if item["code"] == "unseen_category"]
+    assert unseen
+    assert unseen[0]["cause_groups"] == ["housing_subtype_연립"]
+
+
 def test_subject_pair_withholds_cv_when_a_category_is_held_out():
     n = 80
     y = pd.Series(np.linspace(100, 200, n))
