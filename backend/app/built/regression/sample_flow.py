@@ -64,8 +64,8 @@ def build_sample_flow(
     formula_columns: list[str],
     formula_notes: dict[str, str],
 ) -> SampleFlow:
-    active = np.ones(len(base), dtype=bool)
     passes_iqr = base.index.isin(after_iqr)
+    active = passes_iqr.copy()
     fitted_mask = base.index.isin(fitted)
     categories, numbers = missing_table.categories, missing_table.numbers
     target_missing = missing_table.target.to_numpy(dtype=bool)

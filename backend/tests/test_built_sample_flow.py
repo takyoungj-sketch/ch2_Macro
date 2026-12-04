@@ -43,3 +43,12 @@ def test_all_unknown_stays_in_sample_without_a_dummy_column():
     assert result.variables[0].unknown_kept == 2
     assert result.dropped_from_formula[0].key == "zone_type_dummy"
     assert "모두 미상" in result.dropped_from_formula[0].reason
+
+
+def test_iqr_removal_before_design_is_not_counted_twice():
+    df = pd.DataFrame({"price":[1,2,3],"gross_area":[None,2,3]})
+    result = sample_flow(df, [2], after_iqr=pd.Index([2]))
+    assert result.missing_excluded_total == 1
+    assert result.iqr_removed == 1
+    assert result.variables[0].sequential_excluded == 0
+    assert result.variables[0].recover_if_dropped == 0

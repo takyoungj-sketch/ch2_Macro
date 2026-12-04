@@ -68,7 +68,7 @@ CONTINUOUS_VARS = frozenset(
         "assessed_land_price",
     }
 )
-LOGLOG_X_COLS = frozenset({"gross_area", "land_area"})
+LOGLOG_X_COLS = ("gross_area", "land_area")
 _CONT_LABELS = {
     "gross_area": "연면적",
     "land_area": "대지면적",
@@ -937,9 +937,10 @@ def _selected_sample_variables(df, vars_spec, region_col, unified, categorical_m
         and (key != "asset_type_dummy" or unified or categorical_missing == "drop")
     ]
     positivity_order = [*[col for col in LOGLOG_X_COLS if _is_loglog(response_scale)], "assessed_land_price"]
+    numeric_order = [key for key in _CONT_LABELS if key != "road_code"] + ["road_code"]
     numbers = [
         SampleVariable(key, _CONT_LABELS[key], key)
-        for key in dict.fromkeys([*positivity_order, *_CONT_LABELS])
+        for key in dict.fromkeys([*positivity_order, *numeric_order])
         if getattr(vars_spec, key) and key in df.columns
     ]
     return categories, numbers, set(positivity_order)

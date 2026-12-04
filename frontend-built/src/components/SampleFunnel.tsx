@@ -7,7 +7,7 @@ export default function SampleFunnel({ sample, flow, composition }: {
   flow?: SampleFlow | null;
   composition?: SampleComposition | null;
 }) {
-  if (flow) return <SampleFlowDetails flow={flow} composition={composition} />;
+  if (flow) return <SampleFlowDetails flow={flow} composition={composition} afterIqr={sample?.n_pool} />;
   if (!sample) return null;
   const steps = sample.funnel ?? [];
   if (!steps.length) {
@@ -32,13 +32,16 @@ export default function SampleFunnel({ sample, flow, composition }: {
   );
 }
 
-function SampleFlowDetails({ flow, composition }: {
+function SampleFlowDetails({ flow, composition, afterIqr }: {
   flow: SampleFlow;
   composition?: SampleComposition | null;
+  afterIqr?: number;
 }) {
   const excluded = flow.variables.filter(variable => variable.handling === "excluded");
   const retainedUnknown = flow.variables.filter(variable => variable.unknown_kept > 0);
-  const otherMissing = flow.missing_excluded_total - excluded.reduce((sum, item) => sum + item.sequential_excluded, 0);
+  const firstIqrRemoved = afterIqr == null ? flow.iqr_removed : flow.base_n - afterIqr;
+  const otherMissing = flow.missing_excluded_total - (firstIqrRemoved - flow.iqr_removed)
+    - excluded.reduce((sum, item) => sum + item.sequential_excluded, 0);
   return (
     <div className="rounded-md border border-slate-200 p-3 space-y-2 text-xs dark:border-slate-600">
       <dl className="space-y-1">
@@ -63,7 +66,7 @@ function SampleFlowDetails({ flow, composition }: {
       <details>
         <summary className="cursor-pointer">처리 순서대로 보기</summary>
         <dl className="mt-1 space-y-1">
-          {flow.iqr_removed > 0 && <SampleCount label="IQR 이상치 제외(다른 제외와 겹치지 않는 거래)" count={flow.iqr_removed} />}
+          {firstIqrRemoved > 0 && <SampleCount label="IQR을 먼저 적용해 제외" count={firstIqrRemoved} />}
           {excluded.filter(item => item.sequential_excluded > 0).map(item =>
             <SampleCount key={item.key} label={`${item.label} 결측 제외`} count={item.sequential_excluded} />)}
           {otherMissing > 0 && <SampleCount label="기타 적합 조건으로 제외" count={otherMissing} />}
