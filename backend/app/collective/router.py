@@ -1154,7 +1154,7 @@ def building_regression(
         text(
             f"""
             SELECT id AS transaction_id, price, unit_price, exclusive_area, building_age, floor, dong, housing_subtype,
-                   contract_year, contract_month
+                   contract_year, contract_month, contract_date, deal_type
             FROM collective_transactions
             WHERE {where}
             """

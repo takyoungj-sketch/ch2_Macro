@@ -587,6 +587,27 @@ class IdentifiabilityRecord(BaseModel):
     r_squared_after: Optional[float] = None
 
 
+class ErrorDistribution(BaseModel):
+    n: int = 0
+    mape: Optional[float] = None
+    median_ape: Optional[float] = None
+    p90_ape: Optional[float] = None
+    max_ape: Optional[float] = None
+    top5pct_share: Optional[float] = None
+    top5pct_n: int = 0
+
+
+class CollectiveDataDiagnostics(BaseModel):
+    n_fit: int
+    price_cv: Optional[float] = None
+    exclusive_area: dict = Field(default_factory=dict)
+    dong_unknown: dict = Field(default_factory=dict)
+    deal_type: dict = Field(default_factory=dict)
+    iqr: dict = Field(default_factory=dict)
+    error_distribution: Optional[ErrorDistribution] = None
+    top_residuals: list[dict] = Field(default_factory=list)
+
+
 class CollectiveRegressionResponse(BaseModel):
     analysis: RegressionAnalysisContext | None = None
     building_key: str
@@ -616,6 +637,7 @@ class CollectiveRegressionResponse(BaseModel):
     missing_treatment_label: str = ""
     excluded_variables: list[ExcludedVariable] = Field(default_factory=list)
     identifiability: Optional[IdentifiabilityRecord] = None
+    data_diagnostics: Optional[CollectiveDataDiagnostics] = None
 
 
 class CohortBuildingSummary(BaseModel):
