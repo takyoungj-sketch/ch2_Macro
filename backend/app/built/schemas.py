@@ -319,6 +319,44 @@ class SampleComposition(BaseModel):
     retained: SampleCompositionGroup
 
 
+class SampleFlowVariable(BaseModel):
+    key: str
+    label: str
+    kind: Literal["continuous", "categorical"]
+    handling: Literal["excluded", "unknown_kept"]
+    missing: int
+    recover_if_dropped: int
+    sequential_excluded: int
+    unknown_kept: int
+
+
+class SampleFlowFormulaDrop(BaseModel):
+    key: str
+    label: str
+    reason: str
+
+
+class SampleFlowNotice(BaseModel):
+    kind: Literal["variable_loss", "total_loss"]
+    key: Optional[str] = None
+    pct: float
+    count: int
+    recover_if_dropped: Optional[int] = None
+
+
+class SampleFlow(BaseModel):
+    scope_n: int
+    partial_excluded: int
+    base_n: int
+    age_backfilled: int
+    variables: list[SampleFlowVariable]
+    missing_excluded_total: int
+    iqr_removed: int
+    final_n: int
+    dropped_from_formula: list[SampleFlowFormulaDrop]
+    notices: list[SampleFlowNotice]
+
+
 class CoverageVariable(BaseModel):
     key: str
     valid: int
@@ -526,6 +564,7 @@ class RegressionRunResponse(BaseModel):
     partial_n_note: Optional[str] = None
     age_backfilled: Optional[int] = None
     sample_composition: Optional[SampleComposition] = None
+    sample_flow: Optional[SampleFlow] = None
 
 
 class RegressionScopeResponse(BaseModel):

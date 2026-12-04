@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from app.built.asset_scope import apply_asset_type_filter, is_unified
+from app.built.regression.sample_flow import SampleMissing, SampleVariable, build_sample_flow as _build_sample_flow, numeric_missing
 from app.regression_missing import treatment_label
 from app.regression_identifiability import (  # noqa: F401 — 복합 공개 이름 유지
     _scaled_design_svd,
@@ -462,6 +463,7 @@ def _prepare_regression_scope(
     *,
     apply_iqr: bool = True,
     count_partial: bool = True,
+    before_iqr: list[pd.DataFrame] | None = None,
 ) -> tuple[pd.DataFrame, RegressionRunRequest, bool, CompareMode, int]:
     from sqlalchemy import text
 
@@ -470,18 +472,23 @@ def _prepare_regression_scope(
         where_all, params_all = _build_where(
             req, conn=conn, include_subregion=True, include_partial=True
         )
-        partial_tx_count = int(
-            conn.execute(
-                text(
-                    f"""
-                    SELECT COUNT(*) FROM built_transactions
-                    WHERE {where_all} AND is_partial_ownership IS TRUE
-                    """
-                ),
-                params_all,
-            ).scalar()
-            or 0
+        from app.built.enrichment_join import wrap_tx_enrichment
+        from app.built.enrichment_policy import split_zone_filter
+
+        _, zones = split_zone_filter(
+            enrich=bool(getattr(req, "enrich", False)), zone_types=getattr(req, "zone_types", None)
         )
+        table = "built_transactions"
+        if zones:
+            inner = f"""
+                SELECT transaction_hash, contract_year, zone_type FROM built_transactions
+                WHERE {where_all} AND is_partial_ownership IS TRUE
+            """
+            table = f"({wrap_tx_enrichment(inner, enrich=True, zone_types=zones)}) partial_scope"
+            params_all["zone_types"] = zones
+        else:
+            table += f" WHERE {where_all} AND is_partial_ownership IS TRUE"
+        partial_tx_count = int(conn.execute(text(f"SELECT COUNT(*) FROM {table}"), params_all).scalar() or 0)
     direct_excluded = 0
     if bool(getattr(req, "exclude_direct_trades", False)):
         where_direct, params_direct = _build_where(
@@ -501,6 +508,8 @@ def _prepare_regression_scope(
         )
     wide_df = _fetch_df(conn, req, include_subregion=False)
     if apply_iqr and req.exclude_outliers_iqr:
+        if before_iqr is not None:
+            before_iqr.append(wide_df)
         wide_df = _iqr_filter(wide_df, "price", req.outlier_iqr_multiplier)
     wide_df.attrs["direct_excluded_n"] = direct_excluded
     addr4_city_hint = _resolve_addr4_city(conn, req, wide_df)
@@ -913,6 +922,29 @@ def _enabled_category_columns(
     return columns
 
 
+def _selected_sample_variables(df, vars_spec, region_col, unified, categorical_missing, response_scale):
+    categories = [
+        SampleVariable(key, label, column, prefix)
+        for key, label, column, prefix in (
+            ("road_width_dummy", "도로조건", "road_width_label", "road_"),
+            ("zone_type_dummy", "용도지역", "zone_type", "zone_"),
+            ("building_use_dummy", "건축물용도", "building_use", "use_"),
+            ("structure_dummy", "구조", "structure_group", "struct_"),
+            ("asset_type_dummy", "유형", "asset_type", "atype_"),
+            ("region_leaf_dummy", "지역", region_col, "loc_"),
+        )
+        if getattr(vars_spec, key) and column in df.columns
+        and (key != "asset_type_dummy" or unified or categorical_missing == "drop")
+    ]
+    positivity_order = [*[col for col in LOGLOG_X_COLS if _is_loglog(response_scale)], "assessed_land_price"]
+    numbers = [
+        SampleVariable(key, _CONT_LABELS[key], key)
+        for key in dict.fromkeys([*positivity_order, *_CONT_LABELS])
+        if getattr(vars_spec, key) and key in df.columns
+    ]
+    return categories, numbers, set(positivity_order)
+
+
 _DUMMY_KINDS: dict[str, str] = {
     "road_": "도로조건",
     "zone_": "용도지역",
@@ -992,6 +1024,7 @@ def _build_design_matrix(
     response_scale: ResponseScale = "linear",
     region_col: str | None = None,
     categorical_missing: str = "keep_unknown",
+    missing_table: SampleMissing | None = None,
 ) -> tuple[pd.Series, pd.DataFrame, DesignMeta | None]:
     """종속 y와 독립 X (상수 미포함), 설계 메타."""
     from app.regression_missing import categorical_dummies, drop_unknown_rows
@@ -1001,7 +1034,12 @@ def _build_design_matrix(
 
     excluded = 0
     if categorical_missing == "drop":
-        df, excluded = drop_unknown_rows(df, _enabled_category_columns(vars_spec, region_col))
+        if missing_table is None:
+            df, excluded = drop_unknown_rows(df, _enabled_category_columns(vars_spec, region_col))
+        else:
+            keep = ~missing_table.category_masks.loc[df.index].any(axis=1)
+            excluded = int((~keep).sum())
+            df = df.loc[keep]
         if df.empty:
             return pd.Series(dtype=float), pd.DataFrame(), None
 
@@ -1090,9 +1128,8 @@ def _build_design_matrix(
         return y, X, None
 
     meta.feature_columns = list(X.columns)
-    mask = y.notna()
-    if _uses_log_y(response_scale):
-        mask &= y > 0
+    mask = (~numeric_missing(y, positive=_uses_log_y(response_scale)) if missing_table is None else
+            ~(missing_table.target.loc[df.index] | missing_table.numeric_masks.loc[df.index].any(axis=1)))
 
     log_cols: set[str] = set()
     if _is_loglog(response_scale):
@@ -1100,16 +1137,19 @@ def _build_design_matrix(
             if col not in X.columns:
                 continue
             s = pd.to_numeric(X[col], errors="coerce")
-            mask &= s > 0
+            if missing_table is None:
+                mask &= ~numeric_missing(s, positive=True)
             log_cols.add(col)
     if "assessed_land_price" in X.columns:
         s = pd.to_numeric(X["assessed_land_price"], errors="coerce")
-        mask &= s > 0
+        if missing_table is None:
+            mask &= ~numeric_missing(s, positive=True)
         log_cols.add("assessed_land_price")
     meta.log_x_columns = frozenset(log_cols)
 
-    for c in X.columns:
-        mask &= pd.to_numeric(X[c], errors="coerce").notna()
+    if missing_table is None:
+        for c in X.columns:
+            mask &= ~numeric_missing(pd.to_numeric(X[c], errors="coerce"))
 
     X_out = X.loc[mask].astype(float).copy()
     for col in meta.log_x_columns:
@@ -1734,6 +1774,8 @@ def _fit_ols(
     with_cv: bool = False,
     categorical_missing: str = "keep_unknown",
     pool_refit: PoolRefit | None = None,
+    fitted_design: list[tuple[pd.Index, list[str]]] | None = None,
+    missing_table: SampleMissing | None = None,
 ) -> RegressionLevelResult:
     import statsmodels.api as sm
 
@@ -1745,6 +1787,8 @@ def _fit_ols(
 
         df = deflate_prices(df, year_index)
     if df.empty:
+        if fitted_design is not None:
+            fitted_design.append((df.index, []))
         return RegressionLevelResult(
             admin_level=level,
             scope_label=scope_label,
@@ -1773,7 +1817,10 @@ def _fit_ols(
         response_scale=response_scale,
         region_col=region_col,
         categorical_missing=categorical_missing,
+        missing_table=missing_table,
     )
+    if fitted_design is not None:
+        fitted_design.append((y.index, list(X.columns)))
     n = len(y)
 
     if n < 10 or X.empty:
@@ -2332,7 +2379,13 @@ def run_regression(conn, req: RegressionRunRequest) -> RegressionRunResponse:
 
     from app.recommendation.scope import built_analysis_scope_from_prepared
 
-    wide_df, req, addr4_city, mode, partial_tx_count = _prepare_regression_scope(conn, req)
+    before_iqr: list[pd.DataFrame] = []
+    if req.exclude_outliers_iqr:
+        wide_df, req, addr4_city, mode, partial_tx_count = _prepare_regression_scope(
+            conn, req, before_iqr=before_iqr
+        )
+    else:
+        wide_df, req, addr4_city, mode, partial_tx_count = _prepare_regression_scope(conn, req)
     req = _with_recommendation_missing_policy(req)
     unified = is_unified(req.asset_type)
     scale = req.response_scale
@@ -2361,14 +2414,23 @@ def run_regression(conn, req: RegressionRunRequest) -> RegressionRunResponse:
     )
     focus_label = _label_for_level(req, wide_df, focus, addr4_city)
     focus_region_col = _region_dummy_column(req.variables, focus, addr4_city=addr4_city)
-    focus_y, _, _ = _build_design_matrix(
-        focus_df,
-        req.variables,
-        unified=unified,
-        response_scale=scale,
-        region_col=focus_region_col,
-        categorical_missing=req.categorical_missing,
-    )
+    base = focus_df
+    missing_table = None
+    try:
+        if before_iqr:
+            base = _scope_for_level(before_iqr[0], req, focus, addr4_city, mode, conn=conn)
+            base = _lock_recommendation_sample(
+                base, req, admin_level=focus, addr4_city=addr4_city, mode=mode, unified=unified
+            )
+        categories, numbers, positive_columns = _selected_sample_variables(
+            base, req.variables, focus_region_col, unified, req.categorical_missing, scale
+        )
+        missing_table = SampleMissing.collect(base, categories, numbers, positive_columns, _uses_log_y(scale))
+        if not focus_df.index.isin(base.index).all() or not base.index.is_unique:
+            missing_table = None
+    except Exception:  # the model can prepare its own selection if diagnostics fail
+        missing_table = None
+    fitted_design: list[tuple[pd.Index, list[str]]] = []
     primary = _fit_ols(
         focus_df,
         req.variables,
@@ -2376,8 +2438,19 @@ def run_regression(conn, req: RegressionRunRequest) -> RegressionRunResponse:
         focus_label,
         with_residuals=True,
         with_cv=True,
+        fitted_design=fitted_design,
+        missing_table=missing_table if year_index is None else None,
         **fit_kw,
     )
+    fitted, formula_columns = fitted_design[0] if fitted_design else (focus_df.index[:0], [])
+    composition_index = fitted
+    if year_index is not None:
+        # Preserve the existing composition on original-scale prices.
+        composition_y, _, _ = _build_design_matrix(
+            focus_df, req.variables, unified=unified, response_scale=scale,
+            region_col=focus_region_col, categorical_missing=req.categorical_missing,
+        )
+        composition_index = composition_y.index
 
     comparisons: list[RegressionLevelResult] = []
     for level in _upper_admin_levels(focus, addr4_city):
@@ -2410,6 +2483,19 @@ def run_regression(conn, req: RegressionRunRequest) -> RegressionRunResponse:
     from app.built.regression.age_backfill import ledger_backfill_count
 
     include_partial = bool(getattr(req, "include_partial", False))
+    age_backfilled = ledger_backfill_count(focus_df, composition_index)
+    sample_flow = None
+    try:
+        if missing_table is not None and len(fitted) == primary.n:
+            sample_flow = _build_sample_flow(
+                base, fitted=fitted, after_iqr=focus_df.index,
+                partial_excluded=0 if include_partial else partial_tx_count,
+                age_backfilled=age_backfilled, missing_table=missing_table,
+                drop_categories=req.categorical_missing == "drop", formula_columns=formula_columns,
+                formula_notes={note.name: note.detail for note in primary.dropped_design_columns},
+            )
+    except Exception:  # ancillary diagnostics must not interrupt regression
+        sample_flow = None
     return RegressionRunResponse(
         primary=primary,
         comparisons=comparisons,
@@ -2426,8 +2512,9 @@ def run_regression(conn, req: RegressionRunRequest) -> RegressionRunResponse:
         partial_n_note=format_partial_n_note(
             include_partial=include_partial, partial_tx_count=partial_tx_count
         ),
-        age_backfilled=ledger_backfill_count(focus_df, focus_y.index),
-        sample_composition=build_sample_composition(focus_df, focus_y.index),
+        age_backfilled=age_backfilled,
+        sample_composition=build_sample_composition(focus_df, composition_index),
+        sample_flow=sample_flow,
     )
 
 
