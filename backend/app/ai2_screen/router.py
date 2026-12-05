@@ -303,7 +303,7 @@ def _answer_row_numbers(answer: str) -> set[int]:
 
 def _answer_value_rows(answer: str, lookup: dict[int, dict]) -> set[int]:
     matched: set[int] = set()
-    for clause in re.split(r"\r?\n|(?<=[.!?])\s+", answer or ""):
+    for clause, _ in _answer_clauses(answer):
         dates = _DATE.findall(clause)
         if not dates:
             continue
@@ -317,6 +317,8 @@ def _answer_value_rows(answer: str, lookup: dict[int, dict]) -> set[int]:
                 continue
             if any(_close_number(row.get("price"), amount) for amount in amounts) or any(
                 _close_number(row.get("gross_area"), area, absolute=0.01) for area in areas
+            ) or any(
+                _close_number(row.get("land_area"), area, absolute=0.01) for area in areas
             ):
                 matched.add(row_no)
     return matched
@@ -326,12 +328,25 @@ def _answer_transaction_matches(answer: str, lookup: dict[int, dict]) -> int:
     return len(_answer_value_rows(answer, lookup))
 
 
-def _answer_transaction_claims(answer: str, lookup: dict[int, dict]) -> set[str]:
-    claims: set[str] = set()
+def _answer_clauses(answer: str) -> list[tuple[str, int]]:
+    text = answer or ""
+    clauses: list[tuple[str, int]] = []
+    start = 0
+    for delimiter in re.finditer(r"\r?\n|[.!?](?=\s|$)", text):
+        if text[start:delimiter.end()].strip():
+            clauses.append((text[start:delimiter.end()], start))
+        start = delimiter.end()
+    if text[start:].strip():
+        clauses.append((text[start:], start))
+    return clauses
+
+
+def _answer_transaction_claims(answer: str, lookup: dict[int, dict]) -> set[tuple[int, int]]:
+    claims: set[tuple[int, int]] = set()
     value_rows = _answer_value_rows(answer, lookup)
     if not value_rows:
         return claims
-    for clause in re.split(r"\r?\n|(?<=[.!?])\s+", answer or ""):
+    for clause, offset in _answer_clauses(answer):
         dates = _DATE.findall(clause)
         if not dates:
             continue
@@ -343,20 +358,60 @@ def _answer_transaction_claims(answer: str, lookup: dict[int, dict]) -> set[str]
             if row_date not in dates:
                 continue
             amount_matches = any(_close_number(row.get("price"), amount) for amount in amounts)
-            area_matches = any(_close_number(row.get("gross_area"), area, absolute=0.01) for area in areas)
+            area_matches = any(
+                _close_number(row.get("gross_area"), area, absolute=0.01)
+                or _close_number(row.get("land_area"), area, absolute=0.01)
+                for area in areas
+            )
             if not (amount_matches or area_matches):
                 continue
-            claims.update(_NUMBER_CLAIM.findall(row_date))
+            for date_match in _DATE.finditer(clause):
+                if date_match.group() == row_date:
+                    claims.update(
+                        (
+                            offset + date_match.start() + number.start(),
+                            offset + date_match.start() + number.end(),
+                        )
+                        for number in _NUMBER_CLAIM.finditer(date_match.group())
+                    )
             if amount_matches:
-                for token in _DIRECT_WON_10K.findall(clause):
-                    claims.update(_NUMBER_CLAIM.findall(token))
-                for eok, man in _EOK.findall(clause):
-                    claims.update(_NUMBER_CLAIM.findall(eok))
-                    if man:
-                        claims.update(_NUMBER_CLAIM.findall(man))
+                for amount_match in _DIRECT_WON_10K.finditer(clause):
+                    amount = _number(amount_match.group().split("만원")[0].strip())
+                    if amount is not None and _close_number(row.get("price"), amount):
+                        claims.update(
+                            (
+                                offset + amount_match.start() + number.start(),
+                                offset + amount_match.start() + number.end(),
+                            )
+                            for number in _NUMBER_CLAIM.finditer(amount_match.group())
+                        )
+                for eok_match in _EOK.finditer(clause):
+                    eok = _number(eok_match.group(1))
+                    man = _number(eok_match.group(2)) if eok_match.group(2) else 0.0
+                    if eok is not None and _close_number(row.get("price"), eok * 10_000 + man):
+                        for group_index in (1, 2):
+                            if eok_match.group(group_index):
+                                group_start = eok_match.start(group_index)
+                                claims.update(
+                                    (
+                                        offset + group_start + number.start(),
+                                        offset + group_start + number.end(),
+                                    )
+                                    for number in _NUMBER_CLAIM.finditer(eok_match.group(group_index))
+                                )
             if area_matches:
-                for token in _AREA.findall(clause):
-                    claims.update(_NUMBER_CLAIM.findall(token))
+                for area_match in _AREA.finditer(clause):
+                    area = _number(area_match.group().split("㎡")[0].strip())
+                    if _close_number(row.get("gross_area"), area or 0, absolute=0.01) or _close_number(
+                        row.get("land_area"), area or 0, absolute=0.01
+                    ):
+                        claims.update(
+                            (
+                                offset + area_match.start() + number.start(),
+                                offset + area_match.start() + number.end(),
+                            )
+                            for number in _NUMBER_CLAIM.finditer(area_match.group())
+                        )
     return claims
 
 

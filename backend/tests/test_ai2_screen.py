@@ -200,6 +200,25 @@ def test_transaction_match_count_uses_date_and_amount_or_area_rows():
     assert "320,000" not in verification.unsupported_numbers
 
 
+def test_transaction_claims_are_matched_number_by_number_with_mixed_units():
+    answer = "2025-05-29 265억, 2,260.65㎡, 그리고 99,999만원을 함께 확인합니다."
+    lookup = {
+        312: {
+            "contract_date": "2025-05-29",
+            "price": 2650000,
+            "gross_area": 2260.65,
+            "land_area": 9545,
+        }
+    }
+    verification = verify_answer(
+        answer,
+        {"facts": {}},
+        transaction_claims=_answer_transaction_claims(answer, lookup),
+    )
+    assert _answer_transaction_matches(answer, lookup) == 1
+    assert set(verification.unsupported_numbers) == {"99,999"}
+
+
 def _route_app():
     from fastapi import FastAPI
 
