@@ -9,6 +9,13 @@ import type {
   SimilarityWeightKey,
 } from "../types";
 
+export const SIMILARITY_INPUT_LIMITS = {
+  land_area: { min: 0, max: 1_000_000, label: "대지면적" },
+  gross_area: { min: 0, max: 10_000_000, label: "연면적" },
+  assessed_land_price: { min: 0, max: 1_000_000_000, label: "개별공시지가" },
+  age: { min: 0, max: 150, label: "경과연수" },
+} as const;
+
 export const SIMILARITY_WEIGHT_KEYS: SimilarityWeightKey[] = [
   "land_area",
   "gross_area",
@@ -46,9 +53,9 @@ export const EMPTY_SIMILARITY_DRAFT: SimilaritySubjectDraft = {
 };
 
 export const DEFAULT_SIMILARITY_FILTERS: SimilarityFilters = {
-  same_zone: true,
-  land_ratio: true,
-  gross_ratio: true,
+  same_zone: false,
+  land_ratio: false,
+  gross_ratio: false,
   exclude_partial: true,
 };
 
@@ -76,6 +83,36 @@ export interface SimilarityErrorMap {
   subject: Partial<Record<keyof SimilaritySubjectDraft, string>>;
   weights: Partial<Record<SimilarityWeightKey, string>>;
   general?: string;
+}
+
+export type SimilaritySubjectErrorKey = keyof SimilaritySubjectDraft;
+
+export function validateSimilarityDraft(draft: SimilaritySubjectDraft): SimilarityErrorMap["subject"] {
+  const errors: SimilarityErrorMap["subject"] = {};
+  for (const key of ["land_area", "gross_area", "assessed_land_price", "age"] as const) {
+    const raw = draft[key].trim().replace(/,/g, "");
+    if (!raw) continue;
+    const value = Number(raw);
+    const limit = SIMILARITY_INPUT_LIMITS[key];
+    if (!Number.isFinite(value)) {
+      errors[key] = "숫자를 입력하세요.";
+    } else if ((key === "age" ? value < limit.min : value <= limit.min) || value > limit.max) {
+      errors[key] = `${limit.label}은 ${key === "age" ? "0~150" : `${limit.min} 초과 ~ ${limit.max.toLocaleString("ko-KR")} 이하`} 범위입니다.`;
+    }
+  }
+  return errors;
+}
+
+export function normalizeSimilarityWeights(
+  subject: SimilaritySubject,
+  weights: SimilarityWeightDraft,
+): Partial<Record<SimilarityWeightKey, number>> {
+  const active = SIMILARITY_WEIGHT_KEYS.filter((key) => subject[SUBJECT_FIELD_BY_WEIGHT[key]] != null);
+  const total = active.reduce((sum, key) => sum + weights[key], 0);
+  if (!total) return {};
+  return Object.fromEntries(active.map((key) => [key, weights[key] / total])) as Partial<
+    Record<SimilarityWeightKey, number>
+  >;
 }
 
 export interface SimilarityState {
@@ -164,7 +201,7 @@ export function similarityReducer(state: SimilarityState, action: SimilarityActi
         result: null,
         status: "idle",
         error: null,
-        staleMessage: state.listIdentity ? "거래목록이 바뀌었습니다. 다시 계산하세요" : null,
+        staleMessage: state.result ? "거래목록이 바뀌었습니다. 다시 계산하세요" : null,
         listIdentity: action.identity,
         requestSeq: state.requestSeq + 1,
       };
@@ -225,7 +262,14 @@ export function buildSimilarityRequest(
   }
   return {
     subject,
-    rows: rows.map((row) => ({
+    rows: similarityRowsFromItems(rows),
+    filters: { ...filters },
+    weights: requestWeights,
+  };
+}
+
+export function similarityRowsFromItems(rows: BuiltTransactionRow[]): SimilarityRequest["rows"] {
+  return rows.map((row) => ({
       id: row.id,
       assessed_land_price: row.assessed_land_price ?? null,
       land_area: row.land_area ?? null,
@@ -240,9 +284,44 @@ export function buildSimilarityRequest(
       zone_type: row.zone_type ?? null,
       is_partial_ownership: row.is_partial_ownership ?? null,
       match_tier: row.match_tier ?? null,
-    })),
-    filters: { ...filters },
-    weights: requestWeights,
+    }));
+}
+
+export function hashSimilarityRows(rows: BuiltTransactionRow[] | SimilarityRequest["rows"]): string {
+  const serialized = JSON.stringify(
+    rows.map((row) => [
+      row.id,
+      row.assessed_land_price ?? null,
+      row.land_area ?? null,
+      row.gross_area ?? null,
+      row.building_age ?? null,
+      row.approve_year ?? null,
+      row.contract_year ?? null,
+      row.road_width_label ?? null,
+      row.building_use ?? null,
+      row.structure_group ?? null,
+      row.road_name ?? null,
+      row.zone_type ?? null,
+      row.is_partial_ownership ?? null,
+      row.match_tier ?? null,
+    ]),
+  );
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of new TextEncoder().encode(serialized)) {
+    hash ^= BigInt(byte);
+    hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+export function similaritySnapshot(
+  request: SimilarityRequest,
+): NonNullable<SimilarityResponse["calculation_snapshot"]> {
+  return {
+    subject: { ...request.subject },
+    filters: { ...request.filters },
+    weights: { ...(request.weights ?? {}) },
+    rows_hash: hashSimilarityRows(request.rows),
   };
 }
 
@@ -327,4 +406,37 @@ export function itemById(result: SimilarityResponse | null, id: number | null): 
 export function similaritySummary(result: SimilarityResponse): string {
   const { counts } = result;
   return `일반 ${counts.normal} · 정보 부족 ${counts.low_coverage} · 조건 밖 ${counts.excluded} · 대장 미연결 ${counts.unlinked_candidates}건`;
+}
+
+export function similaritySubjectSummary(subject: Partial<SimilaritySubject>): string {
+  const values = [
+    ["대지", subject.land_area, "㎡"],
+    ["연면적", subject.gross_area, "㎡"],
+    ["공시지가", subject.assessed_land_price, "원/㎡"],
+    ["연식", subject.age, "년"],
+  ].filter(([, value]) => value != null);
+  return values.length
+    ? values.map(([label, value, unit]) => `${label} ${Number(value).toLocaleString("ko-KR")}${unit}`).join(" · ")
+    : "입력값 없음";
+}
+
+export function similarityFilterSummary(result: SimilarityResponse): string[] {
+  const labels: Record<keyof SimilarityFilters, string> = {
+    same_zone: "용도지역 동일",
+    land_ratio: "대지 0.5~2배",
+    gross_ratio: "연면적 0.5~2배",
+    exclude_partial: "지분거래 제외",
+  };
+  return (Object.keys(labels) as (keyof SimilarityFilters)[])
+    .map((key) => {
+      const state = result.filters_applied?.[key];
+      if (!state) return null;
+      if (state.applied) return `조건: ${labels[key]}`;
+      if (state.reason === "not_input") {
+        const subjectLabel = key === "same_zone" ? "용도지역" : key === "land_ratio" ? "대지" : "연면적";
+        return `${labels[key]}: ${subjectLabel} 미입력으로 적용 안 함`;
+      }
+      return null;
+    })
+    .filter((value): value is string => value != null);
 }

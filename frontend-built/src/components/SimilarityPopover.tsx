@@ -3,13 +3,12 @@ import type {
   BuiltTransactionRow,
   SimilarityItem,
   SimilarityResponse,
+  SimilaritySubject,
   SimilarityWeightKey,
 } from "../types";
 import {
   SUBJECT_FIELD_BY_WEIGHT,
   formatWeightPercent,
-  subjectFromDraft,
-  type SimilaritySubjectDraft,
 } from "../utils/similarity";
 
 const LABELS: Record<SimilarityWeightKey, string> = {
@@ -44,20 +43,40 @@ function displayValue(value: string | number | null, key: SimilarityWeightKey): 
   return value;
 }
 
+function differenceText(
+  key: SimilarityWeightKey,
+  subject: string | number | null,
+  candidate: string | number | null,
+  distance: number,
+): string {
+  if (key === "age" && typeof subject === "number" && typeof candidate === "number") {
+    return `대상 ${subject.toLocaleString("ko-KR")}년 / 거래 당시 ${candidate.toLocaleString("ko-KR")}년`;
+  }
+  if ((key === "land_area" || key === "gross_area" || key === "land_price") &&
+      typeof subject === "number" && typeof candidate === "number" &&
+      subject > 0 && candidate > 0) {
+    const ratio = Math.max(subject, candidate) / Math.min(subject, candidate);
+    return `차이 ${ratio.toFixed(2)}배`;
+  }
+  if (key === "road_grade") return distance === 0 ? "같음" : `${Math.round(distance * 3)}단계 차이`;
+  if (key === "zone" || key === "use" || key === "structure" || key === "road_name") {
+    return distance === 0 ? "같음" : distance < 1 ? "비슷한 묶음" : "다름";
+  }
+  return `차이 ${Math.round(distance * 100)}%`;
+}
+
 export default function SimilarityPopover({
   row,
   item,
   response,
-  draft,
   onClose,
 }: {
   row: BuiltTransactionRow;
   item: SimilarityItem;
   response: SimilarityResponse;
-  draft: SimilaritySubjectDraft;
   onClose: () => void;
 }) {
-  const subject = subjectFromDraft(draft);
+  const subject: Partial<SimilaritySubject> = response.calculation_snapshot?.subject ?? {};
   const variables = response.variables_used;
   const comparable = Object.keys(item.distances).length;
   const weightTotal = variables.reduce((sum, key) => sum + (response.weights_requested[key] ?? 1), 0);
@@ -116,7 +135,9 @@ export default function SimilarityPopover({
                       <span className="col-span-2 h-1.5 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-700">
                         <span className={clsx("block h-full rounded-full", distance <= 0.2 ? "bg-emerald-500" : distance <= 0.4 ? "bg-amber-400" : "bg-slate-400")} style={{ width: `${Math.max(0, Math.min(100, (1 - distance) * 100))}%` }} />
                       </span>
-                      <span className="col-span-2 text-[10px] text-slate-400">차이 {Math.round(distance * 100)}%</span>
+                      <span className="col-span-2 text-[10px] text-slate-400">
+                        {differenceText(key, subjectValue as string | number | null, rowValue, distance)}
+                      </span>
                     </>
                   )}
                 </div>

@@ -269,6 +269,7 @@ export default function BuiltTransactionTable({
   reviewedOnly = false,
   similarityResult = null,
   similarityActive = false,
+  similarityMinScore = null,
   onOpenSimilarity,
   externalSelectFilters,
   externalFilterToken = 0,
@@ -288,6 +289,7 @@ export default function BuiltTransactionTable({
   reviewedOnly?: boolean;
   similarityResult?: SimilarityResponse | null;
   similarityActive?: boolean;
+  similarityMinScore?: number | null;
   onOpenSimilarity?: (id: number) => void;
   externalSelectFilters?: Partial<Record<BuiltTxSortKey, Set<string>>>;
   /** 값이 바뀌면 externalSelectFilters를 목록 필터에 적용한다. */
@@ -302,6 +304,7 @@ export default function BuiltTransactionTable({
   const [sortKey, setSortKey] = useState<TableSortKey>("contract_date");
   const [sortDir, setSortDir] = useState<BuiltTxSortDir>("desc");
   const previousSort = useRef<{ key: BuiltTxSortKey; dir: BuiltTxSortDir } | null>(null);
+  const wasSimilarityActive = useRef(false);
   const [page, setPage] = useState(1);
   const [openFilterCol, setOpenFilterCol] = useState<BuiltTxSortKey | null>(null);
   const dropdownContainerRefs = useRef<Partial<Record<BuiltTxSortKey, HTMLDivElement | null>>>({});
@@ -315,18 +318,19 @@ export default function BuiltTransactionTable({
   }, [items, assetType]);
 
   useEffect(() => {
-    if (similarityActive && sortKey !== "similarity") {
-      previousSort.current = { key: sortKey, dir: sortDir };
+    if (similarityActive && !wasSimilarityActive.current) {
+      if (sortKey !== "similarity") previousSort.current = { key: sortKey, dir: sortDir };
       setSortKey("similarity");
       setSortDir("asc");
       setPage(1);
-    } else if (!similarityActive && sortKey === "similarity") {
+    } else if (!similarityActive && wasSimilarityActive.current && sortKey === "similarity") {
       const restored = previousSort.current ?? { key: "contract_date", dir: "desc" };
       setSortKey(restored.key);
       setSortDir(restored.dir);
       setPage(1);
     }
-  }, [similarityActive, sortKey, sortDir]);
+    wasSimilarityActive.current = similarityActive;
+  }, [similarityActive]);
 
   useEffect(() => {
     if (!externalFilterToken) return;
@@ -374,6 +378,13 @@ export default function BuiltTransactionTable({
   const processed = useMemo(() => {
     let rows = filterReviewedTransactions(items, reviewedRowIds, reviewedOnly);
 
+    if (similarityActive && similarityMinScore != null) {
+      rows = rows.filter((row) => {
+        const item = similarityResult?.items.find((candidate) => candidate.id === row.id);
+        return item?.group === "normal" && item.similarity != null && item.similarity >= similarityMinScore;
+      });
+    }
+
     for (const col of SELECT_COLS) {
       const sel = selectFilters[col.key];
       if (sel === undefined) continue;
@@ -418,6 +429,8 @@ export default function BuiltTransactionTable({
     bands,
     rowOverrides,
     similarityOrder,
+    similarityActive,
+    similarityMinScore,
   ]);
 
   const totalPages = Math.max(1, Math.ceil(processed.length / PAGE_SIZE));
@@ -427,6 +440,18 @@ export default function BuiltTransactionTable({
 
   const handleSort = (key: TableSortKey) => {
     setPage(1);
+    if (key === "similarity") {
+      if (sortKey === "similarity") {
+        const restored = previousSort.current ?? { key: "contract_date", dir: "desc" };
+        setSortKey(restored.key);
+        setSortDir(restored.dir);
+      } else {
+        previousSort.current = { key: sortKey as BuiltTxSortKey, dir: sortDir };
+        setSortKey("similarity");
+        setSortDir("asc");
+      }
+      return;
+    }
     if (sortKey === key) {
       setSortDir((d) => (d === "asc" ? "desc" : "asc"));
     } else {

@@ -32,10 +32,15 @@ import {
   buildSimilarityRequest,
   errorMapFromResponse,
   fillDraftFromRow,
+  hashSimilarityRows,
   initialSimilarityState,
   itemById,
+  similarityFilterSummary,
   similarityReducer,
+  similaritySnapshot,
   similaritySummary,
+  similaritySubjectSummary,
+  validateSimilarityDraft,
   type SimilarityErrorMap,
 } from "../utils/similarity";
 import SimilarityInputDialog from "./SimilarityInputDialog";
@@ -93,6 +98,7 @@ export default function BuiltTransactionListModal({
   const [similarityInputOpen, setSimilarityInputOpen] = useState(false);
   const [similarityDetailId, setSimilarityDetailId] = useState<number | null>(null);
   const [similarityErrors, setSimilarityErrors] = useState<SimilarityErrorMap>({ subject: {}, weights: {} });
+  const [similarityMinScore, setSimilarityMinScore] = useState<number | null>(null);
   const [similarityState, dispatchSimilarity] = useReducer(
     similarityReducer,
     initialSimilarityState(),
@@ -131,7 +137,7 @@ export default function BuiltTransactionListModal({
   const items = txQ.data?.items ?? [];
   const truncated = txQ.data?.truncated ?? false;
   const listIdentity = useMemo(
-    () => JSON.stringify([exportParams, items.map((row) => [row.id, row.contract_date, row.price])]),
+    () => JSON.stringify([exportParams, hashSimilarityRows(items)]),
     [exportParams, items],
   );
   const selectedSimilarityRow = selectedRowId == null ? null : items.find((row) => row.id === selectedRowId) ?? null;
@@ -141,6 +147,7 @@ export default function BuiltTransactionListModal({
 
   useEffect(() => {
     if (open) {
+      similaritySeqRef.current += 1;
       dispatchSimilarity({ type: "listChanged", identity: listIdentity });
       return;
     }
@@ -148,6 +155,7 @@ export default function BuiltTransactionListModal({
     setSimilarityInputOpen(false);
     setSimilarityDetailId(null);
     setSimilarityErrors({ subject: {}, weights: {} });
+    setSimilarityMinScore(null);
   }, [open, listIdentity]);
 
   const detailRow: BuiltTransactionRow | null =
@@ -178,6 +186,10 @@ export default function BuiltTransactionListModal({
     }
   };
 
+  const invalidateSimilarityRequest = () => {
+    similaritySeqRef.current += 1;
+  };
+
   const handleSimilarityCalculate = async () => {
     const seq = ++similaritySeqRef.current;
     const body = buildSimilarityRequest(
@@ -186,12 +198,21 @@ export default function BuiltTransactionListModal({
       similarityState.filters,
       similarityState.weights,
     );
+    const draftErrors = validateSimilarityDraft(similarityState.draft);
+    if (Object.keys(draftErrors).length > 0) {
+      setSimilarityErrors({ subject: draftErrors, weights: {} });
+      return;
+    }
     setSimilarityErrors({ subject: {}, weights: {} });
     dispatchSimilarity({ type: "request", seq });
     try {
       const result = await rankSimilarity(body);
       if (seq !== similaritySeqRef.current) return;
-      dispatchSimilarity({ type: "success", seq, result });
+      dispatchSimilarity({
+        type: "success",
+        seq,
+        result: { ...result, calculation_snapshot: similaritySnapshot(body) },
+      });
       setSimilarityInputOpen(false);
       setSimilarityDetailId(null);
     } catch (error) {
@@ -204,6 +225,14 @@ export default function BuiltTransactionListModal({
         message: mapped.general ?? "유사도 계산에 실패했습니다. 입력값을 확인하세요.",
       });
     }
+  };
+
+  const resetSimilarity = () => {
+    invalidateSimilarityRequest();
+    dispatchSimilarity({ type: "reset", identity: listIdentity });
+    setSimilarityErrors({ subject: {}, weights: {} });
+    setSimilarityInputOpen(true);
+    setSimilarityDetailId(null);
   };
 
   return (
@@ -342,9 +371,32 @@ export default function BuiltTransactionListModal({
             {exportError && <p className="text-[11px] text-red-600 shrink-0">{exportError}</p>}
             {similarityState.result && (
               <div className="shrink-0 rounded-lg border border-indigo-100 bg-indigo-50/60 px-2.5 py-1.5 text-[11px] text-slate-600 dark:border-indigo-900 dark:bg-indigo-950/30 dark:text-slate-300">
-                대상물건 입력값 기준 · {similarityState.result.variables_used.length}개 항목 · {similaritySummary(similarityState.result)}
+                대상 {similaritySubjectSummary(similarityState.result.calculation_snapshot?.subject ?? {})} ·{" "}
+                {similarityState.result.variables_used.length}개 항목 · {similaritySummary(similarityState.result)}
                 {similarityState.result.weights_customized && " · 비중 조정됨"}
                 {truncated && " · 불러온 5,000건 안에서 계산했습니다"}
+                {similarityFilterSummary(similarityState.result).map((text) => (
+                  <span key={text} className="ml-2">{text}</span>
+                ))}
+                <label className="ml-2 inline-flex items-center gap-1">
+                  <input
+                    type="checkbox"
+                    checked={similarityMinScore != null}
+                    onChange={(event) => setSimilarityMinScore(event.target.checked ? 60 : null)}
+                  />
+                  <span>○점 이상만</span>
+                  {similarityMinScore != null && (
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={similarityMinScore}
+                      onChange={(event) => setSimilarityMinScore(Math.max(0, Math.min(100, Number(event.target.value) || 0)))}
+                      className="w-10 rounded border border-indigo-200 bg-white px-1 text-[10px] dark:bg-slate-900"
+                      aria-label="점수 하한"
+                    />
+                  )}
+                </label>
                 <span className="ml-2 inline-flex gap-1">
                   <button type="button" className="text-indigo-700 underline dark:text-indigo-300" onClick={() => setSimilarityInputOpen(true)}>입력값 수정</button>
                   <button
@@ -403,6 +455,7 @@ export default function BuiltTransactionListModal({
                     reviewedOnly={reviewedOnly}
                     similarityResult={similarityState.result}
                     similarityActive={Boolean(similarityState.result)}
+                    similarityMinScore={similarityMinScore}
                     onOpenSimilarity={(id) => setSimilarityDetailId(id)}
                     externalSelectFilters={externalFilters}
                     externalFilterToken={externalToken}
@@ -452,19 +505,23 @@ export default function BuiltTransactionListModal({
         calculating={similarityState.status === "calculating"}
         truncated={truncated}
         onDraftChange={(key, value) => {
+          invalidateSimilarityRequest();
           dispatchSimilarity({ type: "draft", key, value });
           setSimilarityErrors({ subject: {}, weights: {} });
         }}
         onFilterChange={(key, value) => {
+          invalidateSimilarityRequest();
           dispatchSimilarity({ type: "filter", key, value });
           setSimilarityErrors({ subject: {}, weights: {} });
         }}
         onWeightChange={(key, value) => {
+          invalidateSimilarityRequest();
           dispatchSimilarity({ type: "weight", key, value });
           setSimilarityErrors({ subject: {}, weights: {} });
         }}
         onFillSelected={() => {
           if (!selectedSimilarityRow) return;
+          invalidateSimilarityRequest();
           const filled = fillDraftFromRow(selectedSimilarityRow);
           (Object.keys(filled) as (keyof typeof filled)[]).forEach((key) => {
             dispatchSimilarity({ type: "draft", key, value: filled[key] });
@@ -472,6 +529,13 @@ export default function BuiltTransactionListModal({
           setSimilarityErrors({ subject: {}, weights: {} });
         }}
         onCalculate={() => void handleSimilarityCalculate()}
+        onResetWeights={() => {
+          invalidateSimilarityRequest();
+          (Object.keys(similarityState.weights) as (keyof typeof similarityState.weights)[]).forEach((key) => {
+            dispatchSimilarity({ type: "weight", key, value: 1 });
+          });
+        }}
+        onReset={resetSimilarity}
         onClose={() => setSimilarityInputOpen(false)}
       />
       {similarityDetail && similarityDetailRow && similarityState.result && (
@@ -479,7 +543,6 @@ export default function BuiltTransactionListModal({
           row={similarityDetailRow}
           item={similarityDetail}
           response={similarityState.result}
-          draft={similarityState.draft}
           onClose={() => setSimilarityDetailId(null)}
         />
       )}

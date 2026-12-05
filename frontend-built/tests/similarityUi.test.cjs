@@ -111,3 +111,41 @@ test("422 loc를 대상 필드·비중·일반 오류로 나눈다", () => {
   assert.equal(errors.weights.age, "비중 오류");
   assert.match(errors.general, /목록 오류/);
 });
+
+test("기본 필수조건은 지분거래 제외만 켜고 입력 범위는 서버 계약과 같다", () => {
+  assert.deepEqual(similarity.DEFAULT_SIMILARITY_FILTERS, {
+    same_zone: false,
+    land_ratio: false,
+    gross_ratio: false,
+    exclude_partial: true,
+  });
+  const invalid = similarity.validateSimilarityDraft({
+    ...similarity.EMPTY_SIMILARITY_DRAFT,
+    land_area: "0",
+    gross_area: "10000001",
+    assessed_land_price: "abc",
+    age: "-1",
+  });
+  assert.equal(Object.keys(invalid).length, 4);
+  assert.equal(similarity.validateSimilarityDraft({
+    ...similarity.EMPTY_SIMILARITY_DRAFT,
+    age: "0",
+  }).age, undefined);
+});
+
+test("후보 14필드 해시는 같은 ID의 속성 변경을 감지하고 계산 스냅샷을 고정한다", () => {
+  const rows = [{ id: 1, land_area: 100, price: 99 }];
+  const request = similarity.buildSimilarityRequest(
+    { ...similarity.EMPTY_SIMILARITY_DRAFT, land_area: "100" },
+    rows,
+    similarity.DEFAULT_SIMILARITY_FILTERS,
+    similarity.DEFAULT_SIMILARITY_WEIGHTS,
+  );
+  const changedRows = [{ ...rows[0], land_area: 101 }];
+  assert.notEqual(similarity.hashSimilarityRows(rows), similarity.hashSimilarityRows(changedRows));
+  const snapshot = similarity.similaritySnapshot(request);
+  assert.deepEqual(snapshot.subject, request.subject);
+  assert.deepEqual(snapshot.filters, request.filters);
+  assert.deepEqual(snapshot.weights, request.weights);
+  assert.equal(typeof snapshot.rows_hash, "string");
+});

@@ -155,6 +155,14 @@ export interface SimilarityResponse {
     unlinked_candidates: number;
   };
   items: SimilarityItem[];
+  calculation_snapshot?: SimilarityCalculationSnapshot;
+}
+
+export interface SimilarityCalculationSnapshot {
+  subject: SimilaritySubject;
+  filters: SimilarityFilters;
+  weights: SimilarityWeights;
+  rows_hash: string;
 }
 
 export interface BuiltFilterMeta {

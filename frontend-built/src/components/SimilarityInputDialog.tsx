@@ -8,7 +8,9 @@ import type {
 import DraggableModalShell from "./DraggableModalShell";
 import {
   SIMILARITY_STRUCTURES,
+  normalizeSimilarityWeights,
   subjectFromDraft,
+  validateSimilarityDraft,
   type SimilarityErrorMap,
   type SimilaritySubjectDraft,
   type SimilarityWeightDraft,
@@ -48,11 +50,13 @@ function WeightSelect({
   value,
   disabled,
   error,
+  appliedPercent,
   onChange,
 }: {
   value: SimilarityWeight;
   disabled: boolean;
   error?: string;
+  appliedPercent?: number;
   onChange: (value: SimilarityWeight) => void;
 }) {
   return (
@@ -64,10 +68,11 @@ function WeightSelect({
         onChange={(event) => onChange(Number(event.target.value) as SimilarityWeight)}
         className="w-16 rounded border border-slate-200 bg-white px-1 py-1 text-[10px] disabled:opacity-40 dark:border-slate-600 dark:bg-slate-900"
       >
-        <option value={0.5}>50%</option>
-        <option value={1}>100%</option>
-        <option value={2}>200%</option>
+        <option value={0.5}>낮음</option>
+        <option value={1}>보통</option>
+        <option value={2}>높음</option>
       </select>
+      {appliedPercent != null && <span className="text-[10px] text-slate-500">{appliedPercent.toFixed(1)}%</span>}
       {error && <span className="text-[10px] text-red-600">{error}</span>}
     </span>
   );
@@ -83,6 +88,7 @@ function TextField({
   weightKey,
   weight,
   weightError,
+  appliedPercent,
   disabledWeight,
   onWeightChange,
 }: {
@@ -95,6 +101,7 @@ function TextField({
   weightKey: SimilarityWeightKey;
   weight: SimilarityWeight;
   weightError?: string;
+  appliedPercent?: number;
   disabledWeight: boolean;
   onWeightChange: (value: SimilarityWeight) => void;
 }) {
@@ -122,6 +129,7 @@ function TextField({
         value={weight}
         disabled={disabledWeight}
         error={weightError}
+        appliedPercent={appliedPercent}
         onChange={onWeightChange}
       />
       <span className="col-start-2 text-[10px] text-slate-400">{WEIGHT_LABELS[weightKey]} 비중</span>
@@ -144,6 +152,8 @@ export default function SimilarityInputDialog({
   onWeightChange,
   onFillSelected,
   onCalculate,
+  onResetWeights,
+  onReset,
   onClose,
 }: {
   open: boolean;
@@ -160,6 +170,8 @@ export default function SimilarityInputDialog({
   onWeightChange: (key: SimilarityWeightKey, value: SimilarityWeight) => void;
   onFillSelected: () => void;
   onCalculate: () => void;
+  onResetWeights: () => void;
+  onReset: () => void;
   onClose: () => void;
 }) {
   const zoneValues = uniqueValues(items, "zone_type");
@@ -167,6 +179,15 @@ export default function SimilarityInputDialog({
   const roadValues = uniqueValues(items, "road_width_label");
   const entered = subjectFromDraft(draft);
   const hasInput = Object.values(entered).some((value) => value != null);
+  const validationErrors = validateSimilarityDraft(draft);
+  const fieldErrors = { ...validationErrors, ...errors.subject };
+  const appliedWeights = normalizeSimilarityWeights(entered, weights);
+  const conditionEnabled: Record<keyof SimilarityFilters, boolean> = {
+    same_zone: Boolean(draft.zone_type.trim()),
+    land_ratio: Boolean(draft.land_area.trim()),
+    gross_ratio: Boolean(draft.gross_area.trim()),
+    exclude_partial: true,
+  };
 
   return (
     <DraggableModalShell
@@ -207,11 +228,12 @@ export default function SimilarityInputDialog({
             value={draft.land_area}
             suffix="㎡"
             onChange={(value) => onDraftChange("land_area", value)}
-            error={errors.subject.land_area}
+            error={fieldErrors.land_area}
             weightKey="land_area"
             weight={weights.land_area}
             disabledWeight={!draft.land_area.trim()}
             weightError={errors.weights.land_area}
+            appliedPercent={appliedWeights.land_area == null ? undefined : appliedWeights.land_area * 100}
             onWeightChange={(value) => onWeightChange("land_area", value)}
           />
           <TextField
@@ -219,11 +241,12 @@ export default function SimilarityInputDialog({
             value={draft.gross_area}
             suffix="㎡"
             onChange={(value) => onDraftChange("gross_area", value)}
-            error={errors.subject.gross_area}
+            error={fieldErrors.gross_area}
             weightKey="gross_area"
             weight={weights.gross_area}
             disabledWeight={!draft.gross_area.trim()}
             weightError={errors.weights.gross_area}
+            appliedPercent={appliedWeights.gross_area == null ? undefined : appliedWeights.gross_area * 100}
             onWeightChange={(value) => onWeightChange("gross_area", value)}
           />
           <TextField
@@ -231,11 +254,12 @@ export default function SimilarityInputDialog({
             value={draft.assessed_land_price}
             suffix="원/㎡"
             onChange={(value) => onDraftChange("assessed_land_price", value)}
-            error={errors.subject.assessed_land_price}
+            error={fieldErrors.assessed_land_price}
             weightKey="land_price"
             weight={weights.land_price}
             disabledWeight={!draft.assessed_land_price.trim()}
             weightError={errors.weights.land_price}
+            appliedPercent={appliedWeights.land_price == null ? undefined : appliedWeights.land_price * 100}
             onWeightChange={(value) => onWeightChange("land_price", value)}
           />
           <TextField
@@ -243,11 +267,12 @@ export default function SimilarityInputDialog({
             value={draft.age}
             suffix="년"
             onChange={(value) => onDraftChange("age", value)}
-            error={errors.subject.age}
+            error={fieldErrors.age}
             weightKey="age"
             weight={weights.age}
             disabledWeight={!draft.age.trim()}
             weightError={errors.weights.age}
+            appliedPercent={appliedWeights.age == null ? undefined : appliedWeights.age * 100}
             onWeightChange={(value) => onWeightChange("age", value)}
           />
 
@@ -266,18 +291,21 @@ export default function SimilarityInputDialog({
                   onChange={(event) => onDraftChange(key, event.target.value)}
                   className={clsx(
                     "w-full rounded border bg-white px-2 py-1 text-[11px] dark:bg-slate-900",
-                    errors.subject[key] ? "border-red-400" : "border-slate-200 dark:border-slate-600",
+                    fieldErrors[key] ? "border-red-400" : "border-slate-200 dark:border-slate-600",
                   )}
                 >
                   <option value="">입력 안 함</option>
                   {values.map((value) => <option key={value} value={value}>{value}</option>)}
                 </select>
-                {errors.subject[key] && <span className="block pt-0.5 text-[10px] text-red-600">{errors.subject[key]}</span>}
+                {fieldErrors[key] && <span className="block pt-0.5 text-[10px] text-red-600">{fieldErrors[key]}</span>}
               </span>
               <WeightSelect
                 value={weights[key === "zone_type" ? "zone" : key === "road_width_label" ? "road_grade" : "use"]}
                 disabled={!draft[key].trim()}
                 error={errors.weights[key === "zone_type" ? "zone" : key === "road_width_label" ? "road_grade" : "use"]}
+                appliedPercent={appliedWeights[key === "zone_type" ? "zone" : key === "road_width_label" ? "road_grade" : "use"] == null
+                  ? undefined
+                  : appliedWeights[key === "zone_type" ? "zone" : key === "road_width_label" ? "road_grade" : "use"]! * 100}
                 onChange={(value) => onWeightChange(key === "zone_type" ? "zone" : key === "road_width_label" ? "road_grade" : "use", value)}
               />
             </label>
@@ -286,11 +314,12 @@ export default function SimilarityInputDialog({
             label="도로명"
             value={draft.road_name}
             onChange={(value) => onDraftChange("road_name", value)}
-            error={errors.subject.road_name}
+            error={fieldErrors.road_name}
             weightKey="road_name"
             weight={weights.road_name}
             disabledWeight={!draft.road_name.trim()}
             weightError={errors.weights.road_name}
+            appliedPercent={appliedWeights.road_name == null ? undefined : appliedWeights.road_name * 100}
             onWeightChange={(value) => onWeightChange("road_name", value)}
           />
           <label className="grid grid-cols-[5.5rem_minmax(0,1fr)_auto] items-start gap-1.5 text-[11px]">
@@ -301,7 +330,7 @@ export default function SimilarityInputDialog({
                 onChange={(event) => onDraftChange("structure_group", event.target.value)}
                 className={clsx(
                   "w-full rounded border bg-white px-2 py-1 text-[11px] dark:bg-slate-900",
-                  errors.subject.structure_group ? "border-red-400" : "border-slate-200 dark:border-slate-600",
+                  fieldErrors.structure_group ? "border-red-400" : "border-slate-200 dark:border-slate-600",
                 )}
               >
                 <option value="">입력 안 함</option>
@@ -309,19 +338,25 @@ export default function SimilarityInputDialog({
                   <option key={value} value={value}>{STRUCTURE_LABELS[value] ?? value}</option>
                 ))}
               </select>
-              {errors.subject.structure_group && <span className="block pt-0.5 text-[10px] text-red-600">{errors.subject.structure_group}</span>}
+              {fieldErrors.structure_group && <span className="block pt-0.5 text-[10px] text-red-600">{fieldErrors.structure_group}</span>}
             </span>
             <WeightSelect
               value={weights.structure}
               disabled={!draft.structure_group.trim()}
               error={errors.weights.structure}
+              appliedPercent={appliedWeights.structure == null ? undefined : appliedWeights.structure * 100}
               onChange={(value) => onWeightChange("structure", value)}
             />
           </label>
         </div>
 
-        <div className="space-y-1 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
-          <h3 className="text-xs font-semibold">필수 조건</h3>
+        <details className="rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+          <summary className="cursor-pointer text-xs font-semibold">상세 설정</summary>
+          <p className="mt-2 text-[10px] text-slate-400">기본은 모든 항목을 같은 비중으로 비교합니다.</p>
+          <button type="button" onClick={onResetWeights} className="mt-2 rounded border border-slate-200 px-2 py-1 text-[10px] dark:border-slate-600">
+            비중 초기화
+          </button>
+          <h3 className="mt-3 text-xs font-semibold">필수 조건</h3>
           {([
             ["same_zone", "용도지역이 같은 거래만"],
             ["land_ratio", "대지면적 0.5~2배"],
@@ -332,13 +367,15 @@ export default function SimilarityInputDialog({
               <input
                 type="checkbox"
                 checked={filters[key]}
+                disabled={!conditionEnabled[key]}
                 onChange={(event) => onFilterChange(key, event.target.checked)}
                 className="accent-indigo-600"
               />
               {label}
+              {!conditionEnabled[key] && <span className="text-[10px] text-slate-400">값을 입력하면 쓸 수 있습니다</span>}
             </label>
           ))}
-        </div>
+        </details>
 
         {errors.general && <p className="text-[11px] text-red-600">{errors.general}</p>}
         {truncated && <p className="text-[11px] text-amber-700">불러온 5,000건 안에서 계산합니다.</p>}
@@ -348,11 +385,14 @@ export default function SimilarityInputDialog({
           </button>
           <button
             type="button"
-            disabled={!hasInput || calculating}
+            disabled={!hasInput || calculating || Object.keys(validationErrors).length > 0}
             onClick={onCalculate}
             className="rounded bg-indigo-600 px-3 py-1.5 text-[11px] font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
           >
             {calculating ? "계산 중…" : "유사도 계산"}
+          </button>
+          <button type="button" onClick={onReset} className="rounded border border-slate-200 px-3 py-1.5 text-[11px] dark:border-slate-600">
+            초기화
           </button>
         </div>
       </div>
