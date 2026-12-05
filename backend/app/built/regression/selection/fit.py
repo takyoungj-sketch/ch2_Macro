@@ -17,6 +17,7 @@ from app.built.regression.engine import (
 from app.built.regression.price_index import TimeAdjuster, deflate_prices
 from app.built.regression.selection.blocks import BlockId, spec_from_blocks
 from app.built.schemas import JointFTest, RegressionVariableSpec, ResponseScale
+from app.regression_error_distribution import error_distribution
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class CvPhase:
     failure_reasons: tuple[tuple[int, str], ...] = ()
     failure_codes: tuple[tuple[int, str], ...] = ()
     eligible_n: int = 0
+    error_distribution: dict[str, float | int | None] | None = None
 
 
 _EMPTY_CV = CvPhase()
@@ -221,7 +223,15 @@ def rolling_time_cv_split(
                 eligible_n=phase.eligible_n, evaluated_n=phase.n_trades, failures=reasons,
                 reason_code="incomplete_validation" if reasons else "evaluation_unavailable" if phase.mape is None else None,
                 reason="일부 평가 연도를 완료하지 못했습니다." if reasons else "평가 가능한 연도 또는 설계행렬이 부족합니다." if phase.mape is None else None)
-        diagnostics.update(search=report(search, "rolling_year"), confirm=report(confirm, "last_year"))
+        diagnostics.update(
+            search=report(search, "rolling_year"),
+            confirm=report(confirm, "last_year"),
+            search_error_distribution=(
+                search.error_distribution
+                if search_evaluation_complete(search)
+                else None
+            ),
+        )
     skip = None
     if confirm.mape is None:
         skip = "확인 CV 생략 — 고유 계약연도가 3년 미만이거나 마지막 연도 fold를 적합할 수 없음"
@@ -326,6 +336,8 @@ def _rolling_time_cv_mape(
         from app.regression_contracts import observation_signature, signature
         evaluated = []
         fold_errors: list[float] = []
+        cv_actuals: list[float] = []
+        cv_preds: list[float] = []
         extreme_hits = 0
         scored = 0
         valid_folds = 0
@@ -388,6 +400,8 @@ def _rolling_time_cv_mape(
                     fold_errors.extend(
                         (np.abs(actual[valid] - pred[valid]) / np.abs(actual[valid])).tolist()
                     )
+                    cv_actuals.extend(actual[valid].tolist())
+                    cv_preds.extend(pred[valid].tolist())
                     valid_folds += 1
                     scored_years.append(int(test_year))
                     # 성능에는 개입하지 않고, 학습 범위를 한 자릿수 이상 벗어난 예측만 센다.
@@ -405,6 +419,12 @@ def _rolling_time_cv_mape(
                 continue
         if not fold_errors:
             return CvPhase(held_years=held, failure_reasons=tuple(failures), failure_codes=tuple(failure_codes), eligible_n=eligible_n)
+        distribution = None
+        if not failures:
+            try:
+                distribution = error_distribution(cv_actuals, cv_preds)
+            except (TypeError, ValueError):
+                distribution = None
         errors = np.asarray(fold_errors, dtype=float)
         return CvPhase(
             mape=round(float(np.mean(errors)) * 100, 2),
@@ -416,6 +436,7 @@ def _rolling_time_cv_mape(
             years=tuple(scored_years),
             held_years=held,
             failure_reasons=tuple(failures), failure_codes=tuple(failure_codes), eligible_n=eligible_n,
+            error_distribution=distribution,
             evaluation_signature=signature(dict(version="rolling-year-v1", method="trade_weighted_mape",
                 folds=evaluated)) if evaluated and all(f["train"] and f["test"] for f in evaluated) else None,
         )

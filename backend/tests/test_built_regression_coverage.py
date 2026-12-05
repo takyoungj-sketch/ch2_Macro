@@ -1,7 +1,12 @@
 import pandas as pd
 
 from app.built.regression import engine
-from app.built.schemas import RegressionRunRequest, RegressionVariableSpec
+from app.built.regression.engine import DesignMeta
+from app.built.schemas import (
+    RegressionPredictRequest,
+    RegressionRunRequest,
+    RegressionVariableSpec,
+)
 
 
 def _frame():
@@ -109,6 +114,32 @@ def test_coverage_reports_partial_excluded_separately(monkeypatch):
     assert result.base_n == len(frame)
     assert result.partial_excluded == 2
     assert result.base_n + result.partial_excluded == 6
+
+
+def test_prediction_does_not_require_dropped_continuous_column():
+    meta = DesignMeta(
+        feature_columns=["land_area"],
+        continuous_ranges={"gross_area": (10.0, 100.0), "land_area": (1.0, 10.0)},
+    )
+    variables = RegressionVariableSpec(
+        gross_area=True,
+        land_area=True,
+        building_age=False,
+        road_width_dummy=False,
+        zone_type_dummy=False,
+        building_use_dummy=False,
+        structure_dummy=False,
+        asset_type_dummy=False,
+    )
+    request = RegressionPredictRequest(
+        admin_level="sigungu",
+        land_area=5.0,
+    )
+
+    result = engine._input_to_x_row(meta, variables, request)
+
+    assert list(result.columns) == ["land_area"]
+    assert result.iloc[0]["land_area"] == 5.0
 
 
 def test_composition_returns_null_when_no_rows_are_excluded():

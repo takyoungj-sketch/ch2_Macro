@@ -33,7 +33,9 @@ from app.built.schemas import (
     PredictOptions,
     DesignColumnNote,
     RegressionCoeff,
+    RegressionErrorDistribution,
     RegressionLevelResult,
+    RegressionTopError,
     SampleBreakdown,
     RegressionPredictRequest,
     RegressionPredictResponse,
@@ -325,7 +327,8 @@ def _fetch_df(conn, req: RegressionRunRequest, *, include_subregion: bool = True
     )
     inner = f"""
         SELECT id AS transaction_id, price, gross_area, land_area, building_age, road_code, road_width_label,
-               zone_type, building_use, asset_type, contract_year,
+               zone_type, building_use, asset_type, contract_year, contract_month, contract_date,
+               deal_type,
                addr1, addr2, addr3, addr4, addr5,
                sigungu_code, eupmyeondong_code, beopjungri_code,
                is_partial_ownership, transaction_hash
@@ -1593,6 +1596,8 @@ def _input_to_x_row(
     row = {c: 0.0 for c in meta.feature_columns}
 
     for col in meta.continuous_ranges:
+        if col not in meta.feature_columns:
+            continue
         if not getattr(vars_spec, col, False):
             continue
         val = getattr(inp, col, None)
@@ -1690,9 +1695,15 @@ def _extrapolation_warnings(
     inputs = {
         col: getattr(inp, col, None)
         for col in meta.continuous_ranges
+        if col in meta.feature_columns
+    }
+    ranges = {
+        col: bounds
+        for col, bounds in meta.continuous_ranges.items()
+        if col in meta.feature_columns
     }
     _level, _assessments, warnings = assess_prediction(
-        meta.continuous_ranges,
+        ranges,
         inputs,
         labels=_CONT_LABELS,
     )
@@ -1759,6 +1770,51 @@ def _focus_cv_mape(
     if search is None:
         return None, int(folds or 0), confirm, skip or "CV-MAPE는 계약연도가 두 해 미만이면 계산하지 않습니다."
     return search, int(folds or 0), confirm, skip
+
+
+def _regression_top_errors(
+    df: pd.DataFrame,
+    fitted_index: pd.Index,
+    actual: np.ndarray,
+    predicted: np.ndarray,
+) -> list[RegressionTopError]:
+    """원척도 적합값 기준 상위 APE 행만 반환한다."""
+    valid = np.isfinite(actual) & np.isfinite(predicted) & (actual != 0)
+    if not valid.any():
+        return []
+    positions = np.flatnonzero(valid)
+    ape = np.abs(actual[valid] - predicted[valid]) / np.abs(actual[valid])
+    order = positions[np.argsort(-ape, kind="stable")[:5]]
+    out: list[RegressionTopError] = []
+    for position in order:
+        row = df.loc[fitted_index[position]]
+        month = pd.to_numeric(pd.Series([row.get("contract_month")]), errors="coerce").iloc[0]
+        half = (
+            "상반기"
+            if pd.notna(month) and float(month) <= 6
+            else "하반기"
+            if pd.notna(month)
+            else None
+        )
+        partial = row.get("is_partial_ownership", False)
+        if pd.isna(partial):
+            partial = False
+        out.append(
+            RegressionTopError(
+                price=float(actual[position]),
+                predicted=float(predicted[position]),
+                error_pct=round(float(abs(actual[position] - predicted[position]) / abs(actual[position]) * 100), 2),
+                gross_area=(
+                    float(row["gross_area"])
+                    if pd.notna(row.get("gross_area"))
+                    else None
+                ),
+                is_partial_ownership=bool(partial),
+                deal_type=str(row["deal_type"]) if pd.notna(row.get("deal_type")) else None,
+                contract_half=half,
+            )
+        )
+    return out
 
 
 def _fit_ols(
@@ -1956,6 +2012,18 @@ def _fit_ols(
         region_col=region_col,
         enabled=with_cv, diagnostics=validation,
     )
+    error_summary = None
+    top_errors: list[RegressionTopError] = []
+    try:
+        from app.regression_error_distribution import error_distribution
+
+        error_summary = RegressionErrorDistribution(
+            **error_distribution(y_price, pred_price)
+        )
+        top_errors = _regression_top_errors(df, y.index, y_price, pred_price)
+    except Exception:  # noqa: BLE001 — 진단 실패가 회귀 결과를 막으면 안 된다
+        error_summary = None
+        top_errors = []
 
     # 잔차 진단은 초점 모형만 (P5). 상위 행정층 비교에는 이 화면이 없고, 그쪽 n은
     # 수만 건까지 가므로 영향도 계산을 매번 돌릴 이유가 없다.
@@ -2028,6 +2096,9 @@ def _fit_ols(
         residuals=residuals,
         dropped_design_columns=list(meta.dropped_columns) if meta else [],
         identification_warning=identification_warning,
+        error_distribution=error_summary,
+        cv_error_distribution=validation.get("search_error_distribution"),
+        top_errors=top_errors,
     )
 
 
