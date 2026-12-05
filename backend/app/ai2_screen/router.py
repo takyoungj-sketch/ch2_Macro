@@ -1,0 +1,213 @@
+"""복합 회귀 화면의 관리자 전용 AI2 API."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from sqlalchemy.orm import Session
+
+from app.admin_auth import require_admin_access
+from app.ai.structured_context import signatures_match, structured_bundle
+from app.built.db import get_built_db
+from app.config import settings
+from app.feature_gates import AI2_SCREEN, require_feature
+
+from . import log
+from .prompt import build_messages
+from .provider import MODEL, call
+from .rows import fetch_built_rows
+from .schemas import (
+    Ai2AskResponse,
+    Ai2ContextEnvelope,
+    Ai2EvidenceSummary,
+    Ai2Status,
+    Ai2Usage,
+    Ai2VerificationItem,
+)
+from .usage import UsageRecord, estimate_tokens, usage_cost_krw
+from .verify import verify_answer
+
+router = APIRouter(
+    prefix="/lab/ai2",
+    tags=["ai2-screen"],
+    dependencies=[Depends(require_admin_access), Depends(require_feature(AI2_SCREEN))],
+)
+
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_IMAGES = 4
+_MAX_PROMPT_TOKENS = 250_000
+_MAX_OUTPUT_TOKENS = 2_000
+_WARNING_KRW = 8_000.0
+_STOP_KRW = 10_000.0
+
+
+@router.get("/status", response_model=Ai2Status)
+def status() -> Ai2Status:
+    return Ai2Status(enabled=True, model=MODEL)
+
+
+@router.post("/ask", response_model=Ai2AskResponse)
+async def ask(
+    request: Request,
+    question: Annotated[str, Form(min_length=1, max_length=4_000)],
+    context_json: Annotated[str, Form()],
+    query_scope_json: Annotated[str, Form()] = "{}",
+    images: Annotated[list[UploadFile], File()] = [],
+    db: Session = Depends(get_built_db),
+) -> Ai2AskResponse:
+    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    envelope = _parse_context(context_json, query_scope_json)
+    context = envelope.context
+    if context.app != "built" or context.panel != "RegressionCard":
+        raise HTTPException(400, "현재 1차 AI2는 복합 회귀 화면만 지원합니다.")
+    _verify_signed_context(context.model_dump(mode="json"))
+    _validate_query_scope(envelope.query_scope)
+    image_data = await _read_images(images)
+    seed_text = json.dumps(envelope.query_scope, ensure_ascii=False, sort_keys=True)
+    rows, total_rows = fetch_built_rows(db, query_scope=envelope.query_scope, seed_text=seed_text)
+    messages = build_messages(
+        context=context.model_dump(mode="json"),
+        rows=rows,
+        total_rows=total_rows,
+        question=question,
+        images=image_data,
+    )
+    prompt_tokens = estimate_tokens(messages)
+    estimated_cost = usage_cost_krw(
+        UsageRecord(prompt_tokens=prompt_tokens, completion_tokens=_MAX_OUTPUT_TOKENS)
+    )
+    current_spend = log.monthly_spend()
+    if prompt_tokens > _MAX_PROMPT_TOKENS:
+        log.record(
+            request_id=request_id, question=question, answer=None, context=context.model_dump(mode="json"),
+            row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
+            prompt_tokens=prompt_tokens, completion_tokens=0, cost_krw=0, elapsed_ms=0,
+            verification="failed", error="token_limit",
+        )
+        raise HTTPException(413, "AI2 입력 토큰 상한을 초과했습니다.")
+    if current_spend + estimated_cost > _STOP_KRW:
+        log.record(
+            request_id=request_id, question=question, answer=None, context=context.model_dump(mode="json"),
+            row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
+            prompt_tokens=prompt_tokens, completion_tokens=0, cost_krw=0, elapsed_ms=0,
+            verification="failed", error="budget_stop",
+        )
+        raise HTTPException(429, "AI2 월 비용 한도에 도달했습니다.")
+    if not (settings.openai_api_key or "").strip():
+        log.record(
+            request_id=request_id, question=question, answer=None, context=context.model_dump(mode="json"),
+            row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
+            prompt_tokens=prompt_tokens, completion_tokens=0, cost_krw=0, elapsed_ms=0,
+            verification="failed", error="model_not_configured",
+        )
+        raise HTTPException(503, "AI2 모델이 설정되지 않았습니다.")
+
+    result = call(api_key=settings.openai_api_key.strip(), messages=messages, max_output_tokens=_MAX_OUTPUT_TOKENS)
+    cost = usage_cost_krw(result.usage)
+    answer = result.text or ""
+    verification = verify_answer(answer, context.model_dump(mode="json"))
+    screen_count = envelope.query_scope.get("expected_screen_count", _screen_count(context))
+    if not isinstance(screen_count, (int, float)) or screen_count < 0:
+        screen_count = -1
+    if screen_count >= 0 and total_rows != screen_count:
+        verification.items.append(
+            Ai2VerificationItem(
+                kind="transaction_count",
+                status="warning",
+                message=f"거래 행 {total_rows}건과 화면 {screen_count}건이 다릅니다.",
+            )
+        )
+        verification.status = "warning"
+    log.record(
+        request_id=request_id, question=question, answer=answer, context=context.model_dump(mode="json"),
+        row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
+        prompt_tokens=result.usage.prompt_tokens, completion_tokens=result.usage.completion_tokens,
+        cost_krw=cost, elapsed_ms=result.elapsed_ms, verification=verification.status, error=result.error,
+    )
+    if result.error:
+        raise HTTPException(502, "AI2 모델 호출에 실패했습니다.")
+    return Ai2AskResponse(
+        request_id=request_id,
+        answer=answer,
+        model=MODEL,
+        evidence=Ai2EvidenceSummary(
+            structured={"available": int(bool(context.facts))},
+            transactions={"total": total_rows, "sent": len(rows)},
+            images={"count": len(image_data)},
+        ),
+        verification=verification,
+        usage=Ai2Usage(
+            prompt_tokens=result.usage.prompt_tokens,
+            completion_tokens=result.usage.completion_tokens,
+            estimated_krw=round(cost, 4),
+            elapsed_ms=result.elapsed_ms,
+        ),
+    )
+
+
+def _parse_context(context_json: str, query_scope_json: str) -> Ai2ContextEnvelope:
+    try:
+        context = json.loads(context_json)
+        query_scope = json.loads(query_scope_json or "{}")
+        return Ai2ContextEnvelope(context=context, query_scope=query_scope)
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise HTTPException(422, "AI2 화면 근거 묶음이 올바르지 않습니다.") from exc
+
+
+def _verify_signed_context(context: dict) -> None:
+    facts = context.get("facts") if isinstance(context, dict) else None
+    bundle = structured_bundle(facts)
+    if bundle is not None and not signatures_match(bundle):
+        raise HTTPException(409, "화면 근거 서명이 현재 분석 결과와 일치하지 않습니다.")
+
+
+def _validate_query_scope(scope: dict) -> None:
+    allowed = {
+        "asset_type", "region_codes", "region_code_level", "region_addrs",
+        "contract_year_from", "contract_year_to", "as_of_month", "window_years",
+        "zone_types", "building_uses", "road_width_labels", "gross_area_min",
+        "gross_area_max", "land_area_min", "land_area_max", "building_age_min",
+        "building_age_max", "road_code_min", "road_code_max",
+        "exclude_outliers_iqr", "outlier_iqr_multiplier",
+        "expected_screen_count",
+    }
+    unknown = set(scope) - allowed
+    if unknown:
+        raise HTTPException(422, "허용되지 않은 화면 조회 조건입니다.")
+    for key in ("region_codes", "region_addrs", "zone_types", "building_uses", "road_width_labels"):
+        value = scope.get(key, [])
+        if not isinstance(value, list) or len(value) > 200 or any(not isinstance(item, str) for item in value):
+            raise HTTPException(422, "화면 조회 조건 형식이 올바르지 않습니다.")
+    expected = scope.get("expected_screen_count")
+    if expected is not None and (isinstance(expected, bool) or not isinstance(expected, (int, float)) or expected < 0):
+        raise HTTPException(422, "화면 거래 건수가 올바르지 않습니다.")
+
+
+async def _read_images(images: list[UploadFile]) -> list[tuple[str, bytes]]:
+    if len(images) > _MAX_IMAGES:
+        raise HTTPException(413, "이미지는 최대 4장까지 첨부할 수 있습니다.")
+    result: list[tuple[str, bytes]] = []
+    for image in images:
+        mime = (image.content_type or "").lower()
+        if mime not in {"image/png", "image/jpeg"}:
+            raise HTTPException(415, "PNG 또는 JPEG 이미지만 첨부할 수 있습니다.")
+        data = await image.read(_MAX_IMAGE_BYTES + 1)
+        if len(data) > _MAX_IMAGE_BYTES:
+            raise HTTPException(413, "이미지 한 장은 10MB 이하여야 합니다.")
+        if mime == "image/png" and not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise HTTPException(415, "PNG 파일을 읽지 못했습니다.")
+        if mime == "image/jpeg" and not data.startswith(b"\xff\xd8\xff"):
+            raise HTTPException(415, "JPEG 파일을 읽지 못했습니다.")
+        result.append((mime, data))
+    return result
+
+
+def _screen_count(context) -> int:
+    facts = context.facts if isinstance(context.facts, dict) else {}
+    primary = facts.get("primary") if isinstance(facts.get("primary"), dict) else {}
+    value = primary.get("n")
+    return int(value) if isinstance(value, (int, float)) and value >= 0 else -1
+

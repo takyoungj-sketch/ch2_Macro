@@ -61,6 +61,7 @@ import {
 } from "@ch2/ai-assistant/aiActions";
 import AiAssistantPanel from "./components/AiAssistantPanel";
 import { Ai2HeaderSlot, singleScreenRegion } from "@ch2/ai2-entry/Ai2Entry";
+import Ai2ScreenButton from "@ch2/ai2-screen/Ai2ScreenButton";
 import RegressionScatterSection from "./components/RegressionScatterSection";
 import ResidualDiagnosticsCard from "./components/ResidualDiagnosticsCard";
 import { buildBuiltRegressionContext } from "./api/aiClient";
@@ -1119,6 +1120,36 @@ export default function App() {
     });
   }, [regM.data, aiRegionLabel, assetType]);
 
+  const ai2QueryScope = useMemo(() => {
+    const source = regM.data?.analysis_scope;
+    const time = source?.time;
+    const filters = source?.sample_filters;
+    return {
+      asset_type: assetType,
+      expected_screen_count: source?.scope_n_tx ?? undefined,
+      region_codes: source?.region_codes ?? [],
+      region_code_level: source?.region_code_level ?? undefined,
+      region_addrs: source?.region_addrs ?? [],
+      contract_year_from: time?.contract_year_from ?? undefined,
+      contract_year_to: time?.contract_year_to ?? undefined,
+      as_of_month: time?.as_of_month ?? undefined,
+      window_years: time?.window_years ?? undefined,
+      zone_types: filters?.zone_types ?? [],
+      building_uses: filters?.building_uses ?? [],
+      road_width_labels: filters?.road_width_labels ?? [],
+      gross_area_min: filters?.gross_area_min ?? undefined,
+      gross_area_max: filters?.gross_area_max ?? undefined,
+      land_area_min: filters?.land_area_min ?? undefined,
+      land_area_max: filters?.land_area_max ?? undefined,
+      building_age_min: filters?.building_age_min ?? undefined,
+      building_age_max: filters?.building_age_max ?? undefined,
+      road_code_min: filters?.road_code_min ?? undefined,
+      road_code_max: filters?.road_code_max ?? undefined,
+      exclude_outliers_iqr: filters?.exclude_outliers_iqr ?? false,
+      outlier_iqr_multiplier: filters?.outlier_iqr_multiplier ?? 1.5,
+    };
+  }, [regM.data, assetType]);
+
   useEffect(() => {
     if (!aiRegressionContext) return;
     notifyAiEngineReady(recordAnalysisHistory(aiRegressionContext));
@@ -1201,6 +1232,7 @@ export default function App() {
             })}
           >
             <AiAssistantPanel />
+            <Ai2ScreenButton context={aiRegressionContext} queryScope={ai2QueryScope} />
           </Ai2HeaderSlot>
         }
       />

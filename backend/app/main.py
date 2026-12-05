@@ -185,9 +185,11 @@ if rent_router is not None:
 
 from app.ai.router import router as ai_router
 from app.ai.usage_router import router as ai_usage_router
+from app.ai2_screen.router import router as ai2_screen_router
 
 app.include_router(ai_router, prefix="/api")
 app.include_router(ai_usage_router, prefix="/api")
+app.include_router(ai2_screen_router, prefix="/api")
 _LOG.info("CH2 AI API 활성: /api/ai/* · /api/admin/ai-usage")
 from app.ai.usage_log import log_limit_warnings
 
