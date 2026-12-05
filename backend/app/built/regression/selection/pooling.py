@@ -41,7 +41,7 @@ from app.built.regression.selection.context import SelectionContext, with_comple
 from app.built.regression.price_index import TimeAdjuster, last_complete_year
 from app.built.regression.selection.fit import BlockFitResult, fit_best_scale, fit_block_subset
 from app.built.regression.selection.best_subset import run_group_best_subset
-from app.built.regression.signature import BUILT_REGRESSION_SIGNATURE_COLUMNS
+from app.built.regression.signature import BUILT_REGRESSION_SIGNATURE_EXCLUDE_PREFIX
 from app.built.schemas import (
     DecisionConfidence,
     PoolingCandidateMetrics,
@@ -581,7 +581,7 @@ def _pool_refit_contract(
         coefficients=[dict(name=str(name), estimate=float(value)) for name, value in fit.model.params.items()],
         observation_unit="transaction", target="price", target_unit="만원",
         response_scale=fit.response_scale, fit_n=fit.n,
-        signature_columns=BUILT_REGRESSION_SIGNATURE_COLUMNS,
+        signature_exclude_prefix=BUILT_REGRESSION_SIGNATURE_EXCLUDE_PREFIX,
     )
     return PoolRefit(
         admin_level=pool_ctx.admin_level,

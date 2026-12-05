@@ -51,7 +51,7 @@ from app.built.schemas import (
 )
 
 from app.built.time_scope import apply_contract_date_window, parse_as_of_month
-from app.built.regression.signature import BUILT_REGRESSION_SIGNATURE_COLUMNS
+from app.built.regression.signature import BUILT_REGRESSION_SIGNATURE_EXCLUDE_PREFIX
 
 if TYPE_CHECKING:
     from app.built.regression.price_index import YearIndex
@@ -328,8 +328,9 @@ def _fetch_df(conn, req: RegressionRunRequest, *, include_subregion: bool = True
     )
     inner = f"""
         SELECT id AS transaction_id, price, gross_area, land_area, building_age, road_code, road_width_label,
-               zone_type, building_use, asset_type, contract_year, contract_month, contract_date,
-               deal_type,
+               zone_type, building_use, asset_type, contract_year,
+               contract_month AS diag_contract_month, contract_date AS diag_contract_date,
+               deal_type AS diag_deal_type,
                addr1, addr2, addr3, addr4, addr5,
                sigungu_code, eupmyeondong_code, beopjungri_code,
                is_partial_ownership, transaction_hash
@@ -1789,7 +1790,7 @@ def _regression_top_errors(
     out: list[RegressionTopError] = []
     for position in order:
         row = df.loc[fitted_index[position]]
-        month = pd.to_numeric(pd.Series([row.get("contract_month")]), errors="coerce").iloc[0]
+        month = pd.to_numeric(pd.Series([row.get("diag_contract_month")]), errors="coerce").iloc[0]
         half = (
             "상반기"
             if pd.notna(month) and float(month) <= 6
@@ -1811,7 +1812,7 @@ def _regression_top_errors(
                     else None
                 ),
                 is_partial_ownership=bool(partial),
-                deal_type=str(row["deal_type"]) if pd.notna(row.get("deal_type")) else None,
+                deal_type=str(row["diag_deal_type"]) if pd.notna(row.get("diag_deal_type")) else None,
                 contract_half=half,
             )
         )
@@ -2061,7 +2062,7 @@ def _fit_ols(
                     method="rolling_year", reason=validation.get("search", {}).get("reason"), validation=validation.get("search")),
                 dict(key="mape", role="independent_confirmation", scale="price", value=confirm_cv_mape,
                     method="last_year", reason=validation.get("confirm", {}).get("reason") or confirm_cv_note or "마지막 연도 확인을 제공하지 않습니다.", validation=validation.get("confirm")),
-            ], signature_columns=BUILT_REGRESSION_SIGNATURE_COLUMNS),
+            ], signature_exclude_prefix=BUILT_REGRESSION_SIGNATURE_EXCLUDE_PREFIX),
         admin_level=level,
         scope_label=scope_label,
         n=n,
@@ -2739,7 +2740,7 @@ def predict_regression(conn, req: RegressionPredictRequest) -> RegressionPredict
             coefficients=[dict(name=str(name), estimate=float(value)) for name, value in model.params.items()],
             observation_unit="transaction", target="price", target_unit="만원",
             response_scale=scale, fit_n=int(model.nobs),
-            signature_columns=BUILT_REGRESSION_SIGNATURE_COLUMNS)
+            signature_exclude_prefix=BUILT_REGRESSION_SIGNATURE_EXCLUDE_PREFIX)
         if refit is not None:
             require_model_signature(refit.model_signature, context.model_signature)
         require_model_signature(req.expected_model_signature, context.model_signature)
