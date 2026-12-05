@@ -703,18 +703,10 @@ def logout(response: Response):
 def auth_status(request: Request, user: Annotated[CurrentUser | None, Depends(get_optional_user)]):
     from app.local_dev_access import local_dev_access_enabled
 
-    providers = _oauth_providers()
-    if user is None:
-        return {
-            "logged_in": False,
-            "local_dev_access": local_dev_access_enabled(request),
-            "providers": providers,
-        }
-    return {
-        "logged_in": True,
-        "id": user.id,
-        "nickname": user.nickname,
-        "role": user.role,
-        "local_dev_access": local_dev_access_enabled(request),
-        "providers": providers,
-    }
+    status = {"logged_in": user is not None}
+    if user is not None:
+        status.update(id=user.id, nickname=user.nickname, role=user.role)
+    status["providers"] = _oauth_providers()
+    if local_dev_access_enabled(request):
+        status["local_dev_access"] = True
+    return status
