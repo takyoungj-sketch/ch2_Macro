@@ -22,7 +22,17 @@ def local_dev_access_enabled(request: Request) -> bool:
     if request.url.scheme != "http" or request.url.hostname not in _LOCAL_HOSTS:
         return False
     # 운영 프록시를 거친 요청은 loopback처럼 보여도 허용하지 않는다.
-    if any(name in request.headers for name in ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-ch2-proxy-token")):
+    if any(
+        name in request.headers
+        for name in (
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-real-ip",
+            "x-ch2-proxy-token",
+        )
+    ):
         return False
     origin = request.headers.get("origin")
     if origin:

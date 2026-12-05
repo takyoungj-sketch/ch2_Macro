@@ -235,11 +235,10 @@ else:
 
     @app.get("/api/auth/status", tags=["platform-auth"])
     def local_auth_status(request: Request):
-        return {
-            "logged_in": False,
-            "local_dev_access": local_dev_access_enabled(request),
-            "providers": {},
-        }
+        status = {"logged_in": False, "providers": {}}
+        if local_dev_access_enabled(request):
+            status["local_dev_access"] = True
+        return status
 
 
 # 폐기 일정 헤더 — RFC 8594 Sunset. V1 통계 경로(/free/stats/*)에만 적용.
