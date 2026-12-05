@@ -53,6 +53,118 @@ export interface BuiltTransactionListResponse {
   items: BuiltTransactionRow[];
 }
 
+export type SimilarityGroup = "normal" | "low_coverage" | "excluded";
+export type SimilarityWeight = 0.5 | 1 | 2;
+export type SimilarityWeightKey =
+  | "land_area"
+  | "gross_area"
+  | "land_price"
+  | "age"
+  | "zone"
+  | "road_grade"
+  | "use"
+  | "structure"
+  | "road_name";
+
+export interface SimilaritySubject {
+  land_area: number | null;
+  gross_area: number | null;
+  assessed_land_price: number | null;
+  age: number | null;
+  zone_type: string | null;
+  road_width_label: string | null;
+  road_name: string | null;
+  building_use: string | null;
+  structure_group: string | null;
+}
+
+export interface SimilarityRow {
+  id: number;
+  assessed_land_price?: number | null;
+  land_area?: number | null;
+  gross_area?: number | null;
+  building_age?: number | null;
+  approve_year?: number | null;
+  contract_year?: number | null;
+  road_width_label?: string | null;
+  building_use?: string | null;
+  structure_group?: string | null;
+  road_name?: string | null;
+  zone_type?: string | null;
+  is_partial_ownership?: boolean | null;
+  match_tier?: string | null;
+}
+
+export interface SimilarityFilters {
+  same_zone: boolean;
+  land_ratio: boolean;
+  gross_ratio: boolean;
+  exclude_partial: boolean;
+}
+
+export type SimilarityWeights = Partial<Record<SimilarityWeightKey, SimilarityWeight>>;
+
+export interface SimilarityRequest {
+  subject: SimilaritySubject;
+  rows: SimilarityRow[];
+  filters: SimilarityFilters;
+  weights?: SimilarityWeights;
+}
+
+export interface SimilarityItem {
+  id: number;
+  group: SimilarityGroup;
+  similarity: number | null;
+  coverage: number;
+  reasons: string[];
+  age: number | null;
+  age_from_ledger: boolean;
+  distances: Record<string, number>;
+}
+
+export interface SimilarityFilterResult {
+  requested: boolean;
+  applied: boolean;
+  reason: "user_off" | "not_input" | null;
+}
+
+export interface SimilarityResponse {
+  engine_version: "sim-v1";
+  params: {
+    caps: Record<string, number>;
+    area_ratio: [number, number];
+    coverage_min: number;
+    default_weights: Record<string, SimilarityWeight>;
+    weight_levels: SimilarityWeight[];
+    road_grades: Record<string, number>;
+    use_groups: string[][];
+    structure_codes: string[];
+    structure_groups: string[][];
+    zone_categories: Record<string, string>;
+  };
+  variables_used: SimilarityWeightKey[];
+  weights_requested: Record<string, SimilarityWeight>;
+  weights_applied: Record<string, number>;
+  weights_customized: boolean;
+  weights_ignored: string[];
+  filters_applied: Record<keyof SimilarityFilters, SimilarityFilterResult>;
+  counts: {
+    normal: number;
+    low_coverage: number;
+    excluded: number;
+    unlinked_candidates: number;
+  };
+  items: SimilarityItem[];
+  calculation_snapshot?: SimilarityCalculationSnapshot;
+}
+
+export interface SimilarityCalculationSnapshot {
+  subject: SimilaritySubject;
+  filters: SimilarityFilters;
+  weights: SimilarityWeights;
+  rows_hash: string;
+}
+
 export interface BuiltFilterMeta {
   asset_types: string[];
   contract_years: number[];

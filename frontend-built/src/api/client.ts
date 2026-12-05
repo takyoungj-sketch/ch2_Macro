@@ -17,6 +17,8 @@ import type {
   RegressionCompareResponse,
   RegressionScopeResponse,
   RegressionRecommendResponse,
+  SimilarityRequest,
+  SimilarityResponse,
   ScopeSampleFilterResponse,
 } from "../types";
 import { attachApiScreenHeader } from "@ch2/macro-shell/apiScreen";
@@ -299,6 +301,14 @@ export async function downloadBuiltTransactionsCsv(
     "built_transactions.csv",
   );
   saveBlobAsFile(response.data, filename);
+}
+
+export async function rankSimilarity(
+  body: SimilarityRequest,
+  signal?: AbortSignal,
+): Promise<SimilarityResponse> {
+  const { data } = await api.post<SimilarityResponse>("/similarity/rank", body, { signal });
+  return data;
 }
 
 export async function runRegression(body: RegressionRunRequest) {

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
-import type { AssetType, BuiltTransactionRow } from "../types";
+import type { AssetType, BuiltTransactionRow, SimilarityResponse } from "../types";
 import { isOnlyDetached, isUnifiedAsset } from "../utils/assetTypes";
 import {
   APPROVE_YEAR_MARK,
@@ -23,10 +23,12 @@ import {
   type RowOverride,
 } from "../utils/allocationCost";
 import { filterReviewedTransactions } from "../utils/transactionReviewState";
+import { resultOrder } from "../utils/similarity";
 
 const PAGE_SIZE = 25;
 
 type ColFilterType = "select" | "text" | "sort-only";
+type TableSortKey = BuiltTxSortKey | "similarity";
 
 interface ColDef {
   key: BuiltTxSortKey;
@@ -265,6 +267,10 @@ export default function BuiltTransactionTable({
   reviewedRowIds = new Set<number>(),
   onToggleReviewed,
   reviewedOnly = false,
+  similarityResult = null,
+  similarityActive = false,
+  similarityMinScore = null,
+  onOpenSimilarity,
   externalSelectFilters,
   externalFilterToken = 0,
 }: {
@@ -281,6 +287,10 @@ export default function BuiltTransactionTable({
   reviewedRowIds?: ReadonlySet<number>;
   onToggleReviewed?: (id: number) => void;
   reviewedOnly?: boolean;
+  similarityResult?: SimilarityResponse | null;
+  similarityActive?: boolean;
+  similarityMinScore?: number | null;
+  onOpenSimilarity?: (id: number) => void;
   externalSelectFilters?: Partial<Record<BuiltTxSortKey, Set<string>>>;
   /** 값이 바뀌면 externalSelectFilters를 목록 필터에 적용한다. */
   externalFilterToken?: number;
@@ -291,8 +301,10 @@ export default function BuiltTransactionTable({
 
   const [selectFilters, setSelectFilters] = useState<Partial<Record<BuiltTxSortKey, Set<string>>>>({});
   const [textFilters, setTextFilters] = useState<Partial<Record<BuiltTxSortKey, string>>>({});
-  const [sortKey, setSortKey] = useState<BuiltTxSortKey>("contract_date");
+  const [sortKey, setSortKey] = useState<TableSortKey>("contract_date");
   const [sortDir, setSortDir] = useState<BuiltTxSortDir>("desc");
+  const previousSort = useRef<{ key: BuiltTxSortKey; dir: BuiltTxSortDir } | null>(null);
+  const wasSimilarityActive = useRef(false);
   const [page, setPage] = useState(1);
   const [openFilterCol, setOpenFilterCol] = useState<BuiltTxSortKey | null>(null);
   const dropdownContainerRefs = useRef<Partial<Record<BuiltTxSortKey, HTMLDivElement | null>>>({});
@@ -304,6 +316,21 @@ export default function BuiltTransactionTable({
     setSortKey("contract_date");
     setSortDir("desc");
   }, [items, assetType]);
+
+  useEffect(() => {
+    if (similarityActive && !wasSimilarityActive.current) {
+      if (sortKey !== "similarity") previousSort.current = { key: sortKey, dir: sortDir };
+      setSortKey("similarity");
+      setSortDir("asc");
+      setPage(1);
+    } else if (!similarityActive && wasSimilarityActive.current && sortKey === "similarity") {
+      const restored = previousSort.current ?? { key: "contract_date", dir: "desc" };
+      setSortKey(restored.key);
+      setSortDir(restored.dir);
+      setPage(1);
+    }
+    wasSimilarityActive.current = similarityActive;
+  }, [similarityActive]);
 
   useEffect(() => {
     if (!externalFilterToken) return;
@@ -347,8 +374,16 @@ export default function BuiltTransactionTable({
     Object.values(selectFilters).filter((s) => s !== undefined).length +
     Object.values(textFilters).filter((v) => v?.trim()).length;
 
+  const similarityOrder = useMemo(() => resultOrder(similarityResult), [similarityResult]);
   const processed = useMemo(() => {
     let rows = filterReviewedTransactions(items, reviewedRowIds, reviewedOnly);
+
+    if (similarityActive && similarityMinScore != null) {
+      rows = rows.filter((row) => {
+        const item = similarityResult?.items.find((candidate) => candidate.id === row.id);
+        return item?.group === "normal" && item.similarity != null && item.similarity >= similarityMinScore;
+      });
+    }
 
     for (const col of SELECT_COLS) {
       const sel = selectFilters[col.key];
@@ -376,6 +411,7 @@ export default function BuiltTransactionTable({
       ) {
         return allocationSortValue(row, bands, rowOverrides?.[row.id], sortKey);
       }
+      if (sortKey === "similarity") return similarityOrder.get(row.id) ?? Number.MAX_SAFE_INTEGER;
       return builtTxSortValue(row, sortKey);
     };
     rows.sort((a, b) => compareValues(sortOf(a), sortOf(b), sortDir));
@@ -392,6 +428,9 @@ export default function BuiltTransactionTable({
     sortDir,
     bands,
     rowOverrides,
+    similarityOrder,
+    similarityActive,
+    similarityMinScore,
   ]);
 
   const totalPages = Math.max(1, Math.ceil(processed.length / PAGE_SIZE));
@@ -399,8 +438,20 @@ export default function BuiltTransactionTable({
   const offset = (safePage - 1) * PAGE_SIZE;
   const pageRows = processed.slice(offset, offset + PAGE_SIZE);
 
-  const handleSort = (key: BuiltTxSortKey) => {
+  const handleSort = (key: TableSortKey) => {
     setPage(1);
+    if (key === "similarity") {
+      if (sortKey === "similarity") {
+        const restored = previousSort.current ?? { key: "contract_date", dir: "desc" };
+        setSortKey(restored.key);
+        setSortDir(restored.dir);
+      } else {
+        previousSort.current = { key: sortKey as BuiltTxSortKey, dir: sortDir };
+        setSortKey("similarity");
+        setSortDir("asc");
+      }
+      return;
+    }
     if (sortKey === key) {
       setSortDir((d) => (d === "asc" ? "desc" : "asc"));
     } else {
@@ -493,6 +544,23 @@ export default function BuiltTransactionTable({
               <th className="border px-1 py-1 font-medium text-center w-10 min-w-10">
                 검토
               </th>
+              {similarityActive && (
+                <th className="border px-1.5 py-1 font-medium text-left min-w-[6.5rem]">
+                  <button
+                    type="button"
+                    onClick={() => handleSort("similarity")}
+                    className="flex w-full items-center gap-0.5 hover:text-slate-900 dark:hover:text-slate-100"
+                    title="유사도순 정렬"
+                  >
+                    <span>유사도</span>
+                    {sortKey === "similarity" && (
+                      <span className="text-[9px] text-indigo-600" aria-hidden>
+                        {sortDir === "asc" ? "▲" : "▼"}
+                      </span>
+                    )}
+                  </button>
+                </th>
+              )}
               {COLS.map((col) => {
                 const filterOn = isFilterActive(col.key);
                 return (
@@ -658,7 +726,7 @@ export default function BuiltTransactionTable({
             {pageRows.length === 0 ? (
               <tr>
                 <td
-                  colSpan={COLS.length + 1}
+                  colSpan={COLS.length + 1 + (similarityActive ? 1 : 0)}
                   className="border px-2 py-6 text-center text-slate-400 align-top h-40"
                 >
                   {activeFilterCount > 0
@@ -707,6 +775,49 @@ export default function BuiltTransactionTable({
                         className="accent-amber-600 w-3 h-3"
                       />
                     </td>
+                    {similarityActive && (() => {
+                      const similarity = similarityResult?.items.find((item) => item.id === r.id);
+                      const label =
+                        similarity?.group === "excluded"
+                          ? `조건 밖: ${similarity.reasons.join(", ")}`
+                          : similarity?.group === "low_coverage"
+                            ? `정보 부족 ${Math.round((similarity.coverage ?? 0) * 100)}%`
+                            : similarity?.similarity == null
+                              ? "점수 없음"
+                              : `${similarity.similarity}점`;
+                      return (
+                        <td
+                          key={`similarity-${r.id}`}
+                          className={clsx(
+                            "border px-1.5 py-1 whitespace-nowrap",
+                            similarity?.group === "normal" &&
+                              (similarity.similarity ?? 0) >= 80 &&
+                              "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300",
+                            similarity?.group === "normal" &&
+                              (similarity.similarity ?? 0) >= 60 &&
+                              (similarity.similarity ?? 0) < 80 &&
+                              "bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300",
+                            similarity?.group === "normal" &&
+                              (similarity.similarity ?? 0) < 60 &&
+                              "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300",
+                            (similarity?.group === "low_coverage" || similarity?.group === "excluded") &&
+                              "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400",
+                          )}
+                        >
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              if (similarity) onOpenSimilarity?.(r.id);
+                            }}
+                            className="w-full text-left hover:underline"
+                            aria-label={`거래 ${r.id} ${label} 상세`}
+                          >
+                            {label}
+                          </button>
+                        </td>
+                      );
+                    })()}
                     {showAssetCol && (
                       <td className="border px-2 py-1 whitespace-nowrap">
                         {ASSET_LABELS[r.asset_type] ?? r.asset_type}
