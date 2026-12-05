@@ -1,7 +1,10 @@
 """AI2 화면 근거·표본·검증의 회귀 시험."""
 
+from decimal import Decimal
+
 from app.ai2_screen.prompt import SYSTEM_PROMPT, build_messages
-from app.ai2_screen.rows import _sample, sanitize_row
+from app.ai2_screen.rows import _finite, _sample, sanitize_row
+from app.ai2_screen.router import _scope_mismatches
 from app.ai2_screen.verify import verify_answer
 
 
@@ -31,6 +34,35 @@ def test_transaction_sanitizer_removes_identifiers_and_assigns_row_number():
     assert row["row_no"] == 7
     assert row["unit_price"] == 20.0
     assert all(value not in serialized for value in ("99", "삭제 대상", "secret", "private"))
+
+
+def test_finite_accepts_decimal_and_numeric_text_but_not_bool_or_non_finite():
+    assert _finite(Decimal("1234.5")) == 1234.5
+    assert _finite("678.25") == 678.25
+    assert _finite(12) == 12
+    assert _finite(True) is None
+    assert _finite("NaN") is None
+
+
+def test_scope_mismatch_warns_when_query_differs_from_signed_screen_facts():
+    context = type(
+        "Context",
+        (),
+        {
+            "facts": {
+                "analysis_scope": {
+                    "include_partial": False,
+                    "exclude_direct_trades": False,
+                    "sample_filters": {"exclude_outliers_iqr": False, "outlier_iqr_multiplier": 1.5},
+                }
+            }
+        },
+    )()
+    messages = _scope_mismatches(
+        context,
+        {"include_partial": True, "exclude_direct_trades": True, "exclude_outliers_iqr": True, "outlier_iqr_multiplier": 3},
+    )
+    assert len(messages) == 4
 
 
 def test_sample_is_fixed_and_capped():

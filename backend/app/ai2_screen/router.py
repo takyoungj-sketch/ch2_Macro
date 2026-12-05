@@ -120,6 +120,15 @@ async def ask(
             )
         )
         verification.status = "warning"
+    for message in _scope_mismatches(context, envelope.query_scope):
+        verification.items.append(
+            Ai2VerificationItem(
+                kind="scope_mismatch",
+                status="warning",
+                message=message,
+            )
+        )
+        verification.status = "warning"
     log.record(
         request_id=request_id, question=question, answer=answer, context=context.model_dump(mode="json"),
         row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
@@ -213,4 +222,38 @@ def _screen_counts(context) -> tuple[int, int]:
     query_count = int(query) if isinstance(query, (int, float)) and query >= 0 else -1
     fit_count = int(fit) if isinstance(fit, (int, float)) and fit >= 0 else -1
     return query_count, fit_count
+
+
+def _scope_mismatches(context, query_scope: dict) -> list[str]:
+    """서명된 화면 필터와 서버가 다시 조회한 조건의 차이를 알린다."""
+    facts = context.facts if isinstance(context.facts, dict) else {}
+    analysis_scope = facts.get("analysis_scope") if isinstance(facts.get("analysis_scope"), dict) else {}
+    sample_filters = analysis_scope.get("sample_filters")
+    sample_filters = sample_filters if isinstance(sample_filters, dict) else {}
+    mismatches: list[str] = []
+
+    screen_iqr = sample_filters.get("exclude_outliers_iqr")
+    query_iqr = query_scope.get("exclude_outliers_iqr")
+    if isinstance(screen_iqr, bool) and isinstance(query_iqr, bool) and screen_iqr != query_iqr:
+        mismatches.append("화면 근거와 거래행 조회의 IQR 이상치 제외 조건이 다릅니다.")
+    screen_multiplier = sample_filters.get("outlier_iqr_multiplier")
+    query_multiplier = query_scope.get("outlier_iqr_multiplier")
+    if (
+        isinstance(screen_multiplier, (int, float))
+        and not isinstance(screen_multiplier, bool)
+        and isinstance(query_multiplier, (int, float))
+        and not isinstance(query_multiplier, bool)
+        and abs(float(screen_multiplier) - float(query_multiplier)) > 1e-9
+    ):
+        mismatches.append("화면 근거와 거래행 조회의 IQR 배수가 다릅니다.")
+
+    screen_partial = analysis_scope.get("include_partial")
+    query_partial = query_scope.get("include_partial")
+    if isinstance(screen_partial, bool) and isinstance(query_partial, bool) and screen_partial != query_partial:
+        mismatches.append("화면 근거와 거래행 조회의 지분 거래 포함 조건이 다릅니다.")
+    screen_direct = analysis_scope.get("exclude_direct_trades")
+    query_direct = query_scope.get("exclude_direct_trades")
+    if isinstance(screen_direct, bool) and isinstance(query_direct, bool) and screen_direct != query_direct:
+        mismatches.append("화면 근거와 거래행 조회의 직거래 제외 조건이 다릅니다.")
+    return mismatches
 

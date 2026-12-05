@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import random
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import text
@@ -46,9 +47,14 @@ _FORBIDDEN_KEYS = frozenset(
 
 def _finite(value: Any) -> Any:
     if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)) and math.isfinite(float(value)):
-        return value
+        return None
+    if isinstance(value, (int, float, Decimal, str)):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if math.isfinite(number):
+            return value if isinstance(value, int) else number
     return None
 
 
