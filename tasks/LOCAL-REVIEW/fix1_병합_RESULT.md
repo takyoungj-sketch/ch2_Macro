@@ -8,8 +8,8 @@
 - 대상 브랜치 끝: `495f9eca903ec4b570a67a1c9ffdf137ec7017cc`
 - 병합 전 Macro `origin/main`: `4c7b6642cfb03de79db57f996242cebfd8cc2bf0`
 - 기준 `bb823993` 이후 main에는 이미 Cursor 검수 결과 문서가 있었다.
-- 반영 방식: `origin/main`을 기준으로 fix1을 `--no-ff` merge
-- 병합 커밋: `c85594531bd7f7d945269d376d0d50c0c6ad1b36`
+- 반영 방식: `origin/main`을 기준으로 fix1을 반영한 뒤 지시대로 fetch → rebase → push
+- 반영 커밋: `892e921bedfb1aad784691cadd1d314fc04e003f`
 
 브랜치 끝이 지시서의 `495f9eca`와 일치했고, 충돌은 없었다. 로컬 검수 서버는 끄지 않았다.
 
@@ -29,7 +29,7 @@ tests/test_ai_allowances.py
 
 ## 변경 범위
 
-병합 자체의 변경 범위(`4c7b6642..c8559453`)는 다음 5개 파일이다.
+반영 자체의 변경 범위(`4c7b6642..892e921b`)는 다음 5개 파일이다.
 
 ```text
  backend/app/local_dev_access.py        | 12 +++++++++++-
@@ -39,7 +39,7 @@ tests/test_ai_allowances.py
  tasks/LOCAL-REVIEW/로컬확인방법.md     | 16 +++++++++-------
 ```
 
-합계는 62 insertions, 28 deletions이다. `bb823993..c8559453` 누적 범위에는 이미 main에 있던 `tasks/LOCAL-REVIEW/fix1_REVIEW.md`도 포함된다.
+합계는 62 insertions, 28 deletions이다. `bb823993..892e921b` 누적 범위에는 이미 main에 있던 `tasks/LOCAL-REVIEW/fix1_REVIEW.md`도 포함된다.
 
 ## push·배포
 
