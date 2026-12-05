@@ -59,8 +59,10 @@ from app.built.schemas import (
     ScopeSampleFilterResponse,
 )
 from app.built.resolve_codes import resolve_built_map_codes
+from app.built.similarity.router import router as similarity_router
 
 router = APIRouter(prefix="/built", tags=["복합부동산(연구)"])
+router.include_router(similarity_router)
 
 _RECOMMEND_SUCCESSOR = "/api/built/regression/recommend"
 
