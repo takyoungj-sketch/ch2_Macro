@@ -64,3 +64,72 @@ def test_r_squared_label_mismatch_is_warning_without_rewriting():
     assert verification.status == "warning"
     assert any(item.kind == "r_squared_label" for item in verification.items)
 
+
+def test_adjusted_r_squared_spacing_is_not_misclassified():
+    verification = verify_answer(
+        "조정R² 0.1658입니다.",
+        {"facts": {"primary": {"r_squared": 0.24833996, "adj_r_squared": 0.1658}}},
+    )
+    assert verification.status == "pass"
+    assert not any(item.kind == "r_squared_label" for item in verification.items)
+
+
+def _route_app():
+    from fastapi import FastAPI
+
+    from app.ai2_screen.router import router
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    return app
+
+
+def test_status_is_closed_when_feature_gate_is_off(monkeypatch):
+    from app.admin_auth import require_admin_access
+    from fastapi.testclient import TestClient
+
+    app = _route_app()
+    app.dependency_overrides[require_admin_access] = lambda: None
+    monkeypatch.setenv("FEATURE_AI2_SCREEN", "off")
+    assert TestClient(app).get("/api/lab/ai2/status").status_code == 403
+
+
+def test_status_rejects_anonymous_and_allows_qa_admin(monkeypatch):
+    from app.config import settings
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("FEATURE_AI2_SCREEN", "admin")
+    app = _route_app()
+    client = TestClient(app)
+    assert client.get("/api/lab/ai2/status").status_code == 401
+    monkeypatch.setattr(settings, "qa_audit_token", "test-ai2-token")
+    assert client.get(
+        "/api/lab/ai2/status",
+        headers={"X-Qa-Audit-Token": "test-ai2-token"},
+    ).status_code == 200
+
+
+def test_status_rejects_general_member(monkeypatch):
+    import app.admin_auth as admin_auth
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("FEATURE_AI2_SCREEN", "admin")
+    monkeypatch.setattr(admin_auth, "caller_role", lambda _request: "member")
+    assert TestClient(_route_app()).get("/api/lab/ai2/status").status_code == 403
+
+
+def test_non_admin_ask_does_not_call_model(monkeypatch):
+    import app.ai2_screen.router as ai2_router
+    from fastapi.testclient import TestClient
+
+    calls = []
+    monkeypatch.setenv("FEATURE_AI2_SCREEN", "admin")
+    monkeypatch.setattr(ai2_router, "call", lambda **_: calls.append(True))
+    client = TestClient(_route_app())
+    response = client.post(
+        "/api/lab/ai2/ask",
+        data={"question": "질문", "context_json": "{}", "query_scope_json": "{}"},
+    )
+    assert response.status_code == 401
+    assert calls == []
+

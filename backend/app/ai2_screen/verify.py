@@ -10,7 +10,8 @@ from .schemas import Ai2Verification, Ai2VerificationItem
 
 _NUMBER = re.compile(r"(?<![\w.])-?\d+(?:,\d{3})*(?:\.\d+)?%?")
 _ADJ_R2 = re.compile(r"(?:조정\s*결정계수|조정\s*R\s*²|조정\s*R2|adjusted\s*R2)\D{0,20}(-?\d+(?:\.\d+)?)", re.I)
-_R2 = re.compile(r"(?<!조정\s)(?:결정계수|R\s*²|R2)\D{0,20}(-?\d+(?:\.\d+)?)", re.I)
+_R2 = re.compile(r"(?:결정계수|R\s*²|R2)\D{0,20}(-?\d+(?:\.\d+)?)", re.I)
+_ADJ_PREFIX = re.compile(r"조정\s{0,2}$", re.I)
 
 
 def _numbers(value: Any) -> list[float]:
@@ -55,6 +56,8 @@ def verify_answer(answer: str, context: dict[str, Any]) -> Ai2Verification:
             if expected is None:
                 continue
             for match in pattern.finditer(answer or ""):
+                if label == "R²" and _ADJ_PREFIX.search((answer or "")[:match.start()]):
+                    continue
                 value = _parse(match.group(1))
                 other = r_squared if label == "조정 R²" else adj_r_squared
                 if other is not None and abs(value - float(other)) <= max(1e-6, abs(float(other)) * 1e-5):

@@ -97,27 +97,16 @@ def sanitize_row(row: dict[str, Any], row_no: int) -> dict[str, Any]:
 
 
 def _iqr_filter(rows: list[dict[str, Any]], multiplier: float) -> list[dict[str, Any]]:
-    values = sorted(
-        float(row["price"]) / float(row["gross_area"])
-        for row in rows
-        if row.get("price") is not None
-        and row.get("gross_area") not in (None, 0)
-        and math.isfinite(float(row["price"]))
-        and math.isfinite(float(row["gross_area"]))
-    )
-    if len(values) < 4:
+    # 회귀 엔진과 같은 price 기준 pandas quantile·경계·적용 순서를 사용한다.
+    import pandas as pd
+
+    from app.built.regression.engine import _iqr_filter as engine_iqr_filter
+
+    frame = pd.DataFrame(rows)
+    if "price" not in frame.columns:
         return rows
-    q1 = values[(len(values) - 1) // 4]
-    q3 = values[(3 * (len(values) - 1)) // 4]
-    iqr = q3 - q1
-    low, high = q1 - multiplier * iqr, q3 + multiplier * iqr
-    return [
-        row
-        for row in rows
-        if row.get("price") is None
-        or row.get("gross_area") in (None, 0)
-        or low <= float(row["price"]) / float(row["gross_area"]) <= high
-    ]
+    filtered = engine_iqr_filter(frame, "price", multiplier)
+    return filtered.to_dict(orient="records")
 
 
 def _sample(rows: list[dict[str, Any]], seed_text: str) -> tuple[list[dict[str, Any]], int]:
@@ -140,9 +129,16 @@ def fetch_built_rows(
         return [], 0
     region_codes = [str(value) for value in query_scope.get("region_codes", []) if str(value).strip()]
     region_addrs = [str(value) for value in query_scope.get("region_addrs", []) if str(value).strip()]
+    connection = db.connection() if callable(getattr(db, "connection", None)) else db
     where, params = build_transaction_where(
-        conn=db.connection(),
+        conn=connection,
         asset_type=str(query_scope.get("asset_type") or "") or None,
+        addr1=str(query_scope.get("addr1") or "") or None,
+        addr2=str(query_scope.get("addr2") or "") or None,
+        addr3=str(query_scope.get("addr3") or "") or None,
+        addr3_list=[str(value) for value in query_scope.get("addr3_list", [])],
+        addr4_list=[str(value) for value in query_scope.get("addr4_list", [])],
+        ri_pick=[str(value) for value in query_scope.get("ri_pick", [])],
         region_codes=region_codes,
         region_code_level=str(query_scope.get("region_code_level") or "") or None,
         region_addrs=region_addrs,
@@ -162,6 +158,20 @@ def fetch_built_rows(
         road_code_min=query_scope.get("road_code_min"),
         road_code_max=query_scope.get("road_code_max"),
     )
+    from app.built.filters import apply_direct_trade_filter
+    from app.built.partial_ownership import apply_partial_ownership_filter
+
+    # 회귀 화면의 기본 지분 제외·선택적 직거래 제외를 같은 WHERE에 적용한다.
+    clauses = [where]
+    apply_partial_ownership_filter(
+        clauses,
+        include_partial=bool(query_scope.get("include_partial", False)),
+    )
+    apply_direct_trade_filter(
+        clauses,
+        exclude=bool(query_scope.get("exclude_direct_trades", False)),
+    )
+    where = " AND ".join(clauses)
     rows = [dict(row) for row in db.execute(text(_SELECT.format(where=where)), params).mappings().all()]
     if bool(query_scope.get("exclude_outliers_iqr")):
         rows = _iqr_filter(rows, float(query_scope.get("outlier_iqr_multiplier") or 1.5))

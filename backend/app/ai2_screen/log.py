@@ -12,15 +12,11 @@ from typing import Any
 from app.ai.usage_log import usage_dir
 
 _LOCK = threading.Lock()
-_SENSITIVE = re.compile(
-    r"(?:[가-힣]{2,}(?:시|군|구|읍|면|동|리)|\d{1,5}(?:-\d{1,5})?\s*(?:번지)?|"
-    r"(?:건물\s*key|building_key|transaction_hash|원본\s*id)\s*[:=]\s*[A-Za-z0-9_-]+)",
-    re.I,
-)
+_PARCEL = re.compile(r"(?<!\d)\d{1,5}(?:-\d{1,5})?\s*(?:번지|번)(?!\d)")
 
 
 def redact(value: str) -> str:
-    return _SENSITIVE.sub("[식별정보 제거]", value or "")
+    return _PARCEL.sub("[지번 제거]", value or "")
 
 
 def _path(now: datetime) -> Path:

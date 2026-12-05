@@ -40,7 +40,7 @@ _MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _MAX_IMAGES = 4
 _MAX_PROMPT_TOKENS = 250_000
 _MAX_OUTPUT_TOKENS = 2_000
-_WARNING_KRW = 8_000.0
+_WARNING_KRW = 5_000.0
 _STOP_KRW = 10_000.0
 
 
@@ -80,6 +80,7 @@ async def ask(
         UsageRecord(prompt_tokens=prompt_tokens, completion_tokens=_MAX_OUTPUT_TOKENS)
     )
     current_spend = log.monthly_spend()
+    budget_warning = current_spend + estimated_cost >= _WARNING_KRW
     if prompt_tokens > _MAX_PROMPT_TOKENS:
         log.record(
             request_id=request_id, question=question, answer=None, context=context.model_dump(mode="json"),
@@ -109,15 +110,13 @@ async def ask(
     cost = usage_cost_krw(result.usage)
     answer = result.text or ""
     verification = verify_answer(answer, context.model_dump(mode="json"))
-    screen_count = envelope.query_scope.get("expected_screen_count", _screen_count(context))
-    if not isinstance(screen_count, (int, float)) or screen_count < 0:
-        screen_count = -1
+    screen_count, fit_count = _screen_counts(context)
     if screen_count >= 0 and total_rows != screen_count:
         verification.items.append(
             Ai2VerificationItem(
                 kind="transaction_count",
                 status="warning",
-                message=f"거래 행 {total_rows}건과 화면 {screen_count}건이 다릅니다.",
+                message=f"거래 행 {total_rows}건과 화면 조회 {screen_count}건이 다릅니다.",
             )
         )
         verification.status = "warning"
@@ -135,7 +134,7 @@ async def ask(
         model=MODEL,
         evidence=Ai2EvidenceSummary(
             structured={"available": int(bool(context.facts))},
-            transactions={"total": total_rows, "sent": len(rows)},
+            transactions={"total": total_rows, "sent": len(rows), "screen_query": screen_count, "fit": fit_count},
             images={"count": len(image_data)},
         ),
         verification=verification,
@@ -144,6 +143,7 @@ async def ask(
             completion_tokens=result.usage.completion_tokens,
             estimated_krw=round(cost, 4),
             elapsed_ms=result.elapsed_ms,
+            budget_warning=budget_warning,
         ),
     )
 
@@ -166,26 +166,25 @@ def _verify_signed_context(context: dict) -> None:
 
 def _validate_query_scope(scope: dict) -> None:
     allowed = {
-        "asset_type", "region_codes", "region_code_level", "region_addrs",
+        "asset_type", "addr1", "addr2", "addr3", "addr3_list", "addr4_list", "ri_pick",
+        "region_codes", "region_code_level", "region_addrs",
         "contract_year_from", "contract_year_to", "as_of_month", "window_years",
         "zone_types", "building_uses", "road_width_labels", "gross_area_min",
         "gross_area_max", "land_area_min", "land_area_max", "building_age_min",
         "building_age_max", "road_code_min", "road_code_max",
         "exclude_outliers_iqr", "outlier_iqr_multiplier",
-        "expected_screen_count",
+        "include_partial", "exclude_direct_trades",
     }
     unknown = set(scope) - allowed
     if unknown:
         raise HTTPException(422, "허용되지 않은 화면 조회 조건입니다.")
-    for key in ("region_codes", "region_addrs", "zone_types", "building_uses", "road_width_labels"):
+    for key in (
+        "region_codes", "region_addrs", "addr3_list", "addr4_list", "ri_pick",
+        "zone_types", "building_uses", "road_width_labels",
+    ):
         value = scope.get(key, [])
         if not isinstance(value, list) or len(value) > 200 or any(not isinstance(item, str) for item in value):
             raise HTTPException(422, "화면 조회 조건 형식이 올바르지 않습니다.")
-    expected = scope.get("expected_screen_count")
-    if expected is not None and (isinstance(expected, bool) or not isinstance(expected, (int, float)) or expected < 0):
-        raise HTTPException(422, "화면 거래 건수가 올바르지 않습니다.")
-
-
 async def _read_images(images: list[UploadFile]) -> list[tuple[str, bytes]]:
     if len(images) > _MAX_IMAGES:
         raise HTTPException(413, "이미지는 최대 4장까지 첨부할 수 있습니다.")
@@ -205,9 +204,13 @@ async def _read_images(images: list[UploadFile]) -> list[tuple[str, bytes]]:
     return result
 
 
-def _screen_count(context) -> int:
+def _screen_counts(context) -> tuple[int, int]:
     facts = context.facts if isinstance(context.facts, dict) else {}
+    analysis_scope = facts.get("analysis_scope") if isinstance(facts.get("analysis_scope"), dict) else {}
     primary = facts.get("primary") if isinstance(facts.get("primary"), dict) else {}
-    value = primary.get("n")
-    return int(value) if isinstance(value, (int, float)) and value >= 0 else -1
+    query = analysis_scope.get("scope_n_tx")
+    fit = primary.get("n")
+    query_count = int(query) if isinstance(query, (int, float)) and query >= 0 else -1
+    fit_count = int(fit) if isinstance(fit, (int, float)) and fit >= 0 else -1
+    return query_count, fit_count
 

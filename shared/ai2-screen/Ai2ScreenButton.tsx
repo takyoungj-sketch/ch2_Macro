@@ -1,10 +1,11 @@
+// @ts-nocheck — shared 패키지는 각 frontend의 node_modules에서 타입을 해석한다.
 import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent } from "react";
 import type { AiContextPayload } from "../ai-assistant/aiClient";
 
 type Ai2Response = {
   answer: string;
   evidence?: {
-    transactions?: { total?: number; sent?: number };
+    transactions?: { total?: number; sent?: number; screen_query?: number; fit?: number };
     images?: { count?: number };
   };
   verification?: {
@@ -13,7 +14,7 @@ type Ai2Response = {
     unsupported_numbers?: string[];
     items?: Array<{ message?: string; status?: string }>;
   };
-  usage?: { prompt_tokens?: number; completion_tokens?: number; estimated_krw?: number; elapsed_ms?: number };
+  usage?: { prompt_tokens?: number; completion_tokens?: number; estimated_krw?: number; elapsed_ms?: number; budget_warning?: boolean };
 };
 
 const MAX_IMAGES = 4;
@@ -149,7 +150,9 @@ export default function Ai2ScreenButton({
             <div className="mt-3 space-y-2 border-t border-slate-200 pt-2 dark:border-slate-600">
               <p className="whitespace-pre-wrap">{answer.answer}</p>
               <p className="text-xs text-slate-500">
-                [근거 상태] 거래 {answer.evidence?.transactions?.sent ?? 0}/{answer.evidence?.transactions?.total ?? 0}건 · 이미지{" "}
+                [근거 상태] 거래 행 {answer.evidence?.transactions?.sent ?? 0}/{answer.evidence?.transactions?.total ?? 0}건 · 화면 조회{" "}
+                {answer.evidence?.transactions?.screen_query ?? "확인 불가"}건 · 적합{" "}
+                {answer.evidence?.transactions?.fit ?? "확인 불가"}건 · 이미지{" "}
                 {answer.evidence?.images?.count ?? 0}장 · 검증 {answer.verification?.status ?? "unknown"}
               </p>
               {(answer.verification?.items ?? []).map((item, index) => (
@@ -161,6 +164,9 @@ export default function Ai2ScreenButton({
                 {answer.usage?.prompt_tokens ?? 0} tokens · {answer.usage?.estimated_krw ?? 0}원 ·{" "}
                 {answer.usage?.elapsed_ms ?? 0}ms
               </p>
+              {answer.usage?.budget_warning ? (
+                <p className="text-xs text-amber-700">월 비용 5,000원 경고 구간입니다.</p>
+              ) : null}
             </div>
           ) : null}
         </div>

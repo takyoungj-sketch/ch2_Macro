@@ -1126,7 +1126,10 @@ export default function App() {
     const filters = source?.sample_filters;
     return {
       asset_type: assetType,
-      expected_screen_count: source?.scope_n_tx ?? undefined,
+      addr1: addr1 || undefined,
+      addr2: addr2 || undefined,
+      addr3_list: guList,
+      addr4_list: leafList,
       region_codes: source?.region_codes ?? [],
       region_code_level: source?.region_code_level ?? undefined,
       region_addrs: source?.region_addrs ?? [],
@@ -1147,8 +1150,10 @@ export default function App() {
       road_code_max: filters?.road_code_max ?? undefined,
       exclude_outliers_iqr: filters?.exclude_outliers_iqr ?? false,
       outlier_iqr_multiplier: filters?.outlier_iqr_multiplier ?? 1.5,
+      include_partial: source?.include_partial ?? filters?.include_partial ?? false,
+      exclude_direct_trades: source?.exclude_direct_trades ?? false,
     };
-  }, [regM.data, assetType]);
+  }, [regM.data, assetType, addr1, addr2, guList, leafList]);
 
   useEffect(() => {
     if (!aiRegressionContext) return;

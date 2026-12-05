@@ -44,6 +44,7 @@ class Ai2Usage(BaseModel):
     completion_tokens: int = 0
     estimated_krw: float = 0.0
     elapsed_ms: int = 0
+    budget_warning: bool = False
 
 
 class Ai2AskResponse(BaseModel):
