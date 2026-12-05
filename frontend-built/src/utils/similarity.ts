@@ -108,11 +108,22 @@ export function normalizeSimilarityWeights(
   weights: SimilarityWeightDraft,
 ): Partial<Record<SimilarityWeightKey, number>> {
   const active = SIMILARITY_WEIGHT_KEYS.filter((key) => subject[SUBJECT_FIELD_BY_WEIGHT[key]] != null);
-  const total = active.reduce((sum, key) => sum + weights[key], 0);
-  if (!total) return {};
-  return Object.fromEntries(active.map((key) => [key, weights[key] / total])) as Partial<
-    Record<SimilarityWeightKey, number>
+  const halfUnits = Object.fromEntries(active.map((key) => [key, Math.trunc(weights[key] * 2)])) as Record<
+    SimilarityWeightKey,
+    number
   >;
+  const total = active.reduce((sum, key) => sum + halfUnits[key], 0);
+  if (!total) return {};
+  const displayed = Object.fromEntries(
+    active.map((key) => [key, [Math.floor((halfUnits[key] * 10_000) / total), (halfUnits[key] * 10_000) % total]]),
+  ) as Record<SimilarityWeightKey, [number, number]>;
+  const missing = 10_000 - active.reduce((sum, key) => sum + displayed[key][0], 0);
+  const roundedUp = [...active]
+    .sort((a, b) => displayed[b][1] - displayed[a][1])
+    .slice(0, missing);
+  return Object.fromEntries(
+    active.map((key) => [key, (displayed[key][0] + (roundedUp.includes(key) ? 1 : 0)) / 10_000]),
+  ) as Partial<Record<SimilarityWeightKey, number>>;
 }
 
 export interface SimilarityState {
@@ -123,6 +134,7 @@ export interface SimilarityState {
   status: "idle" | "calculating" | "ready" | "error";
   error: string | null;
   staleMessage: string | null;
+  listChangePending: boolean;
   requestSeq: number;
   listIdentity: string;
 }
@@ -147,6 +159,7 @@ export function initialSimilarityState(identity = ""): SimilarityState {
     status: "idle",
     error: null,
     staleMessage: null,
+    listChangePending: false,
     requestSeq: 0,
     listIdentity: identity,
   };
@@ -157,7 +170,11 @@ function changed(state: SimilarityState): SimilarityState {
     ...state,
     requestSeq: state.requestSeq + 1,
     status: state.result ? "ready" : "idle",
-    staleMessage: state.result ? "입력값이 바뀌었습니다 — 다시 계산하세요" : null,
+    staleMessage: state.result
+      ? "입력값이 바뀌었습니다 — 다시 계산하세요"
+      : state.listChangePending
+        ? "거래목록이 바뀌었습니다. 다시 계산하세요"
+        : null,
     error: null,
   };
 }
@@ -176,6 +193,7 @@ export function similarityReducer(state: SimilarityState, action: SimilarityActi
         status: "calculating",
         error: null,
         staleMessage: null,
+        listChangePending: false,
         requestSeq: action.seq,
       };
     case "success":
@@ -186,6 +204,7 @@ export function similarityReducer(state: SimilarityState, action: SimilarityActi
         status: "ready",
         error: null,
         staleMessage: null,
+        listChangePending: false,
       };
     case "failure":
       if (action.seq !== state.requestSeq) return state;
@@ -201,7 +220,10 @@ export function similarityReducer(state: SimilarityState, action: SimilarityActi
         result: null,
         status: "idle",
         error: null,
-        staleMessage: state.result ? "거래목록이 바뀌었습니다. 다시 계산하세요" : null,
+        staleMessage: state.result || state.listChangePending
+          ? "거래목록이 바뀌었습니다. 다시 계산하세요"
+          : null,
+        listChangePending: Boolean(state.result) || state.listChangePending,
         listIdentity: action.identity,
         requestSeq: state.requestSeq + 1,
       };
@@ -212,6 +234,7 @@ export function similarityReducer(state: SimilarityState, action: SimilarityActi
         status: "idle",
         error: null,
         staleMessage: null,
+        listChangePending: false,
         requestSeq: state.requestSeq + 1,
       };
     case "reset":
@@ -409,15 +432,29 @@ export function similaritySummary(result: SimilarityResponse): string {
 }
 
 export function similaritySubjectSummary(subject: Partial<SimilaritySubject>): string {
-  const values = [
+  const numericValues = [
     ["대지", subject.land_area, "㎡"],
     ["연면적", subject.gross_area, "㎡"],
     ["공시지가", subject.assessed_land_price, "원/㎡"],
     ["연식", subject.age, "년"],
-  ].filter(([, value]) => value != null);
-  return values.length
-    ? values.map(([label, value, unit]) => `${label} ${Number(value).toLocaleString("ko-KR")}${unit}`).join(" · ")
-    : "입력값 없음";
+  ]
+    .filter(([, value]) => value != null)
+    .map(([label, value, unit]) => `${label} ${Number(value).toLocaleString("ko-KR")}${unit}`);
+  const structureLabels: Record<string, string> = {
+    RC: "철콘",
+    SRC: "철골철콘",
+  };
+  const categoryValues = [
+    ["용도지역", subject.zone_type],
+    ["도로 폭", subject.road_width_label],
+    ["건물용도", subject.building_use],
+    ["구조", subject.structure_group == null ? null : structureLabels[subject.structure_group] ?? subject.structure_group],
+    ["도로명", subject.road_name],
+  ]
+    .filter(([, value]) => value != null && value !== "")
+    .map(([label, value]) => `${label} ${value}`);
+  const values = [...numericValues, ...categoryValues];
+  return values.length ? values.join(" · ") : "입력값 없음";
 }
 
 export function similarityFilterSummary(result: SimilarityResponse): string[] {

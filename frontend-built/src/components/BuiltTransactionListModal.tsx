@@ -151,6 +151,7 @@ export default function BuiltTransactionListModal({
       dispatchSimilarity({ type: "listChanged", identity: listIdentity });
       return;
     }
+    similaritySeqRef.current += 1;
     dispatchSimilarity({ type: "reset", identity: "" });
     setSimilarityInputOpen(false);
     setSimilarityDetailId(null);

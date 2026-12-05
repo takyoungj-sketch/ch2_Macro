@@ -59,7 +59,10 @@ function differenceText(
     return `차이 ${ratio.toFixed(2)}배`;
   }
   if (key === "road_grade") return distance === 0 ? "같음" : `${Math.round(distance * 3)}단계 차이`;
-  if (key === "zone" || key === "use" || key === "structure" || key === "road_name") {
+  if (key === "zone") {
+    return distance === 0 ? "같음" : distance < 1 ? "같은 대분류" : "다름";
+  }
+  if (key === "use" || key === "structure" || key === "road_name") {
     return distance === 0 ? "같음" : distance < 1 ? "비슷한 묶음" : "다름";
   }
   return `차이 ${Math.round(distance * 100)}%`;

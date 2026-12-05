@@ -91,6 +91,11 @@ test("reducer는 입력 변경·늦은 응답·목록 변경·초기화를 분�
   state = similarity.similarityReducer(state, { type: "listChanged", identity: "b" });
   assert.equal(state.result, null);
   assert.equal(state.draft.age, "0");
+  state = similarity.similarityReducer(state, { type: "listChanged", identity: "loading" });
+  assert.match(state.staleMessage, /거래목록이 바뀌었습니다/);
+  assert.equal(state.listChangePending, true);
+  state = similarity.similarityReducer(state, { type: "request", seq: 2 });
+  assert.equal(state.listChangePending, false);
   state = similarity.similarityReducer(state, { type: "reset", identity: "" });
   assert.equal(state.draft.age, "");
 });
@@ -148,4 +153,28 @@ test("후보 14필드 해시는 같은 ID의 속성 변경을 감지하고 계�
   assert.deepEqual(snapshot.filters, request.filters);
   assert.deepEqual(snapshot.weights, request.weights);
   assert.equal(typeof snapshot.rows_hash, "string");
+});
+
+test("적용 비중은 SIM-003의 10,000 단위 잔여 배분과 일치한다", () => {
+  const subject = {
+    ...similarity.EMPTY_SIMILARITY_DRAFT,
+    land_area: "180",
+    gross_area: "300",
+    structure_group: "RC",
+  };
+  const applied = similarity.normalizeSimilarityWeights(
+    similarity.subjectFromDraft(subject),
+    { ...similarity.DEFAULT_SIMILARITY_WEIGHTS, land_area: 2, gross_area: 2, structure: 0.5 },
+  );
+  assert.deepEqual(applied, { land_area: 0.4445, gross_area: 0.4444, structure: 0.1111 });
+});
+
+test("범주 스냅샷과 구조 표시명을 요약한다", () => {
+  assert.match(similarity.similaritySubjectSummary({
+    zone_type: "일반상업지역",
+    road_width_label: "12m미만",
+    building_use: "제1종근린생활",
+    structure_group: "RC",
+    road_name: "테스트로",
+  }), /용도지역 일반상업지역.*구조 철콘.*도로명 테스트로/);
 });
