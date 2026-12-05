@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from app.ai2_screen.prompt import SYSTEM_PROMPT, build_messages
 from app.ai2_screen.rows import _finite, _sample, sanitize_row
-from app.ai2_screen.router import _scope_mismatches
+from app.ai2_screen.router import _answer_row_lookup, _scope_mismatches
 from app.ai2_screen.verify import verify_answer
 
 
@@ -63,6 +63,20 @@ def test_scope_mismatch_warns_when_query_differs_from_signed_screen_facts():
         {"include_partial": True, "exclude_direct_trades": True, "exclude_outliers_iqr": True, "outlier_iqr_multiplier": 3},
     )
     assert len(messages) == 4
+
+
+def test_row_lookup_only_returns_answer_numbers_and_keeps_lot_out_of_prompt_rows():
+    lookup = _answer_row_lookup(
+        "323·325번과 999번을 확인하세요.",
+        {
+            323: {"price": 52000, "lot_number": "12-3"},
+            325: {"price": 63000, "lot_number": "45"},
+            999: {"price": 100, "lot_number": "77"},
+        },
+    )
+    assert set(lookup) == {"323", "325", "999"}
+    assert lookup["323"].lot_number == "12-3"
+    assert "lot_number" not in str(sanitize_row({"lot_number": "12-3", "price": 1}, 323))
 
 
 def test_sample_is_fixed_and_capped():

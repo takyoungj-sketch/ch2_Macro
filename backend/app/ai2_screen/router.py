@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from typing import Annotated
 
@@ -18,11 +19,12 @@ from app.feature_gates import AI2_SCREEN, require_feature
 from . import log
 from .prompt import build_messages
 from .provider import MODEL, call
-from .rows import fetch_built_rows
+from .rows import fetch_built_rows_with_lookup
 from .schemas import (
     Ai2AskResponse,
     Ai2ContextEnvelope,
     Ai2EvidenceSummary,
+    Ai2RowLookup,
     Ai2Status,
     Ai2Usage,
     Ai2VerificationItem,
@@ -42,6 +44,7 @@ _MAX_PROMPT_TOKENS = 250_000
 _MAX_OUTPUT_TOKENS = 2_000
 _WARNING_KRW = 5_000.0
 _STOP_KRW = 10_000.0
+_ROW_NUMBER_GROUP = re.compile(r"(?<!\d)(\d{1,5}(?:\s*[·,]\s*\d{1,5})*)\s*번")
 
 
 @router.get("/status", response_model=Ai2Status)
@@ -67,7 +70,9 @@ async def ask(
     _validate_query_scope(envelope.query_scope)
     image_data = await _read_images(images)
     seed_text = json.dumps(envelope.query_scope, ensure_ascii=False, sort_keys=True)
-    rows, total_rows = fetch_built_rows(db, query_scope=envelope.query_scope, seed_text=seed_text)
+    rows, total_rows, row_lookup = fetch_built_rows_with_lookup(
+        db, query_scope=envelope.query_scope, seed_text=seed_text
+    )
     messages = build_messages(
         context=context.model_dump(mode="json"),
         rows=rows,
@@ -154,6 +159,7 @@ async def ask(
             elapsed_ms=result.elapsed_ms,
             budget_warning=budget_warning,
         ),
+        row_lookup=_answer_row_lookup(answer, row_lookup),
     )
 
 
@@ -256,4 +262,19 @@ def _scope_mismatches(context, query_scope: dict) -> list[str]:
     if isinstance(screen_direct, bool) and isinstance(query_direct, bool) and screen_direct != query_direct:
         mismatches.append("화면 근거와 거래행 조회의 직거래 제외 조건이 다릅니다.")
     return mismatches
+
+
+def _answer_row_lookup(answer: str, lookup: dict[int, dict]) -> dict[str, Ai2RowLookup]:
+    numbers: set[int] = set()
+    for match in _ROW_NUMBER_GROUP.finditer(answer or ""):
+        for value in re.split(r"\s*[·,]\s*", match.group(1)):
+            try:
+                numbers.add(int(value))
+            except ValueError:
+                continue
+    return {
+        str(row_no): Ai2RowLookup.model_validate(lookup[row_no])
+        for row_no in sorted(numbers)
+        if row_no in lookup
+    }
 

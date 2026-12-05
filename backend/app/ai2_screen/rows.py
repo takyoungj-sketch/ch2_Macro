@@ -19,7 +19,8 @@ _SELECT = """
     SELECT asset_type, deal_type, trade_year_label, contract_year, contract_month,
            contract_date, zone_type, building_use, building_scale, land_scale,
            age_bucket, price, gross_area, land_area, building_age, road_code,
-           road_width_label, is_partial_ownership, partial_ownership_label
+           road_width_label, is_partial_ownership, partial_ownership_label,
+           addr1, addr2, addr3, addr4, addr5, lot_number
       FROM built_transactions
      WHERE {where}
      ORDER BY contract_date DESC NULLS LAST
@@ -124,15 +125,33 @@ def _sample(rows: list[dict[str, Any]], seed_text: str) -> tuple[list[dict[str, 
     return [rows[index] for index in indices], total
 
 
-def fetch_built_rows(
+def _row_lookup(row: dict[str, Any]) -> dict[str, Any]:
+    region = " ".join(
+        str(row.get(key)).strip()
+        for key in ("addr2", "addr3", "addr4")
+        if row.get(key) not in (None, "")
+    )
+    return {
+        "contract_date": _iso(row.get("contract_date")),
+        "price": _finite(row.get("price")),
+        "gross_area": _finite(row.get("gross_area")),
+        "land_area": _finite(row.get("land_area")),
+        "building_use": row.get("building_use"),
+        "transaction_type": row.get("deal_type"),
+        "region": region or None,
+        "lot_number": str(row.get("lot_number")).strip() if row.get("lot_number") not in (None, "") else None,
+    }
+
+
+def fetch_built_rows_with_lookup(
     db: Session,
     *,
     query_scope: dict[str, Any],
     seed_text: str,
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int, dict[int, dict[str, Any]]]:
     """화면 조회 조건의 built 행을 읽는다. 원본 식별자는 SELECT하지 않는다."""
     if not isinstance(query_scope, dict):
-        return [], 0
+        return [], 0, {}
     region_codes = [str(value) for value in query_scope.get("region_codes", []) if str(value).strip()]
     region_addrs = [str(value) for value in query_scope.get("region_addrs", []) if str(value).strip()]
     connection = db.connection() if callable(getattr(db, "connection", None)) else db
@@ -182,5 +201,20 @@ def fetch_built_rows(
     if bool(query_scope.get("exclude_outliers_iqr")):
         rows = _iqr_filter(rows, float(query_scope.get("outlier_iqr_multiplier") or 1.5))
     sampled, total = _sample(rows, seed_text)
-    return [sanitize_row(row, index + 1) for index, row in enumerate(sampled)], total
+    sanitized: list[dict[str, Any]] = []
+    lookup: dict[int, dict[str, Any]] = {}
+    for index, row in enumerate(sampled, start=1):
+        sanitized.append(sanitize_row(row, index))
+        lookup[index] = _row_lookup(row)
+    return sanitized, total, lookup
+
+
+def fetch_built_rows(
+    db: Session,
+    *,
+    query_scope: dict[str, Any],
+    seed_text: str,
+) -> tuple[list[dict[str, Any]], int]:
+    rows, total, _ = fetch_built_rows_with_lookup(db, query_scope=query_scope, seed_text=seed_text)
+    return rows, total
 

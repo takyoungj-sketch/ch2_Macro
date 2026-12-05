@@ -1,5 +1,5 @@
 // @ts-nocheck — shared 패키지는 각 frontend의 node_modules에서 타입을 해석한다.
-import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent } from "react";
+import { Fragment, useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent } from "react";
 import type { AiContextPayload } from "../ai-assistant/aiClient";
 
 type Ai2Response = {
@@ -15,11 +15,67 @@ type Ai2Response = {
     items?: Array<{ message?: string; status?: string }>;
   };
   usage?: { prompt_tokens?: number; completion_tokens?: number; estimated_krw?: number; elapsed_ms?: number; budget_warning?: boolean };
+  row_lookup?: Record<string, {
+    contract_date?: string | null;
+    price?: number | null;
+    gross_area?: number | null;
+    land_area?: number | null;
+    building_use?: string | null;
+    transaction_type?: string | null;
+    region?: string | null;
+    lot_number?: string | null;
+  }>;
 };
 
 const MAX_IMAGES = 4;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const API_TOKEN = (import.meta.env.VITE_API_TOKEN ?? "").trim();
+
+function renderInlineMarkdown(text: string, keyPrefix: string) {
+  return text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, index) => {
+    if (part.startsWith("**") && part.endsWith("**")) {
+      return <strong key={`${keyPrefix}-bold-${index}`}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("`") && part.endsWith("`")) {
+      return <code key={`${keyPrefix}-code-${index}`}>{part.slice(1, -1)}</code>;
+    }
+    return <Fragment key={`${keyPrefix}-text-${index}`}>{part}</Fragment>;
+  });
+}
+
+function renderAnswerMarkdown(value: string) {
+  const blocks: JSX.Element[] = [];
+  let bullets: string[] = [];
+  const flushBullets = () => {
+    if (bullets.length === 0) return;
+    blocks.push(
+      <ul key={`bullets-${blocks.length}`} className="list-disc space-y-1 pl-5">
+        {bullets.map((item, index) => <li key={index}>{renderInlineMarkdown(item, `bullet-${index}`)}</li>)}
+      </ul>,
+    );
+    bullets = [];
+  };
+  value.split(/\r?\n/).forEach((line, index) => {
+    const bullet = line.match(/^\s*[-*]\s+(.+)$/);
+    if (bullet) {
+      bullets.push(bullet[1]);
+      return;
+    }
+    flushBullets();
+    if (!line.trim()) {
+      blocks.push(<div key={`space-${index}`} className="h-2" />);
+      return;
+    }
+    const heading = line.match(/^#{1,3}\s+(.+)$/);
+    blocks.push(
+      heading
+        ? <p key={`heading-${index}`} className="font-semibold">{renderInlineMarkdown(heading[1], `heading-${index}`)}</p>
+        : <p key={`line-${index}`}>{renderInlineMarkdown(line, `line-${index}`)}</p>,
+    );
+  });
+  flushBullets();
+  return blocks;
+}
 
 export default function Ai2ScreenButton({
   context,
@@ -111,7 +167,7 @@ export default function Ai2ScreenButton({
         <div
           role="dialog"
           aria-label="AI2 화면 분석"
-          className="fixed right-4 top-20 z-[80] w-[min(34rem,calc(100vw-2rem))] rounded border border-slate-200 bg-white p-3 text-sm shadow dark:border-slate-600 dark:bg-slate-800"
+          className="fixed right-4 top-20 z-[80] max-h-[calc(100vh-6rem)] w-[min(34rem,90vw)] min-w-[480px] max-[520px]:min-w-0 overflow-y-auto rounded border border-slate-200 bg-white p-3 text-sm shadow dark:border-slate-600 dark:bg-slate-800"
         >
           <div className="mb-2 flex items-center justify-between gap-2">
             <strong>AI2 화면 분석</strong>
@@ -153,7 +209,7 @@ export default function Ai2ScreenButton({
                   {item.message}
                 </p>
               ))}
-              <p className="whitespace-pre-wrap">{answer.answer}</p>
+              <div>{renderAnswerMarkdown(answer.answer)}</div>
               <p className="text-xs text-slate-500">
                 [근거 상태] 거래 행 {answer.evidence?.transactions?.sent ?? 0}/{answer.evidence?.transactions?.total ?? 0}건 · 화면 조회{" "}
                 {answer.evidence?.transactions?.screen_query ?? "확인 불가"}건 · 적합{" "}
@@ -164,6 +220,45 @@ export default function Ai2ScreenButton({
                 {answer.usage?.prompt_tokens ?? 0} tokens · {answer.usage?.estimated_krw ?? 0}원 ·{" "}
                 {answer.usage?.elapsed_ms ?? 0}ms
               </p>
+              <details open className="rounded border border-slate-200 p-2 dark:border-slate-600">
+                <summary className="cursor-pointer text-xs font-medium">
+                  답에 나온 거래 {Object.keys(answer.row_lookup ?? {}).length}건
+                </summary>
+                {Object.keys(answer.row_lookup ?? {}).length > 0 ? (
+                  <div className="mt-2 overflow-x-auto">
+                    <table className="min-w-full text-xs">
+                      <thead>
+                        <tr className="text-left text-slate-500">
+                          <th className="pr-2">번호</th>
+                          <th className="pr-2">계약일</th>
+                          <th className="pr-2">금액(만원)</th>
+                          <th className="pr-2">연면적</th>
+                          <th className="pr-2">대지면적</th>
+                          <th className="pr-2">용도</th>
+                          <th className="pr-2">거래유형</th>
+                          <th>소재지</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {Object.entries(answer.row_lookup ?? {}).map(([rowNo, row]) => (
+                          <tr key={rowNo} className="border-t border-slate-100 dark:border-slate-700">
+                            <td className="pr-2">{rowNo}</td>
+                            <td className="pr-2">{row.contract_date ?? "—"}</td>
+                            <td className="pr-2">{row.price ?? "—"}</td>
+                            <td className="pr-2">{row.gross_area ?? "—"}</td>
+                            <td className="pr-2">{row.land_area ?? "—"}</td>
+                            <td className="pr-2">{row.building_use ?? "—"}</td>
+                            <td className="pr-2">{row.transaction_type ?? "—"}</td>
+                            <td>{[row.region, row.lot_number].filter(Boolean).join(" ") || "—"}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="mt-2 text-xs text-slate-500">답변에 대조 가능한 행 번호가 없습니다.</p>
+                )}
+              </details>
               {answer.usage?.budget_warning ? (
                 <p className="text-xs text-amber-700">월 비용 5,000원 경고 구간입니다.</p>
               ) : null}

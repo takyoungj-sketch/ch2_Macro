@@ -25,6 +25,17 @@ class Ai2EvidenceSummary(BaseModel):
     images: dict[str, int] = Field(default_factory=dict)
 
 
+class Ai2RowLookup(BaseModel):
+    contract_date: str | None = None
+    price: float | int | None = None
+    gross_area: float | int | None = None
+    land_area: float | int | None = None
+    building_use: str | None = None
+    transaction_type: str | None = None
+    region: str | None = None
+    lot_number: str | None = None
+
+
 class Ai2VerificationItem(BaseModel):
     kind: str
     status: Literal["pass", "warning", "unsupported"]
@@ -54,6 +65,7 @@ class Ai2AskResponse(BaseModel):
     evidence: Ai2EvidenceSummary
     verification: Ai2Verification
     usage: Ai2Usage
+    row_lookup: dict[str, Ai2RowLookup] = Field(default_factory=dict)
 
 
 class Ai2ContextEnvelope(BaseModel):
