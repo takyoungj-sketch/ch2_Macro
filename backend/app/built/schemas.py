@@ -493,6 +493,26 @@ class ResidualDiagnostics(BaseModel):
     nonpositive_pred_note: Optional[str] = None
 
 
+class RegressionErrorDistribution(BaseModel):
+    n: int = 0
+    mape: Optional[float] = None
+    median_ape: Optional[float] = None
+    p90_ape: Optional[float] = None
+    max_ape: Optional[float] = None
+    top5pct_share: Optional[float] = None
+    top5pct_n: int = 0
+
+
+class RegressionTopError(BaseModel):
+    price: float
+    predicted: float
+    error_pct: float
+    gross_area: Optional[float] = None
+    is_partial_ownership: bool = False
+    deal_type: Optional[str] = None
+    contract_half: Optional[str] = None
+
+
 class RegressionLevelResult(BaseModel):
     analysis: RegressionAnalysisContext | None = None
     admin_level: AdminLevel
@@ -524,6 +544,9 @@ class RegressionLevelResult(BaseModel):
     dropped_design_columns: list[DesignColumnNote] = Field(default_factory=list)
     # B-12: 열을 뺀 뒤에도 rank 부족이면 화면에 그대로 보이는 식별 경고
     identification_warning: Optional[str] = None
+    error_distribution: Optional[RegressionErrorDistribution] = None
+    cv_error_distribution: Optional[RegressionErrorDistribution] = None
+    top_errors: list[RegressionTopError] = Field(default_factory=list)
 
 
 class CorrelationSeries(BaseModel):

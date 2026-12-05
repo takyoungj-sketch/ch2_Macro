@@ -1,7 +1,14 @@
 import pandas as pd
+import pytest
 
 from app.built.regression import engine
-from app.built.schemas import RegressionRunRequest, RegressionVariableSpec
+from app.built.regression.engine import DesignMeta
+from app.built.regression.selection import fit as selection_fit
+from app.built.schemas import (
+    RegressionPredictRequest,
+    RegressionRunRequest,
+    RegressionVariableSpec,
+)
 
 
 def _frame():
@@ -21,6 +28,91 @@ def _frame():
             "addr4": [None, None, None, None],
         }
     )
+
+
+def _cv_frame():
+    rows = []
+    for year in range(2021, 2025):
+        for offset in range(8):
+            gross = 50.0 + (year - 2021) * 8 + offset
+            rows.append(
+                {
+                    "price": 1000.0 + gross * 4.0,
+                    "gross_area": gross,
+                    "contract_year": year,
+                    "asset_type": "commercial",
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _cv_spec():
+    return RegressionVariableSpec(
+        gross_area=True,
+        land_area=False,
+        building_age=False,
+        road_width_dummy=False,
+        zone_type_dummy=False,
+        building_use_dummy=False,
+        structure_dummy=False,
+        asset_type_dummy=False,
+    )
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("injected"), Exception("injected"), ZeroDivisionError()])
+def test_cv_diagnostic_failure_keeps_cv_result(monkeypatch, caplog, failure):
+    frame = _cv_frame()
+    spec = _cv_spec()
+    baseline_search, baseline_confirm = selection_fit._rolling_time_cv_mape(
+        frame, spec, unified=False, response_scale="linear", region_col=None, holdout_last_year=True
+    )
+
+    def fail(_actual, _predicted):
+        raise failure
+
+    monkeypatch.setattr(selection_fit, "error_distribution", fail)
+    with caplog.at_level("WARNING", logger=selection_fit.__name__):
+        search, confirm = selection_fit._rolling_time_cv_mape(
+            frame, spec, unified=False, response_scale="linear", region_col=None, holdout_last_year=True
+        )
+
+    assert (search.mape, search.folds, search.n_trades, search.years, search.evaluation_signature) == (
+        baseline_search.mape,
+        baseline_search.folds,
+        baseline_search.n_trades,
+        baseline_search.years,
+        baseline_search.evaluation_signature,
+    )
+    assert (confirm.mape, confirm.folds, confirm.n_trades, confirm.years, confirm.evaluation_signature) == (
+        baseline_confirm.mape,
+        baseline_confirm.folds,
+        baseline_confirm.n_trades,
+        baseline_confirm.years,
+        baseline_confirm.evaluation_signature,
+    )
+    assert search.error_distribution is None
+    assert confirm.error_distribution is None
+    assert any("regression CV diagnostic failed at error_distribution" in record.message for record in caplog.records)
+
+
+def test_training_diagnostic_failure_isolated(monkeypatch):
+    frame = _cv_frame()
+    spec = _cv_spec()
+    baseline = engine._fit_ols(frame, spec, "sigungu", "test")
+
+    def fail(_actual, _predicted):
+        raise RuntimeError("injected")
+
+    import app.regression_error_distribution as diagnostics
+
+    monkeypatch.setattr(diagnostics, "error_distribution", fail)
+    isolated = engine._fit_ols(frame, spec, "sigungu", "test")
+
+    assert isolated.n == baseline.n
+    assert isolated.mape == baseline.mape
+    assert isolated.coefficients == baseline.coefficients
+    assert isolated.error_distribution is None
+    assert isolated.top_errors == []
 
 
 def test_coverage_drop_gain_uses_joint_missingness(monkeypatch):
@@ -109,6 +201,32 @@ def test_coverage_reports_partial_excluded_separately(monkeypatch):
     assert result.base_n == len(frame)
     assert result.partial_excluded == 2
     assert result.base_n + result.partial_excluded == 6
+
+
+def test_prediction_does_not_require_dropped_continuous_column():
+    meta = DesignMeta(
+        feature_columns=["land_area"],
+        continuous_ranges={"gross_area": (10.0, 100.0), "land_area": (1.0, 10.0)},
+    )
+    variables = RegressionVariableSpec(
+        gross_area=True,
+        land_area=True,
+        building_age=False,
+        road_width_dummy=False,
+        zone_type_dummy=False,
+        building_use_dummy=False,
+        structure_dummy=False,
+        asset_type_dummy=False,
+    )
+    request = RegressionPredictRequest(
+        admin_level="sigungu",
+        land_area=5.0,
+    )
+
+    result = engine._input_to_x_row(meta, variables, request)
+
+    assert list(result.columns) == ["land_area"]
+    assert result.iloc[0]["land_area"] == 5.0
 
 
 def test_composition_returns_null_when_no_rows_are_excluded():

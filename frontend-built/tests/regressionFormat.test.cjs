@@ -110,7 +110,9 @@ test('교차검증 원인 그룹의 화면 라벨을 중복 없이 표시하고 
   assert.match(validationCaption({ ...report, failures: [{ fold: 1, code: 'unseen_category',
     reason: '범주 없음', cause_groups: ['dong_unknown'] }] }), /없는 동이/);
   assert.match(validationCaption({ ...report, failures: [{ fold: 1, code: 'unseen_category',
-    reason: '범주 없음', cause_groups: ['floor', 'housing_subtype_연립'] }] }), /층·다른 범주이/);
+    reason: '범주 없음', cause_groups: ['floor', 'housing_subtype_연립'] }] }), /층·다른 범주가/);
+  assert.match(validationCaption({ ...report, failures: [{ fold: 1, code: 'unseen_category',
+    reason: '범주 없음', cause_groups: ['contract_period'] }] }), /거래시점이/);
   assert.equal(validationCaption({ ...report, failures: [] }), validationCaption(report));
 });
 

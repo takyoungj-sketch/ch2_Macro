@@ -208,7 +208,8 @@ _ALIASES = {
 
 def build_analysis_context(*, request, rows, coefficients, observation_unit,
         target, target_unit, response_scale, fit_n, exog=None, metrics=(), source_n=None,
-        variable_states=None, reference_categories=None, sample_steps=None, source_rows=None, sample_groups=None):
+        variable_states=None, reference_categories=None, sample_steps=None, source_rows=None,
+        sample_groups=None, signature_columns=None, signature_exclude_prefix=None):
     conditions = _plain(request)
     if not isinstance(conditions, dict):
         conditions = {}
@@ -229,6 +230,15 @@ def build_analysis_context(*, request, rows, coefficients, observation_unit,
             state = "not_in_model"
         states.append(RegressionVariableState(name=key, state=state, columns=columns))
     row_records = rows.to_dict("records") if hasattr(rows, "to_dict") else rows
+    if hasattr(rows, "columns") and signature_exclude_prefix is not None:
+        columns = tuple(
+            column for column in rows.columns
+            if not str(column).startswith(signature_exclude_prefix)
+        )
+        row_records = [{column: row.get(column) for column in columns} for row in row_records]
+    elif signature_columns is not None and hasattr(rows, "columns"):
+        columns = tuple(column for column in signature_columns if column in rows.columns)
+        row_records = [{column: row.get(column) for column in columns} for row in row_records]
     # 순서만 다른 입력에 같은 내용 서명을 부여하고 중복 관측은 보존한다.
     data_sig = signature(sorted(signature(row) for row in row_records))
     model_sig = fitted_model_signature(data_signature=data_sig, coefficients=coefficients,
