@@ -2,7 +2,7 @@
 """
 월간 노트북형 엑셀 준비(통합→정제) 일괄 실행.
 
-  1. notebook_land_merge.py — raw/토지/<cycle>/토지_매매 → 토지_매매_통합
+  1. notebook_land_merge.py — inbox/토지/<cycle>/토지_매매 → 토지_매매_통합
   2. notebook_land_refine.py — 토지_매매_통합 → 토지_매매_정제
 
 DB 적재 순서와의 관계: 웹/API용 정본은 여전히 `pipeline/collect.py` + `clean.py` 로
@@ -16,6 +16,15 @@ import argparse
 import subprocess
 import sys
 from pathlib import Path
+
+
+def result_root(repo: Path, cycle_id: str) -> Path:
+    here = Path(__file__).resolve().parent
+    if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
+    from source_paths import inbox_dir
+
+    return inbox_dir(repo) / "토지" / cycle_id
 
 
 def main() -> None:
@@ -32,9 +41,6 @@ def main() -> None:
     repo = Path(__file__).resolve().parents[2]
     py = sys.executable
     here = Path(__file__).resolve().parent
-    if str(here) not in sys.path:
-        sys.path.insert(0, str(here))
-    from source_paths import macro_raw_dir
 
     cid = args.cycle_id.strip()
     cmds: list[list[str]] = []
@@ -44,7 +50,7 @@ def main() -> None:
     for cmd in cmds:
         print("실행:", " ".join(cmd), flush=True)
         subprocess.run(cmd, check=True, cwd=str(repo))
-    root = macro_raw_dir(repo) / "토지" / cid
+    root = result_root(repo, cid)
     print("완료. 산출:", root / "토지_매매_통합", "→", root / "토지_매매_정제")
 
 

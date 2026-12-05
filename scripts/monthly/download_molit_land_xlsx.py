@@ -5,7 +5,7 @@
 `참고/0.수집.ipynb` 와 같은 Selenium 흐름:
   rt.molit.go.kr → 탭 선택 → 계약일 · 시도 선택 → EXCEL 다운 ...
 
-기본 출력: `<repo>/raw/토지/<cycle_id>/토지_매매/<시도>_토지_매매_<YYYYMMDD>_<YYYYMMDD>.xlsx` (시도 하위폴더 없음)
+기본 출력: `CH2_SOURCE_ROOT/inbox/토지/<cycle_id>/토지_매매` 또는 저장소 `raw/토지/<cycle_id>/토지_매매` (시도 하위폴더 없음)
 `flatten_raw_xlsx.py` 로 같은 cycle 폴더 아래 평탄화 후 파이프라인에 넣으면 된다.
 
 예)
@@ -27,13 +27,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 _MONTHLY = Path(__file__).resolve().parent
 if str(_MONTHLY) not in sys.path:
     sys.path.insert(0, str(_MONTHLY))
-from source_paths import macro_raw_dir  # noqa: E402
+from source_paths import inbox_dir  # noqa: E402
 
 MOLIT_XLS_URL = "https://rt.molit.go.kr/pt/xls/xls.do?mobileAt="
 
 # 노트북과 동일: 토지는 xlsTab7
 LAND_PROPERTY_TYPE = 7
 LAND_TYPE_LABEL_KO = "토지"
+
+
+def default_output_dir(cycle_id: str) -> Path:
+    return inbox_dir(REPO_ROOT) / "토지" / cycle_id / f"{LAND_TYPE_LABEL_KO}_매매"
 
 # 공개 사이트 시도 선택 옵션 텍스트와 정확히 일치해야 함 (공백 제거 후 비교).
 DEFAULT_SIDO_LIST = [
@@ -113,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-dir",
         type=str,
         default="",
-        help="토지_매매 루트(파일 바로 두는 폴더). 미지정 시 <repo>/raw/토지/<cycle-id>/토지_매매",
+        help="토지_매매 루트(파일 바로 두는 폴더). 미지정 시 inbox/토지/<cycle-id>/토지_매매",
     )
     p.add_argument("--start-date", default="2025-05-01", help="계약일 시작")
     p.add_argument("--end-date", default="2026-04-30", help="계약일 종료")
@@ -161,8 +165,7 @@ def main() -> None:
         download_dir = Path(args.output_dir.strip()).expanduser().resolve()
         download_dir.mkdir(parents=True, exist_ok=True)
     else:
-        base_parent = (macro_raw_dir(REPO_ROOT) / "토지" / args.cycle_id).resolve()
-        download_dir = base_parent / f"{LAND_TYPE_LABEL_KO}_{deal_type_name}"
+        download_dir = default_output_dir(args.cycle_id).resolve()
         download_dir.mkdir(parents=True, exist_ok=True)
 
     options = Options()

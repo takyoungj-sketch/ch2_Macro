@@ -43,10 +43,11 @@
 
 월간 수집 흐름:
 
-1. 수집기 출력은 `E:\CH2_source\inbox\<YYMM>업데이트\`에 둔다.
-2. 파일 수와 열기를 확인한 뒤, 그 달 폴더를 `E:\CH2_source\macro_raw\<YYMM>업데이트\`로 robocopy 복사한다. 이동이 아니다.
-3. 월간 적재는 `macro_raw`에서 읽는다.
+1. 내려받기·병합·정제는 `E:\CH2_source\inbox\` 아래에서 한다(스크립트 기본값).
+2. 파일 수와 열기를 확인한 뒤, 그 달 폴더를 같은 하위 경로로 `macro_raw`에 robocopy 복사한다. 이동이 아니다. 예: `inbox\토지\202612` → `macro_raw\토지\202612`, `inbox\2612업데이트` → `macro_raw\2612업데이트`.
+3. 적재(`run_monthly_cycle.py` 등)는 `macro_raw`에서 읽는다.
 4. inbox 정리는 월 1회 수동이다.
+5. 한 번 복사한 달을 다시 고쳐야 하면, ACL 때문에 `macro_raw`에서 지우거나 바꿀 수 없다. inbox에서 고친 뒤 robocopy로 덮어쓴다(덮어쓰기는 허용). 그래도 안 되면 총괄에게 보고한다.
 
 저장소 루트 기준 (환경변수가 없을 때의 상대 위치. 있으면 같은 하위 구조가 `macro_raw` 안에 있다):
 

@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 import source_roots
-from source_roots import MISSING_MESSAGE, SourceRootError, macro_raw_dir, rent_dir
+from source_roots import MISSING_MESSAGE, SourceRootError, inbox_dir, macro_raw_dir, rent_dir
 
 
 def _without_env():
@@ -68,6 +68,32 @@ def test_both_missing(tmp_path: Path) -> None:
         _restore(saved)
 
 
+def test_inbox_env_set_creates_inbox(tmp_path: Path) -> None:
+    saved = _without_env()
+    try:
+        root = tmp_path / "src"
+        root.mkdir(parents=True)
+        repo = tmp_path / "repo"
+        (repo / "raw").mkdir(parents=True)
+        os.environ[source_roots.ENV_NAME] = str(root)
+        found = inbox_dir(repo)
+        assert found == root / "inbox"
+        assert found.is_dir()
+    finally:
+        _restore(saved)
+
+
+def test_inbox_env_unset_uses_repo_raw(tmp_path: Path) -> None:
+    saved = _without_env()
+    try:
+        repo = tmp_path / "repo"
+        (repo / "raw").mkdir(parents=True)
+        assert inbox_dir(repo) == repo / "raw"
+        assert inbox_dir(repo) == macro_raw_dir(repo)
+    finally:
+        _restore(saved)
+
+
 def test_env_set_missing_does_not_fall_back(tmp_path: Path) -> None:
     saved = _without_env()
     try:
@@ -94,5 +120,7 @@ if __name__ == "__main__":
         test_env_set(root / "a")
         test_env_unset_uses_repo(root / "b")
         test_both_missing(root / "c")
-        test_env_set_missing_does_not_fall_back(root / "d")
+        test_inbox_env_set_creates_inbox(root / "d")
+        test_inbox_env_unset_uses_repo_raw(root / "e")
+        test_env_set_missing_does_not_fall_back(root / "f")
     print("ok")

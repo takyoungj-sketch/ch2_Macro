@@ -20,7 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 _MONTHLY = Path(__file__).resolve().parent
 if str(_MONTHLY) not in sys.path:
     sys.path.insert(0, str(_MONTHLY))
-from source_paths import macro_raw_dir  # noqa: E402
+from source_paths import inbox_dir  # noqa: E402
 
 # 참고 노트북 원본 매핑
 ZONE_ABBREV = {
@@ -172,29 +172,37 @@ def refine_merged_land_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def default_merged_dir(cycle_id: str) -> Path:
+    return inbox_dir(REPO_ROOT) / "토지" / cycle_id / "토지_매매_통합"
+
+
+def default_output_dir(cycle_id: str) -> Path:
+    return inbox_dir(REPO_ROOT) / "토지" / cycle_id / "토지_매매_정제"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="토지 매매 통합 → 정제 (노트북 호환)")
     ap.add_argument("--cycle-id", default="202605", metavar="YYYYMM")
     ap.add_argument(
         "--merged-dir",
         default="",
-        help="통합 xlsx 디렉터리 (미지정: raw/토지/<cycle>/토지_매매_통합)",
+        help="통합 xlsx 디렉터리 (미지정: inbox/토지/<cycle>/토지_매매_통합)",
     )
     ap.add_argument(
         "--output-dir",
         default="",
-        help="정제 출력 (미지정: raw/토지/<cycle>/토지_매매_정제)",
+        help="정제 출력 (미지정: inbox/토지/<cycle>/토지_매매_정제)",
     )
     args = ap.parse_args()
 
     if args.merged_dir.strip():
         indir = Path(args.merged_dir.strip()).expanduser().resolve()
     else:
-        indir = macro_raw_dir(REPO_ROOT) / "토지" / args.cycle_id / "토지_매매_통합"
+        indir = default_merged_dir(args.cycle_id)
     if args.output_dir.strip():
         outdir = Path(args.output_dir.strip()).expanduser().resolve()
     else:
-        outdir = macro_raw_dir(REPO_ROOT) / "토지" / args.cycle_id / "토지_매매_정제"
+        outdir = default_output_dir(args.cycle_id)
 
     if not indir.is_dir():
         print(f"통합 디렉터리가 없습니다: {indir}", file=sys.stderr)

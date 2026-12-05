@@ -22,8 +22,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 _MONTHLY = Path(__file__).resolve().parent
 if str(_MONTHLY) not in sys.path:
     sys.path.insert(0, str(_MONTHLY))
-from source_paths import macro_raw_dir  # noqa: E402
+from source_paths import inbox_dir  # noqa: E402
 RAW_COL_LIMIT = 17
+
+
+def default_source_dir(cycle_id: str) -> Path:
+    return inbox_dir(REPO_ROOT) / "토지" / cycle_id / "토지_매매"
+
+
+def default_merge_dir(cycle_id: str) -> Path:
+    return inbox_dir(REPO_ROOT) / "토지" / cycle_id / "토지_매매_통합"
 
 
 def sido_from_download_stem(stem: str) -> str | None:
@@ -40,7 +48,7 @@ def main() -> None:
         "--cycle-id",
         default="202605",
         metavar="YYYYMM",
-        help="기본 원본 디렉터리: <repo>/raw/토지/<cycle>/토지_매매",
+        help="기본 원본 디렉터리: inbox/토지/<cycle>/토지_매매",
     )
     ap.add_argument(
         "--source",
@@ -50,18 +58,18 @@ def main() -> None:
     ap.add_argument(
         "--merge-out",
         default="",
-        help="통합 결과 폴더 (미지정 시 <repo>/raw/토지/<cycle>/토지_매매_통합)",
+        help="통합 결과 폴더 (미지정 시 inbox/토지/<cycle>/토지_매매_통합)",
     )
     args = ap.parse_args()
 
     if args.source.strip():
         src = Path(args.source.strip()).expanduser().resolve()
     else:
-        src = macro_raw_dir(REPO_ROOT) / "토지" / args.cycle_id / "토지_매매"
+        src = default_source_dir(args.cycle_id)
     if args.merge_out.strip():
         merge_dir = Path(args.merge_out.strip()).expanduser().resolve()
     else:
-        merge_dir = macro_raw_dir(REPO_ROOT) / "토지" / args.cycle_id / "토지_매매_통합"
+        merge_dir = default_merge_dir(args.cycle_id)
 
     if not src.is_dir():
         print(f"소스 디렉터리가 없습니다: {src}", file=sys.stderr)

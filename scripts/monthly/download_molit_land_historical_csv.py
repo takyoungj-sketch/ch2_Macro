@@ -2,7 +2,7 @@
 """
 국토교통부 실거래가 CSV 수집 (토지 매매 · 2010~2020 등 장기 backfill용).
 
-기본 출력: `<repo>/raw/토지_2010_2020/<시도>_토지_매매_<연도>.csv`
+기본 출력: `CH2_SOURCE_ROOT/inbox/토지_2010_2020` 또는 저장소 `raw/토지_2010_2020`
 
 수집 코어: molit_csv_download_core. docs/MOLIT_CSV_COLLECTOR_WARNINGS.md
 """
@@ -18,11 +18,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from land_historical_csv_status import write_manifest  # noqa: E402
 from molit_csv_download_core import CollectSpec, run_molit_csv_collect  # noqa: E402
-from source_paths import macro_raw_dir  # noqa: E402
+from source_paths import inbox_dir  # noqa: E402
 
 
 def default_output_dir() -> Path:
-    return macro_raw_dir(REPO_ROOT) / "토지_2010_2020"
+    return inbox_dir(REPO_ROOT) / "토지_2010_2020"
 
 DEFAULT_SIDO_LIST = [
     "서울특별시", "부산광역시", "대구광역시", "인천광역시", "광주광역시",
@@ -49,7 +49,7 @@ def resolve_years(args: argparse.Namespace) -> list[int]:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Molit 토지 CSV backfill")
-    p.add_argument("--output-dir", default="")
+    p.add_argument("--output-dir", default="", help="기본: CH2_SOURCE_ROOT/inbox/토지_2010_2020 또는 저장소 raw")
     p.add_argument("--start-year", type=int, default=2010)
     p.add_argument("--end-year", type=int, default=2020)
     p.add_argument("--years", default="")
