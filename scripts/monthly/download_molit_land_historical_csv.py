@@ -18,8 +18,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from land_historical_csv_status import write_manifest  # noqa: E402
 from molit_csv_download_core import CollectSpec, run_molit_csv_collect  # noqa: E402
+from source_paths import macro_raw_dir  # noqa: E402
 
-DEFAULT_OUTPUT_DIR = REPO_ROOT / "raw" / "토지_2010_2020"
+
+def default_output_dir() -> Path:
+    return macro_raw_dir(REPO_ROOT) / "토지_2010_2020"
 
 DEFAULT_SIDO_LIST = [
     "서울특별시", "부산광역시", "대구광역시", "인천광역시", "광주광역시",
@@ -67,7 +70,7 @@ def main() -> None:
     download_dir = (
         Path(args.output_dir.strip()).expanduser().resolve()
         if args.output_dir.strip()
-        else DEFAULT_OUTPUT_DIR.resolve()
+        else default_output_dir().resolve()
     )
     if years != list(range(min(years), max(years) + 1)):
         print("비연속 --years 는 연도별로 나눠 실행하세요.")

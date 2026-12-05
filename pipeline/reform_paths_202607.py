@@ -40,7 +40,17 @@ def reform_staging_roots(raw: Path | None = None, *, require: bool = False) -> l
     2026-11 확인: staging 이 `raw/인천, 전남광주/…` 아래로 옮겨져 `raw/` 바로 아래만 보면 0개였다(D-084 C-02).
     require=True 면 0개일 때 FileNotFoundError(조용히 CSV 0개로 진행하지 않게).
     """
-    base = raw or RAW
+    if raw is None:
+        import sys
+
+        pipe = Path(__file__).resolve().parent
+        if str(pipe) not in sys.path:
+            sys.path.insert(0, str(pipe))
+        from source_roots import macro_raw_dir
+
+        base = macro_raw_dir(REPO)
+    else:
+        base = raw
     roots: list[Path] = []
     if base.is_dir():
         for child in sorted(base.iterdir()):

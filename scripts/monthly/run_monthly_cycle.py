@@ -22,6 +22,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from cycle_utils import stats_as_of_iso_from_cycle_id  # noqa: E402
+from source_paths import macro_raw_dir  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +45,7 @@ def _run_subprocess_timed(
 
 
 def _write_manifest(repo: Path, cycle_id: str) -> Path:
-    raw = repo / "raw" / "토지" / cycle_id
+    raw = macro_raw_dir(repo) / "토지" / cycle_id
     out_dir = repo / "clean_snapshots" / cycle_id
     out_dir.mkdir(parents=True, exist_ok=True)
     files = sorted(raw.rglob("*.xlsx"), key=lambda p: str(p).lower())
@@ -98,7 +99,7 @@ def main() -> None:
 
     repo: Path = args.repo_root.expanduser().resolve()
     cycle = args.cycle_id.strip()
-    raw_dir = repo / "raw" / "토지" / cycle
+    raw_dir = macro_raw_dir(repo) / "토지" / cycle
     if not raw_dir.is_dir():
         raise SystemExit(f"raw 폴더가 없습니다: {raw_dir}")
 

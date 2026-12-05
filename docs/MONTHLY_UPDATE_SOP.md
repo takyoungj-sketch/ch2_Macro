@@ -39,7 +39,16 @@
 
 ## 2. 디렉터리 구조 (권장)
 
-저장소 루트 기준:
+환경변수 `CH2_SOURCE_ROOT`가 있으면 raw는 `%CH2_SOURCE_ROOT%\macro_raw`, 임대시장은 `%CH2_SOURCE_ROOT%\rent`이다. 없으면 저장소의 `raw/`·`임대시장/`을 쓴다. 둘 다 없으면 스크립트는 `CH2_SOURCE_ROOT를 설정하라`로 멈춘다.
+
+월간 수집 흐름:
+
+1. 수집기 출력은 `E:\CH2_source\inbox\<YYMM>업데이트\`에 둔다.
+2. 파일 수와 열기를 확인한 뒤, 그 달 폴더를 `E:\CH2_source\macro_raw\<YYMM>업데이트\`로 robocopy 복사한다. 이동이 아니다.
+3. 월간 적재는 `macro_raw`에서 읽는다.
+4. inbox 정리는 월 1회 수동이다.
+
+저장소 루트 기준 (환경변수가 없을 때의 상대 위치. 있으면 같은 하위 구조가 `macro_raw` 안에 있다):
 
 ```
 {repo}/

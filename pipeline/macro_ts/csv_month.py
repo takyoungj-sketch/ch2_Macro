@@ -146,12 +146,19 @@ def aggregate_csv(path: Path) -> dict[int, list[float]]:
 
 def iter_source_files(repo: Path) -> Iterable[tuple[Path, str, str]]:
     """(path, mix_type, source) long_term year<=2020, base year>=2021."""
+    import sys
+
+    pipe = Path(__file__).resolve().parents[1]
+    if str(pipe) not in sys.path:
+        sys.path.insert(0, str(pipe))
+    from source_roots import macro_raw_dir
+
+    raw = macro_raw_dir(repo)
     pairs = (
-        ("raw/raw long term", "long_term", 2010, 2020),
-        ("raw/raw base", "base", 2021, 2099),
+        (raw / "raw long term", "long_term", 2010, 2020),
+        (raw / "raw base", "base", 2021, 2099),
     )
-    for rel, source, y0, y1 in pairs:
-        root = repo / rel
+    for root, source, y0, y1 in pairs:
         if not root.is_dir():
             continue
         for folder in sorted(root.iterdir()):

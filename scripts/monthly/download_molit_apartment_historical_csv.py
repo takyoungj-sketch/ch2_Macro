@@ -18,8 +18,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from apartment_historical_csv_status import write_manifest  # noqa: E402
 from molit_csv_download_core import CollectSpec, run_molit_csv_collect  # noqa: E402
+from source_paths import macro_raw_dir  # noqa: E402
 
-DEFAULT_OUTPUT_DIR = REPO_ROOT / "raw" / "아파트_2010_2020"
+
+def default_output_dir() -> Path:
+    return macro_raw_dir(REPO_ROOT) / "아파트_2010_2020"
 
 DEFAULT_SIDO_LIST = [
     "서울특별시", "부산광역시", "대구광역시", "인천광역시", "광주광역시",
@@ -46,7 +49,7 @@ def resolve_years(args: argparse.Namespace) -> list[int]:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Molit 아파트 CSV backfill")
-    p.add_argument("--output-dir", default="", help=f"기본 {DEFAULT_OUTPUT_DIR}")
+    p.add_argument("--output-dir", default="", help="기본: CH2_SOURCE_ROOT/macro_raw/아파트_2010_2020 또는 저장소 raw")
     p.add_argument("--start-year", type=int, default=2010)
     p.add_argument("--end-year", type=int, default=2020)
     p.add_argument("--years", default="")
@@ -68,7 +71,7 @@ def main() -> None:
     download_dir = (
         Path(args.output_dir.strip()).expanduser().resolve()
         if args.output_dir.strip()
-        else DEFAULT_OUTPUT_DIR.resolve()
+        else default_output_dir().resolve()
     )
 
     spec = CollectSpec(

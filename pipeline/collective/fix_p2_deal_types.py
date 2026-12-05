@@ -32,6 +32,7 @@ sys.path.insert(0, str(REPO / "pipeline"))
 sys.path.insert(0, str(REPO / "pipeline" / "collective"))
 sys.path.insert(0, str(REPO / "pipeline" / "collective_commercial"))
 
+from source_roots import macro_raw_dir  # noqa: E402
 from collective.migrate_p2_keys import (  # noqa: E402
     GuardError,
     add_real_apply_args,
@@ -230,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     g = p.add_mutually_exclusive_group()
     g.add_argument("--apply", action="store_true")
     g.add_argument("--rollback", action="store_true")
-    p.add_argument("--raw-root", default=str(REPO / "raw"))
+    p.add_argument("--raw-root", default=None)
     p.add_argument("--logs-dir", default=str(REPO / "logs"))
     p.add_argument("--run-file", action="append", default=[], help="비주거 실행 경로 목록(여러 번). 기본: logs-dir 의 목록 전체")
     p.add_argument("--base-url", default="")
@@ -254,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
                    "commercial": rollback_table(conn, "collective_commercial_transactions") if do_c else None}
         print(json.dumps(out, ensure_ascii=False))
         return 0
-    raw_root = Path(a.raw_root)
+    raw_root = Path(a.raw_root) if a.raw_root else macro_raw_dir(REPO)
     res = {}
     with eng.connect() as conn:
         if do_p:

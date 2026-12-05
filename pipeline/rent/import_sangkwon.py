@@ -33,12 +33,17 @@ from app.rent.sangkwon_agg import (  # noqa: E402
     parse_quarter_header,
 )
 from rent.db_utils import get_rent_engine  # noqa: E402
+from source_roots import rent_dir  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
-DEFAULT_XLSX_DIR = REPO / "임대시장" / "B.상업용"
-DEFAULT_SHP = DEFAULT_XLSX_DIR / "상권구획도(업로드용)" / "상권구획도2024.shp"
+def default_xlsx_dir() -> Path:
+    return rent_dir(REPO) / "B.상업용"
+
+
+def default_shp() -> Path:
+    return default_xlsx_dir() / "상권구획도(업로드용)" / "상권구획도2024.shp"
 MERCATOR_R = 6378137.0
 
 
@@ -326,23 +331,25 @@ def replace_tables(engine, polygons: list[dict[str, Any]], facts: list[dict[str,
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--xlsx", type=Path, default=None)
-    ap.add_argument("--shp", type=Path, default=DEFAULT_SHP)
+    ap.add_argument("--shp", type=Path, default=None)
     args = ap.parse_args()
+    shp = args.shp or default_shp()
+    xlsx_dir = default_xlsx_dir()
     files: list[Path]
     if args.xlsx is not None:
         files = [args.xlsx]
     else:
-        found = list(DEFAULT_XLSX_DIR.glob("*.xlsx"))
+        found = list(xlsx_dir.glob("*.xlsx"))
         if not found:
-            log.error("xlsx not found in %s", DEFAULT_XLSX_DIR)
+            log.error("xlsx not found in %s", xlsx_dir)
             return 1
         files = [max(found, key=lambda p: p.stat().st_mtime)]
-    if not args.shp.exists():
-        log.error("shp not found: %s", args.shp)
+    if not shp.exists():
+        log.error("shp not found: %s", shp)
         return 1
 
-    log.info("polygons %s", args.shp)
-    polygons = load_polygons(args.shp)
+    log.info("polygons %s", shp)
+    polygons = load_polygons(shp)
     log.info("polygons n=%s", len(polygons))
     facts: list[dict[str, Any]] = []
     for xlsx in files:

@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO / "pipeline"))
 from build_stats_v2 import default_as_of_month, parse_as_of_month  # noqa: E402
 from collective.db_utils import get_collective_engine, get_land_engine_for_region_copy  # noqa: E402
 from app.collective.hedonic.constants import DEFAULT_ASSET_TYPE  # noqa: E402
+from source_roots import macro_raw_dir  # noqa: E402
 from app.collective.hedonic.enrichment import (  # noqa: E402
     discover_ald155_dirs,
     fetch_land_p50_for_zones,
@@ -212,13 +213,14 @@ def main() -> None:
     p.add_argument("--as-of", dest="as_of", default=None)
     p.add_argument("--windows", type=int, default=5)
     p.add_argument("--replace", action="store_true")
-    p.add_argument("--raw-root", default=str(REPO / "raw"))
+    p.add_argument("--raw-root", default=None)
     p.add_argument("--pilot-only", action="store_true")
     p.add_argument(
         "--pilot-output",
         default=str(REPO / "pipeline" / "rent" / "_ald155_apartment_pilot.json"),
     )
     args = p.parse_args()
+    raw_root = Path(args.raw_root) if args.raw_root else macro_raw_dir(REPO)
     as_of = parse_as_of_month(args.as_of) if args.as_of else default_as_of_month()
 
     if args.pilot_only:
@@ -226,7 +228,7 @@ def main() -> None:
         land = get_land_engine_for_region_copy()
         run_ald155_pilot(
             coll,
-            Path(args.raw_root),
+            raw_root,
             land_engine=land,
             as_of_month=as_of,
             window_years=args.windows,
@@ -238,7 +240,7 @@ def main() -> None:
         as_of=as_of,
         window_years=args.windows,
         replace=args.replace,
-        raw_root=Path(args.raw_root),
+        raw_root=raw_root,
         run_pilot=True,
         pilot_output=Path(args.pilot_output),
     )

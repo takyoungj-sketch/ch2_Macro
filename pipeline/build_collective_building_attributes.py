@@ -282,7 +282,14 @@ def infer_snapshot_ym(path: Path) -> str:
 
 
 def default_kapt_path() -> Path:
-    matches = sorted(glob.glob(str(REPO / "raw" / "raw addition" / "*_기본정보.xlsx")))
+    import sys
+
+    pipe = Path(__file__).resolve().parent
+    if str(pipe) not in sys.path:
+        sys.path.insert(0, str(pipe))
+    from source_roots import macro_raw_dir
+
+    matches = sorted(glob.glob(str(macro_raw_dir(REPO) / "raw addition" / "*_기본정보.xlsx")))
     if not matches:
         raise FileNotFoundError("K-apt xlsx not found under raw/raw addition/")
     return Path(matches[-1])

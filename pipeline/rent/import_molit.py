@@ -29,12 +29,16 @@ from region_mapping import attach_beopjungri_codes, clean_code_columns  # noqa: 
 from rent.db_utils import get_land_engine_for_region_copy, get_rent_engine  # noqa: E402
 from rent.molit_schemas import ASSET_DIRS, FILE_LABEL, RentAssetType  # noqa: E402
 from rent.parse import read_rent_csv, refine_rent_dataframe  # noqa: E402
+from source_roots import rent_dir  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
 DDL = REPO / "db" / "055_rent_transactions.sql"
-RAW_ROOT = REPO / "임대시장" / "A.주거용"
+
+
+def default_residential_root() -> Path:
+    return rent_dir(REPO) / "A.주거용"
 
 INSERT_COLS = (
     "transaction_hash",
@@ -593,7 +597,7 @@ def print_report(engine) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--root", type=Path, default=RAW_ROOT)
+    p.add_argument("--root", type=Path, default=default_residential_root())
     p.add_argument(
         "--assets",
         default="apartment,rowhouse,officetel,detached",

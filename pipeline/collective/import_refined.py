@@ -34,11 +34,13 @@ from building_keys import (
 )
 from collective.db_utils import get_collective_engine, get_land_engine_for_region_copy
 from refine import InputKind, detect_input_kind, read_source_file, refine_dataframe
+from source_roots import macro_raw_dir
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
 REPO = Path(__file__).resolve().parents[2]
+# 아래 상수는 저장소 상대 경로를 가리키는 옛 이름이다. CLI 기본값은 main()의 _raw_base().
 RAW_BASE = REPO / "raw" / "raw base"
 DEFAULT_APARTMENT_DIR = RAW_BASE / "아파트_2021_2026"
 DEFAULT_OFFICETEL_DIR = RAW_BASE / "오피스텔_2021_2026"
@@ -435,22 +437,27 @@ def resolve_presale_paths(presale_arg: Path) -> list[Path]:
     return [p for p in paths if "_분양입주권_매매_" in p.name]
 
 
+def _raw_base() -> Path:
+    return macro_raw_dir(REPO) / "raw base"
+
+
 def main() -> None:
+    raw_base = _raw_base()
     p = argparse.ArgumentParser()
-    p.add_argument("--apartment-dir", type=Path, default=DEFAULT_APARTMENT_DIR)
-    p.add_argument("--rowhouse", type=Path, default=DEFAULT_ROWHOUSE, help="연립 정제 xlsx 단일 또는 원본 csv 디렉터리")
+    p.add_argument("--apartment-dir", type=Path, default=raw_base / "아파트_2021_2026")
+    p.add_argument("--rowhouse", type=Path, default=raw_base / "연립다세대_2021_2026", help="연립 정제 xlsx 단일 또는 원본 csv 디렉터리")
     p.add_argument("--rowhouse-dir", type=Path, default=None, help="원본/연립다세대/*.csv (--rowhouse 보다 우선)")
     p.add_argument(
         "--officetel",
         type=Path,
-        default=DEFAULT_OFFICETEL,
+        default=raw_base / "오피스텔_2021_2026",
         help="오피스텔 정제 xlsx 단일 파일 또는 원본 csv 디렉터리",
     )
     p.add_argument("--officetel-dir", type=Path, default=None, help="원본/오피스텔/*.csv ( --officetel 보다 우선 )")
     p.add_argument(
         "--presale-dir",
         type=Path,
-        default=DEFAULT_PRESALE_DIR,
+        default=raw_base / "분양입주권_2021_2026",
         help="원본/분양입주권/*.csv 디렉터리",
     )
     p.add_argument("--apartment-only", action="store_true")

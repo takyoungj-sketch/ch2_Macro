@@ -14,8 +14,15 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import date
 from pathlib import Path
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from source_paths import macro_raw_dir  # noqa: E402
 
 
 def _validate_cycle_id(cycle_id: str) -> None:
@@ -76,7 +83,7 @@ def collection_yyyymm_range_from_cycle_id(cycle_id: str) -> tuple[str, str]:
 def monthly_csv_bundle_dirs(repo: Path, cycle_id: str) -> list[Path]:
     """`raw/` 아래 월간 Molit CSV 번들 폴더 후보 (cycle_id 우선, 구 `2607업데이트` fallback)."""
     _validate_cycle_id(cycle_id)
-    raw = repo / "raw"
+    raw = macro_raw_dir(repo)
     yymm = f"{cycle_id[2:4]}{cycle_id[4:6]}"  # 202608 → 2608
     explicit = [
         raw / f"{yymm} 업데이트",
@@ -126,7 +133,7 @@ def resolve_land_csv_raw_dir(repo: Path, cycle_id: str, y_from: str, y_to: str) 
         y_from,
         y_to,
         extra_candidates=[
-            repo / "raw" / "토지" / cycle_id,
-            repo / "raw" / f"토지_{y_from}_{y_to}",
+            macro_raw_dir(repo) / "토지" / cycle_id,
+            macro_raw_dir(repo) / f"토지_{y_from}_{y_to}",
         ],
     )

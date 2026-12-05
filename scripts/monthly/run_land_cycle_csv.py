@@ -41,6 +41,7 @@ from cycle_utils import (  # noqa: E402
     resolve_land_csv_raw_dir,
     stats_as_of_iso_from_cycle_id,
 )
+from source_paths import macro_raw_dir  # noqa: E402
 
 REPO = _SCRIPT_DIR.parents[1]
 PIPELINE = REPO / "pipeline"
@@ -65,7 +66,7 @@ def _default_raw_dir(cycle_id: str, y_from: str, y_to: str) -> Path:
     if found is not None:
         return found
     suffix = f"{y_from}_{y_to}"
-    return REPO / "raw" / f"토지_{suffix}"
+    return macro_raw_dir(REPO) / f"토지_{suffix}"
 
 
 def _annual_year_from_as_of(v2_as: str) -> int:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from source_paths import macro_raw_dir
+
 GUKTO = Path(r"C:\startcoding\GUKTO")
 
 SUBDIR_ALIASES = {
@@ -14,7 +16,7 @@ SUBDIR_ALIASES = {
 
 
 def collective_raw_root(repo: Path, cycle_id: str) -> Path:
-    return repo / "raw" / "집합부동산" / cycle_id
+    return macro_raw_dir(repo) / "집합부동산" / cycle_id
 
 
 def collection_yyyymm_range_from_cycle_id(cycle_id: str) -> tuple[str, str]:

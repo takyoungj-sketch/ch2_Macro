@@ -23,6 +23,7 @@ sys.path.insert(0, str(REPO / "pipeline"))
 
 from collective.db_utils import get_collective_engine, get_land_engine_for_region_copy  # noqa: E402
 from rent.db_utils import get_rent_engine  # noqa: E402
+from source_roots import macro_raw_dir  # noqa: E402
 from app.collective.new_apt.constants import SIDO_DAEJEON  # noqa: E402
 from app.collective.new_apt.dataset import build_complex_year_frame, persist_complex_year, write_report  # noqa: E402
 
@@ -39,7 +40,7 @@ def apply_ddl(engine) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description="신규아파트 단지×연도 마트")
     p.add_argument("--sido-code", default=SIDO_DAEJEON)
-    p.add_argument("--raw-root", default=str(REPO / "raw"))
+    p.add_argument("--raw-root", default=None)
     p.add_argument(
         "--report",
         default=str(REPO / "pipeline" / "rent" / "_new_apt_phase0_daejeon.json"),
@@ -47,6 +48,7 @@ def main() -> None:
     p.add_argument("--replace", action="store_true")
     p.add_argument("--skip-ddl", action="store_true")
     args = p.parse_args()
+    raw_root = Path(args.raw_root) if args.raw_root else macro_raw_dir(REPO)
 
     coll = get_collective_engine()
     land = get_land_engine_for_region_copy()
@@ -60,7 +62,7 @@ def main() -> None:
         apply_ddl(coll)
 
     df, report = build_complex_year_frame(
-        coll, land, rent, sido=args.sido_code, raw_root=Path(args.raw_root)
+        coll, land, rent, sido=args.sido_code, raw_root=raw_root
     )
     write_report(Path(args.report), report)
     log.info("phase0: %s", {k: report[k] for k in ("n_buildings", "n_cells", "n_buildings_abc", "builders_ge_30", "land_join_pct")})

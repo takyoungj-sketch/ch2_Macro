@@ -7,6 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from cycle_utils import last_data_yyyymm_from_cycle_id, _validate_cycle_id
+from source_paths import macro_raw_dir
 
 ASSET_TYPES = ("commercial", "factory", "detached")
 
@@ -43,7 +44,7 @@ def collection_yyyymm_range_from_cycle_id(cycle_id: str) -> tuple[str, str]:
 
 
 def built_raw_root(repo: Path, cycle_id: str) -> Path:
-    return repo / "raw" / "복합부동산" / cycle_id
+    return macro_raw_dir(repo) / "복합부동산" / cycle_id
 
 
 def _pick_xlsx(folder: Path, preferred_names: list[str], label: str) -> Path:

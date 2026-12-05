@@ -19,6 +19,10 @@ from pathlib import Path
 import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_MONTHLY = Path(__file__).resolve().parent
+if str(_MONTHLY) not in sys.path:
+    sys.path.insert(0, str(_MONTHLY))
+from source_paths import macro_raw_dir  # noqa: E402
 RAW_COL_LIMIT = 17
 
 
@@ -53,11 +57,11 @@ def main() -> None:
     if args.source.strip():
         src = Path(args.source.strip()).expanduser().resolve()
     else:
-        src = REPO_ROOT / "raw" / "토지" / args.cycle_id / "토지_매매"
+        src = macro_raw_dir(REPO_ROOT) / "토지" / args.cycle_id / "토지_매매"
     if args.merge_out.strip():
         merge_dir = Path(args.merge_out.strip()).expanduser().resolve()
     else:
-        merge_dir = REPO_ROOT / "raw" / "토지" / args.cycle_id / "토지_매매_통합"
+        merge_dir = macro_raw_dir(REPO_ROOT) / "토지" / args.cycle_id / "토지_매매_통합"
 
     if not src.is_dir():
         print(f"소스 디렉터리가 없습니다: {src}", file=sys.stderr)

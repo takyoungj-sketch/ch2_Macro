@@ -22,10 +22,16 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PIPELINE = REPO_ROOT / "pipeline"
-RAW_DIR = REPO_ROOT / "raw" / "토지_2010_2020"
 PY = sys.executable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from source_paths import macro_raw_dir  # noqa: E402
+
+
+def historical_land_dir() -> Path:
+    return macro_raw_dir(REPO_ROOT) / "토지_2010_2020"
+
+
 from land_historical_csv_status import (  # noqa: E402
     HISTORICAL_YEARS,
     assess_wave,
@@ -156,7 +162,7 @@ def verify_wave2_annual() -> None:
 
 def log_wave3_csv_status() -> list[tuple[str, str]]:
     log = logging.getLogger("wave3")
-    statuses = assess_wave(RAW_DIR, WAVE3)
+    statuses = assess_wave(historical_land_dir(), WAVE3)
     for st in statuses:
         if st.complete:
             log.info("CSV 완료: %s (%s) %d/%d년", st.region, st.sido_code, st.file_count, len(HISTORICAL_YEARS))
@@ -170,7 +176,7 @@ def log_wave3_csv_status() -> list[tuple[str, str]]:
             )
         else:
             log.warning("CSV 없음: %s (%s)", st.region, st.sido_code)
-    ready = ready_sidos(RAW_DIR, WAVE3)
+    ready = ready_sidos(historical_land_dir(), WAVE3)
     log.info("처리 대상(11년 CSV 완비): %d개 시도 %s", len(ready), [sc for sc, _ in ready])
     return ready
 
@@ -180,11 +186,11 @@ def collect_for_regions(regions: list[tuple[str, str]]) -> None:
     if not regions:
         log.warning("collect 생략 — CSV 완비 시도 없음")
         return
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    historical_land_dir().mkdir(parents=True, exist_ok=True)
     files: list[Path] = []
     for _sc, region in regions:
         for year in HISTORICAL_YEARS:
-            p = csv_path(RAW_DIR, region, year)
+            p = csv_path(historical_land_dir(), region, year)
             if p.is_file():
                 files.append(p)
     log.info("collect: %d개 CSV (%d 시도)", len(files), len(regions))

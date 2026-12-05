@@ -24,6 +24,10 @@ from pathlib import Path
 
 # repo 루트 (scripts/monthly/ 기준 두 단계 상위)
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_MONTHLY = Path(__file__).resolve().parent
+if str(_MONTHLY) not in sys.path:
+    sys.path.insert(0, str(_MONTHLY))
+from source_paths import macro_raw_dir  # noqa: E402
 
 MOLIT_XLS_URL = "https://rt.molit.go.kr/pt/xls/xls.do?mobileAt="
 
@@ -157,7 +161,7 @@ def main() -> None:
         download_dir = Path(args.output_dir.strip()).expanduser().resolve()
         download_dir.mkdir(parents=True, exist_ok=True)
     else:
-        base_parent = (REPO_ROOT / "raw" / "토지" / args.cycle_id).resolve()
+        base_parent = (macro_raw_dir(REPO_ROOT) / "토지" / args.cycle_id).resolve()
         download_dir = base_parent / f"{LAND_TYPE_LABEL_KO}_{deal_type_name}"
         download_dir.mkdir(parents=True, exist_ok=True)
 

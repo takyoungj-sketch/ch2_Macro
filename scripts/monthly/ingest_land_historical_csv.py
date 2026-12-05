@@ -16,8 +16,15 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PIPELINE = REPO_ROOT / "pipeline"
-DEFAULT_RAW = REPO_ROOT / "raw" / "토지_2010_2020"
 PY = sys.executable
+_MONTHLY = Path(__file__).resolve().parent
+if str(_MONTHLY) not in sys.path:
+    sys.path.insert(0, str(_MONTHLY))
+from source_paths import macro_raw_dir  # noqa: E402
+
+
+def default_raw_dir() -> Path:
+    return macro_raw_dir(REPO_ROOT) / "토지_2010_2020"
 
 
 def run(cmd: list[str], *, cwd: Path = PIPELINE) -> None:
@@ -27,10 +34,11 @@ def run(cmd: list[str], *, cwd: Path = PIPELINE) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description="토지 historical CSV ingest (collect → clean → annual)")
+    default_raw = default_raw_dir()
     p.add_argument(
         "--directory",
-        default=str(DEFAULT_RAW),
-        help=f"CSV 폴더 (기본 {DEFAULT_RAW})",
+        default=str(default_raw),
+        help=f"CSV 폴더 (기본 {default_raw})",
     )
     p.add_argument(
         "--skip-collect",

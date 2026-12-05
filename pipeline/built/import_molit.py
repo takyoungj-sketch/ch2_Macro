@@ -32,12 +32,18 @@ from built.import_refined import (
 )
 from built.molit_schemas import FILE_LABEL, RAW_BASE_DIRS, BuiltAssetType
 from built.refine_built import read_molit_csv, refine_molit_dataframe
+from source_roots import macro_raw_dir
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
 REPO = Path(__file__).resolve().parents[2]
+# 분석 스크립트가 이 상수를 가져 간다. 월간 기본 경로는 raw_base_dir().
 RAW_BASE = REPO / "raw" / "raw base"
+
+
+def raw_base_dir() -> Path:
+    return macro_raw_dir(REPO) / "raw base"
 DDL_015 = REPO / "db" / "015_built_transactions.sql"
 DDL_028 = REPO / "db" / "028_built_ledger_rebuild.sql"
 DDL_029 = REPO / "db" / "029_built_scope_stats.sql"
@@ -265,7 +271,7 @@ def list_csv_files(
     sido_prefix: str | None = None,
     raw_dir: Path | None = None,
 ) -> list[Path]:
-    folder = (raw_dir or RAW_BASE) / RAW_BASE_DIRS[asset_type]
+    folder = (raw_dir or raw_base_dir()) / RAW_BASE_DIRS[asset_type]
     if not folder.is_dir():
         raise FileNotFoundError(f"raw base folder missing: {folder}")
     paths: list[Path] = []

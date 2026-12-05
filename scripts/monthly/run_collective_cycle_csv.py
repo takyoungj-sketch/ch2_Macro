@@ -33,6 +33,7 @@ from cycle_utils import (  # noqa: E402
     resolve_csv_subdir,
     stats_as_of_iso_from_cycle_id,
 )
+from source_paths import macro_raw_dir  # noqa: E402
 
 REPO = _SCRIPT_DIR.parents[1]
 PIPELINE = REPO / "pipeline"
@@ -65,8 +66,8 @@ def _resolve_folder(name: str, cycle_id: str, y_from: str, y_to: str) -> Path:
         y_from,
         y_to,
         extra_candidates=[
-            REPO / "raw" / "집합부동산" / cycle_id / name,
-            REPO / "raw" / "raw base" / f"{name}_2021_2026",
+            macro_raw_dir(REPO) / "집합부동산" / cycle_id / name,
+            macro_raw_dir(REPO) / "raw base" / f"{name}_2021_2026",
         ],
     )
     if found is None:

@@ -17,6 +17,10 @@ from pathlib import Path
 import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_MONTHLY = Path(__file__).resolve().parent
+if str(_MONTHLY) not in sys.path:
+    sys.path.insert(0, str(_MONTHLY))
+from source_paths import macro_raw_dir  # noqa: E402
 
 # 참고 노트북 원본 매핑
 ZONE_ABBREV = {
@@ -186,11 +190,11 @@ def main() -> None:
     if args.merged_dir.strip():
         indir = Path(args.merged_dir.strip()).expanduser().resolve()
     else:
-        indir = REPO_ROOT / "raw" / "토지" / args.cycle_id / "토지_매매_통합"
+        indir = macro_raw_dir(REPO_ROOT) / "토지" / args.cycle_id / "토지_매매_통합"
     if args.output_dir.strip():
         outdir = Path(args.output_dir.strip()).expanduser().resolve()
     else:
-        outdir = REPO_ROOT / "raw" / "토지" / args.cycle_id / "토지_매매_정제"
+        outdir = macro_raw_dir(REPO_ROOT) / "토지" / args.cycle_id / "토지_매매_정제"
 
     if not indir.is_dir():
         print(f"통합 디렉터리가 없습니다: {indir}", file=sys.stderr)

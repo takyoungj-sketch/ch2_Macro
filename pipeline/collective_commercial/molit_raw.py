@@ -30,7 +30,17 @@ from built.refine_built import (
 CollectiveMolitAsset = Literal["collective_shop", "collective_factory"]
 
 REPO = Path(__file__).resolve().parents[2]
-RAW_BASE = REPO / "raw" / "raw base"
+
+
+def raw_base_dir() -> Path:
+    import sys
+
+    pipe = Path(__file__).resolve().parents[1]
+    if str(pipe) not in sys.path:
+        sys.path.insert(0, str(pipe))
+    from source_roots import macro_raw_dir
+
+    return macro_raw_dir(REPO) / "raw base"
 COLLECTIVE_TYPE = "집합"
 
 
@@ -122,7 +132,7 @@ def _load_from_folder(
     year_from: int,
     year_to: int,
 ) -> pd.DataFrame:
-    folder = RAW_BASE / folder_name
+    folder = raw_base_dir() / folder_name
     paths = _iter_molit_csv(folder, year_from=year_from, year_to=year_to)
     if not paths:
         raise FileNotFoundError(f"MOLIT CSV not found under {folder} ({year_from}~{year_to})")

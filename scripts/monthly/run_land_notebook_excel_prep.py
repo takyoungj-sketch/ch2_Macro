@@ -32,6 +32,10 @@ def main() -> None:
     repo = Path(__file__).resolve().parents[2]
     py = sys.executable
     here = Path(__file__).resolve().parent
+    if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
+    from source_paths import macro_raw_dir
+
     cid = args.cycle_id.strip()
     cmds: list[list[str]] = []
     if not args.skip_merge:
@@ -40,7 +44,7 @@ def main() -> None:
     for cmd in cmds:
         print("실행:", " ".join(cmd), flush=True)
         subprocess.run(cmd, check=True, cwd=str(repo))
-    root = repo / "raw" / "토지" / cid
+    root = macro_raw_dir(repo) / "토지" / cid
     print("완료. 산출:", root / "토지_매매_통합", "→", root / "토지_매매_정제")
 
 
