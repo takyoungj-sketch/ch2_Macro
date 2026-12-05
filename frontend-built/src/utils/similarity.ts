@@ -118,6 +118,7 @@ export function initialSimilarityState(identity = ""): SimilarityState {
 function changed(state: SimilarityState): SimilarityState {
   return {
     ...state,
+    requestSeq: state.requestSeq + 1,
     status: state.result ? "ready" : "idle",
     staleMessage: state.result ? "입력값이 바뀌었습니다 — 다시 계산하세요" : null,
     error: null,
@@ -165,9 +166,17 @@ export function similarityReducer(state: SimilarityState, action: SimilarityActi
         error: null,
         staleMessage: state.listIdentity ? "거래목록이 바뀌었습니다. 다시 계산하세요" : null,
         listIdentity: action.identity,
+        requestSeq: state.requestSeq + 1,
       };
     case "clearResult":
-      return { ...state, result: null, status: "idle", error: null, staleMessage: null };
+      return {
+        ...state,
+        result: null,
+        status: "idle",
+        error: null,
+        staleMessage: null,
+        requestSeq: state.requestSeq + 1,
+      };
     case "reset":
       return initialSimilarityState(action.identity);
     default:
