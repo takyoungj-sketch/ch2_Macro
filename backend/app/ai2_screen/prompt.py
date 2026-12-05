@@ -4,7 +4,99 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from typing import Any
+
+
+_MODEL_CONTEXT_KEYS = ("app", "panel", "purpose", "scope", "facts", "explain")
+_MODEL_SCOPE_KEYS = (
+    "region_label",
+    "region_codes",
+    "asset_type",
+    "filters",
+    "region_level",
+    "region_code_count",
+    "period",
+    "as_of_month",
+    "stats_reference_date",
+)
+_MODEL_FACT_KEYS = (
+    "response_scale",
+    "scatter_tab",
+    "include_partial",
+    "partial_tx_count",
+    "primary",
+    "analysis_scope",
+    "partial_regressions",
+    "correlations",
+    "comparisons",
+)
+_MODEL_EXPLAIN_KEYS = (
+    "spec_id",
+    "spec_version",
+    "title",
+    "summary",
+    "formula",
+    "index_rule",
+    "reference",
+    "floor_groups",
+    "controls",
+    "interpretation",
+    "limitations",
+    "interpretation_hints",
+    "presets",
+)
+_FORBIDDEN_CONTEXT_KEY = re.compile(
+    r"(?i)(?:address|주소|지번|소재지|addr[1-5]|display_address|lot|parcel|road|"
+    r"(^|_)id$|(^|_)hash$|transaction_id|transaction_hash|building_key|"
+    r"buyer|seller|^recovered_)"
+)
+_PARCEL_VALUE = re.compile(
+    r"(?<!\d)(?:산\s*\d+(?:-\d+)?|\d{1,5}(?:-\d{1,5})?\s*번지)(?!\d)"
+)
+_DROP = object()
+
+
+def _sanitize_model_value(value: Any, key: str | None = None) -> Any:
+    if key and _FORBIDDEN_CONTEXT_KEY.search(key):
+        return _DROP
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for child_key, child_value in value.items():
+            sanitized = _sanitize_model_value(child_value, str(child_key))
+            if sanitized is not _DROP:
+                result[str(child_key)] = sanitized
+        return result
+    if isinstance(value, list):
+        return [
+            sanitized
+            for item in value
+            if (sanitized := _sanitize_model_value(item)) is not _DROP
+        ]
+    if isinstance(value, str):
+        return _PARCEL_VALUE.sub("[지번 제거]", value)
+    return value
+
+
+def sanitize_context_for_model(context: dict[str, Any]) -> dict[str, Any]:
+    """모델에 보낼 화면 근거를 허용 키와 비식별 값으로 새로 만든다."""
+    if not isinstance(context, dict):
+        return {}
+    result: dict[str, Any] = {}
+    for key in _MODEL_CONTEXT_KEYS:
+        if key not in context:
+            continue
+        value = context[key]
+        if key == "scope" and isinstance(value, dict):
+            value = {child_key: value[child_key] for child_key in _MODEL_SCOPE_KEYS if child_key in value}
+        elif key == "facts" and isinstance(value, dict):
+            value = {child_key: value[child_key] for child_key in _MODEL_FACT_KEYS if child_key in value}
+        elif key == "explain" and isinstance(value, dict):
+            value = {child_key: value[child_key] for child_key in _MODEL_EXPLAIN_KEYS if child_key in value}
+        sanitized = _sanitize_model_value(value, key)
+        if sanitized is not _DROP:
+            result[key] = sanitized
+    return result
 
 
 SYSTEM_PROMPT = """CH2 Macro의 관리자 전용 분석 보조입니다. 사용자는 감정평가사입니다.
@@ -73,7 +165,8 @@ def build_messages(
     question: str,
     images: list[tuple[str, bytes]],
 ) -> list[dict[str, Any]]:
-    evidence, question_label = build_text_parts(context=context, rows=rows, total_rows=total_rows)
+    safe_context = sanitize_context_for_model(context)
+    evidence, question_label = build_text_parts(context=safe_context, rows=rows, total_rows=total_rows)
     content: list[dict[str, Any]] = [{"type": "text", "text": evidence}]
     for mime, data in images:
         encoded = base64.b64encode(data).decode("ascii")

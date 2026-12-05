@@ -30,16 +30,22 @@ def _parse(raw: str) -> float:
     return float(raw.replace(",", "").rstrip("%"))
 
 
-def verify_answer(answer: str, context: dict[str, Any]) -> Ai2Verification:
+def verify_answer(
+    answer: str,
+    context: dict[str, Any],
+    *,
+    transaction_claims: set[str] | None = None,
+) -> Ai2Verification:
     facts = context.get("facts") if isinstance(context, dict) else {}
     values = _numbers(facts)
     claims = _NUMBER.findall(answer or "")
+    transaction_claims = transaction_claims or set()
     unsupported: list[str] = []
     checked = 0
     for raw in claims:
         value = _parse(raw)
         tolerance = max(1e-6, abs(value) * 1e-5)
-        if any(abs(value - candidate) <= tolerance for candidate in values):
+        if raw in transaction_claims or any(abs(value - candidate) <= tolerance for candidate in values):
             checked += 1
         else:
             unsupported.append(raw)

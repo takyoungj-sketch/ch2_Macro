@@ -48,6 +48,7 @@ _ROW_NUMBER_GROUP = re.compile(r"(?<!\d)(\d{1,5}(?:\s*[·,]\s*\d{1,5})*)\s*번")
 _DATE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
 _AREA = re.compile(r"(?<![\d.])\d[\d,]*(?:\.\d+)?\s*㎡")
 _DIRECT_WON_10K = re.compile(r"(?<![\d.])\d[\d,]*(?:\.\d+)?\s*만원")
+_NUMBER_CLAIM = re.compile(r"(?<![\w.])-?\d+(?:,\d{3})*(?:\.\d+)?%?")
 _EOK = re.compile(
     r"(?<![\d.])(\d[\d,]*(?:\.\d+)?)\s*억"
     r"(?:\s*(\d[\d,]*(?:\.\d+)?)\s*만(?:원)?)?"
@@ -80,6 +81,7 @@ async def ask(
     rows, total_rows, row_lookup = fetch_built_rows_with_lookup(
         db, query_scope=envelope.query_scope, seed_text=seed_text
     )
+    log_sensitive_values = _lookup_sensitive_values(row_lookup)
     messages = build_messages(
         context=context.model_dump(mode="json"),
         rows=rows,
@@ -98,7 +100,7 @@ async def ask(
             request_id=request_id, question=question, answer=None, context=context.model_dump(mode="json"),
             row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
             prompt_tokens=prompt_tokens, completion_tokens=0, cost_krw=0, elapsed_ms=0,
-            verification="failed", error="token_limit",
+            verification="failed", error="token_limit", sensitive_values=log_sensitive_values,
         )
         raise HTTPException(413, "AI2 입력 토큰 상한을 초과했습니다.")
     if current_spend + estimated_cost > _STOP_KRW:
@@ -106,7 +108,7 @@ async def ask(
             request_id=request_id, question=question, answer=None, context=context.model_dump(mode="json"),
             row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
             prompt_tokens=prompt_tokens, completion_tokens=0, cost_krw=0, elapsed_ms=0,
-            verification="failed", error="budget_stop",
+            verification="failed", error="budget_stop", sensitive_values=log_sensitive_values,
         )
         raise HTTPException(429, "AI2 월 비용 한도에 도달했습니다.")
     if not (settings.openai_api_key or "").strip():
@@ -114,14 +116,20 @@ async def ask(
             request_id=request_id, question=question, answer=None, context=context.model_dump(mode="json"),
             row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
             prompt_tokens=prompt_tokens, completion_tokens=0, cost_krw=0, elapsed_ms=0,
-            verification="failed", error="model_not_configured",
+            verification="failed", error="model_not_configured", sensitive_values=log_sensitive_values,
         )
         raise HTTPException(503, "AI2 모델이 설정되지 않았습니다.")
 
     result = call(api_key=settings.openai_api_key.strip(), messages=messages, max_output_tokens=_MAX_OUTPUT_TOKENS)
     cost = usage_cost_krw(result.usage)
     answer = result.text or ""
-    verification = verify_answer(answer, context.model_dump(mode="json"))
+    verification = verify_answer(
+        answer,
+        context.model_dump(mode="json"),
+        transaction_claims=_answer_transaction_claims(answer, row_lookup),
+    )
+    answer_row_lookup = _answer_row_lookup(answer, row_lookup)
+    verification.transaction_matches = _answer_transaction_matches(answer, row_lookup)
     screen_count, fit_count = _screen_counts(context)
     if screen_count >= 0 and total_rows != screen_count:
         verification.items.append(
@@ -146,6 +154,7 @@ async def ask(
         row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
         prompt_tokens=result.usage.prompt_tokens, completion_tokens=result.usage.completion_tokens,
         cost_krw=cost, elapsed_ms=result.elapsed_ms, verification=verification.status, error=result.error,
+        sensitive_values=log_sensitive_values,
     )
     if result.error:
         raise HTTPException(502, "AI2 모델 호출에 실패했습니다.")
@@ -166,7 +175,7 @@ async def ask(
             elapsed_ms=result.elapsed_ms,
             budget_warning=budget_warning,
         ),
-        row_lookup=_answer_row_lookup(answer, row_lookup),
+        row_lookup=answer_row_lookup,
     )
 
 
@@ -271,7 +280,17 @@ def _scope_mismatches(context, query_scope: dict) -> list[str]:
     return mismatches
 
 
-def _answer_row_lookup(answer: str, lookup: dict[int, dict]) -> dict[str, Ai2RowLookup]:
+def _lookup_sensitive_values(lookup: dict[int, dict]) -> tuple[str, ...]:
+    values: set[str] = set()
+    for row in lookup.values():
+        for key in ("region", "lot_number"):
+            value = row.get(key)
+            if value not in (None, ""):
+                values.add(str(value))
+    return tuple(sorted(values))
+
+
+def _answer_row_numbers(answer: str) -> set[int]:
     numbers: set[int] = set()
     for match in _ROW_NUMBER_GROUP.finditer(answer or ""):
         for value in re.split(r"\s*[·,]\s*", match.group(1)):
@@ -279,7 +298,11 @@ def _answer_row_lookup(answer: str, lookup: dict[int, dict]) -> dict[str, Ai2Row
                 numbers.add(int(value))
             except ValueError:
                 continue
-    matched = set(numbers)
+    return numbers
+
+
+def _answer_value_rows(answer: str, lookup: dict[int, dict]) -> set[int]:
+    matched: set[int] = set()
     for clause in re.split(r"\r?\n|(?<=[.!?])\s+", answer or ""):
         dates = _DATE.findall(clause)
         if not dates:
@@ -296,6 +319,50 @@ def _answer_row_lookup(answer: str, lookup: dict[int, dict]) -> dict[str, Ai2Row
                 _close_number(row.get("gross_area"), area, absolute=0.01) for area in areas
             ):
                 matched.add(row_no)
+    return matched
+
+
+def _answer_transaction_matches(answer: str, lookup: dict[int, dict]) -> int:
+    return len(_answer_value_rows(answer, lookup))
+
+
+def _answer_transaction_claims(answer: str, lookup: dict[int, dict]) -> set[str]:
+    claims: set[str] = set()
+    value_rows = _answer_value_rows(answer, lookup)
+    if not value_rows:
+        return claims
+    for clause in re.split(r"\r?\n|(?<=[.!?])\s+", answer or ""):
+        dates = _DATE.findall(clause)
+        if not dates:
+            continue
+        amounts = _amounts_in_10k(clause)
+        areas = _areas_in_sqm(clause)
+        for row_no in value_rows:
+            row = lookup[row_no]
+            row_date = str(row.get("contract_date") or "")[:10]
+            if row_date not in dates:
+                continue
+            amount_matches = any(_close_number(row.get("price"), amount) for amount in amounts)
+            area_matches = any(_close_number(row.get("gross_area"), area, absolute=0.01) for area in areas)
+            if not (amount_matches or area_matches):
+                continue
+            claims.update(_NUMBER_CLAIM.findall(row_date))
+            if amount_matches:
+                for token in _DIRECT_WON_10K.findall(clause):
+                    claims.update(_NUMBER_CLAIM.findall(token))
+                for eok, man in _EOK.findall(clause):
+                    claims.update(_NUMBER_CLAIM.findall(eok))
+                    if man:
+                        claims.update(_NUMBER_CLAIM.findall(man))
+            if area_matches:
+                for token in _AREA.findall(clause):
+                    claims.update(_NUMBER_CLAIM.findall(token))
+    return claims
+
+
+def _answer_row_lookup(answer: str, lookup: dict[int, dict]) -> dict[str, Ai2RowLookup]:
+    matched = _answer_row_numbers(answer)
+    matched.update(_answer_value_rows(answer, lookup))
     return {
         str(row_no): Ai2RowLookup.model_validate(lookup[row_no])
         for row_no in sorted(matched)

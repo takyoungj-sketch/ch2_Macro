@@ -11,6 +11,7 @@ type Ai2Response = {
   verification?: {
     status?: string;
     checked_numbers?: number;
+    transaction_matches?: number;
     unsupported_numbers?: string[];
     items?: Array<{ message?: string; status?: string }>;
   };
@@ -215,7 +216,9 @@ export default function Ai2ScreenButton({
                 [근거 상태] 거래 행 {answer.evidence?.transactions?.sent ?? 0}/{answer.evidence?.transactions?.total ?? 0}건 · 화면 조회{" "}
                 {answer.evidence?.transactions?.screen_query ?? "확인 불가"}건 · 적합{" "}
                 {answer.evidence?.transactions?.fit ?? "확인 불가"}건 · 이미지{" "}
-                {answer.evidence?.images?.count ?? 0}장 · 검증 {answer.verification?.status ?? "unknown"}
+                {answer.evidence?.images?.count ?? 0}장 · 근거 일치 {answer.verification?.checked_numbers ?? 0}개 · 거래 행 일치{" "}
+                {answer.verification?.transaction_matches ?? 0}건 · 근거 밖 {answer.verification?.unsupported_numbers?.length ?? 0}개 · 검증{" "}
+                {answer.verification?.status ?? "unknown"}
               </p>
               <p className="text-xs text-slate-400">
                 {answer.usage?.prompt_tokens ?? 0} tokens · {answer.usage?.estimated_krw ?? 0}원 ·{" "}

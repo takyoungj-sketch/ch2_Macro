@@ -47,6 +47,7 @@ class Ai2VerificationItem(BaseModel):
 class Ai2Verification(BaseModel):
     status: Literal["pass", "warning", "unsupported"]
     checked_numbers: int = 0
+    transaction_matches: int = 0
     unsupported_numbers: list[str] = Field(default_factory=list)
     items: list[Ai2VerificationItem] = Field(default_factory=list)
 

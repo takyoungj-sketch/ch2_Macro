@@ -2,9 +2,15 @@
 
 from decimal import Decimal
 
-from app.ai2_screen.prompt import SYSTEM_PROMPT, build_messages
+from app.ai2_screen.log import redact
+from app.ai2_screen.prompt import SYSTEM_PROMPT, build_messages, sanitize_context_for_model
 from app.ai2_screen.rows import _finite, _sample, sanitize_row
-from app.ai2_screen.router import _answer_row_lookup, _scope_mismatches
+from app.ai2_screen.router import (
+    _answer_row_lookup,
+    _answer_transaction_claims,
+    _answer_transaction_matches,
+    _scope_mismatches,
+)
 from app.ai2_screen.verify import verify_answer
 
 
@@ -118,6 +124,46 @@ def test_prompt_order_is_screen_rows_images_question():
     assert content[2]["text"] == "사용자 질문:\n질문"
 
 
+def test_model_context_sanitizer_removes_forbidden_fields_recursively():
+    context = {
+        "app": "built",
+        "panel": "RegressionCard",
+        "facts": {
+            "primary": {"r_squared": 0.2},
+            "display_address": "SECRET-ADDRESS",
+            "nested": {"transaction_id": "SECRET-ID", "safe_number": 123},
+            "unknown": "drop this",
+        },
+        "unexpected": "drop this too",
+    }
+    sanitized = sanitize_context_for_model(context)
+    serialized = str(sanitized)
+    assert "SECRET-ADDRESS" not in serialized
+    assert "SECRET-ID" not in serialized
+    assert "unknown" not in serialized
+    assert "unexpected" not in serialized
+    assert sanitized["facts"]["primary"]["r_squared"] == 0.2
+    messages = build_messages(
+        context=context,
+        rows=[],
+        total_rows=0,
+        question="질문",
+        images=[],
+    )
+    assert "SECRET-ADDRESS" not in str(messages)
+    assert "SECRET-ID" not in str(messages)
+
+
+def test_log_redaction_keeps_ordinary_text_but_removes_sensitive_assignments_and_lookup_values():
+    raw = "거래 323번, 금액 320,000만원, transaction_id=SECRET-ID, 12-3번지"
+    redacted = redact(raw, ("청주시 읍면동 12-3", "12-3"))
+    assert "323번" in redacted
+    assert "320,000만원" in redacted
+    assert "SECRET-ID" not in redacted
+    assert "12-3번지" not in redacted
+    assert "청주시 읍면동 12-3" not in redact("청주시 읍면동 12-3", ("청주시 읍면동 12-3",))
+
+
 def test_r_squared_label_mismatch_is_warning_without_rewriting():
     verification = verify_answer(
         "조정 R²는 0.24833996입니다.",
@@ -134,6 +180,24 @@ def test_adjusted_r_squared_spacing_is_not_misclassified():
     )
     assert verification.status == "pass"
     assert not any(item.kind == "r_squared_label" for item in verification.items)
+
+
+def test_transaction_match_count_uses_date_and_amount_or_area_rows():
+    answer = "2021-12-03 320,000만원(99.15㎡), 2023-05-29 26억 5,000만원을 확인합니다."
+    lookup = {
+        12: {"contract_date": "2021-12-03", "price": 320000, "gross_area": 99.15},
+        14: {"contract_date": "2023-05-29", "price": 265000, "gross_area": 2260.65},
+        15: {"contract_date": "2023-05-29", "price": 100, "gross_area": 100},
+    }
+    assert _answer_transaction_matches(answer, lookup) == 2
+    assert set(_answer_row_lookup(answer, lookup)) == {"12", "14"}
+    verification = verify_answer(
+        answer,
+        {"facts": {}},
+        transaction_claims=_answer_transaction_claims(answer, lookup),
+    )
+    assert "2021" not in verification.unsupported_numbers
+    assert "320,000" not in verification.unsupported_numbers
 
 
 def _route_app():
