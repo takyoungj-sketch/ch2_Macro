@@ -51,6 +51,7 @@ from app.built.schemas import (
 )
 
 from app.built.time_scope import apply_contract_date_window, parse_as_of_month
+from app.built.regression.signature import BUILT_REGRESSION_SIGNATURE_COLUMNS
 
 if TYPE_CHECKING:
     from app.built.regression.price_index import YearIndex
@@ -2060,7 +2061,7 @@ def _fit_ols(
                     method="rolling_year", reason=validation.get("search", {}).get("reason"), validation=validation.get("search")),
                 dict(key="mape", role="independent_confirmation", scale="price", value=confirm_cv_mape,
                     method="last_year", reason=validation.get("confirm", {}).get("reason") or confirm_cv_note or "마지막 연도 확인을 제공하지 않습니다.", validation=validation.get("confirm")),
-            ]),
+            ], signature_columns=BUILT_REGRESSION_SIGNATURE_COLUMNS),
         admin_level=level,
         scope_label=scope_label,
         n=n,
@@ -2737,7 +2738,8 @@ def predict_regression(conn, req: RegressionPredictRequest) -> RegressionPredict
         context = build_analysis_context(request={}, rows=df.loc[y.index],
             coefficients=[dict(name=str(name), estimate=float(value)) for name, value in model.params.items()],
             observation_unit="transaction", target="price", target_unit="만원",
-            response_scale=scale, fit_n=int(model.nobs))
+            response_scale=scale, fit_n=int(model.nobs),
+            signature_columns=BUILT_REGRESSION_SIGNATURE_COLUMNS)
         if refit is not None:
             require_model_signature(refit.model_signature, context.model_signature)
         require_model_signature(req.expected_model_signature, context.model_signature)

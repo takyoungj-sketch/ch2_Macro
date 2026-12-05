@@ -3,6 +3,7 @@ import pandas as pd
 
 from app.regression_contracts import build_analysis_context, observation_signature, signature
 from app.regression_contracts import grouped_sample_details
+from app.built.regression.signature import BUILT_REGRESSION_SIGNATURE_COLUMNS
 
 
 def test_group_details_count_actual_fit_and_never_fill_missing_or_time_varying_attributes():
@@ -66,3 +67,37 @@ def test_model_identity_does_not_change_with_input_or_display_only_fields():
         coefficients=[dict(name="gross_area", coef=1., label="설명 변경")])
     assert fit.model_signature == pred.model_signature
     assert "inputs" not in pred.conditions
+
+
+def test_built_signature_uses_fixed_columns_and_ignores_diagnostic_columns():
+    base = pd.DataFrame({
+        "transaction_id": [1, 2],
+        "price": [10.0, 20.0],
+        "gross_area": [100.0, 200.0],
+        "contract_year": [2020, 2021],
+        "contract_month": [1, 12],
+        "contract_date": ["2020-01-01", "2021-12-01"],
+        "deal_type": ["일반", "일반"],
+    })
+    with_different_diagnostics = base.assign(
+        contract_month=[6, 7],
+        contract_date=["2020-06-01", "2021-07-01"],
+        deal_type=["직거래", "일반"],
+    )
+    kwargs = dict(
+        request={},
+        coefficients=[{"name": "gross_area", "estimate": 1.0}],
+        observation_unit="transaction",
+        target="price",
+        target_unit="만원",
+        response_scale="log",
+        fit_n=2,
+        signature_columns=BUILT_REGRESSION_SIGNATURE_COLUMNS,
+    )
+    first = build_analysis_context(rows=base, **kwargs)
+    second = build_analysis_context(rows=with_different_diagnostics, **kwargs)
+    assert first.data_signature == second.data_signature
+    assert first.model_signature == second.model_signature
+    assert "contract_month" not in BUILT_REGRESSION_SIGNATURE_COLUMNS
+    assert "contract_date" not in BUILT_REGRESSION_SIGNATURE_COLUMNS
+    assert "deal_type" not in BUILT_REGRESSION_SIGNATURE_COLUMNS
