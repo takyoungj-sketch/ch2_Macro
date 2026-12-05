@@ -45,6 +45,13 @@ _MAX_OUTPUT_TOKENS = 2_000
 _WARNING_KRW = 5_000.0
 _STOP_KRW = 10_000.0
 _ROW_NUMBER_GROUP = re.compile(r"(?<!\d)(\d{1,5}(?:\s*[·,]\s*\d{1,5})*)\s*번")
+_DATE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
+_AREA = re.compile(r"(?<![\d.])\d[\d,]*(?:\.\d+)?\s*㎡")
+_DIRECT_WON_10K = re.compile(r"(?<![\d.])\d[\d,]*(?:\.\d+)?\s*만원")
+_EOK = re.compile(
+    r"(?<![\d.])(\d[\d,]*(?:\.\d+)?)\s*억"
+    r"(?:\s*(\d[\d,]*(?:\.\d+)?)\s*만(?:원)?)?"
+)
 
 
 @router.get("/status", response_model=Ai2Status)
@@ -272,9 +279,58 @@ def _answer_row_lookup(answer: str, lookup: dict[int, dict]) -> dict[str, Ai2Row
                 numbers.add(int(value))
             except ValueError:
                 continue
+    matched = set(numbers)
+    for clause in re.split(r"\r?\n|(?<=[.!?])\s+", answer or ""):
+        dates = _DATE.findall(clause)
+        if not dates:
+            continue
+        amounts = _amounts_in_10k(clause)
+        areas = _areas_in_sqm(clause)
+        if not amounts and not areas:
+            continue
+        for row_no, row in lookup.items():
+            row_date = str(row.get("contract_date") or "")[:10]
+            if row_date not in dates:
+                continue
+            if any(_close_number(row.get("price"), amount) for amount in amounts) or any(
+                _close_number(row.get("gross_area"), area, absolute=0.01) for area in areas
+            ):
+                matched.add(row_no)
     return {
         str(row_no): Ai2RowLookup.model_validate(lookup[row_no])
-        for row_no in sorted(numbers)
+        for row_no in sorted(matched)
         if row_no in lookup
     }
+
+
+def _number(text: str) -> float | None:
+    try:
+        return float(text.replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _amounts_in_10k(value: str) -> list[float]:
+    amounts = [parsed for token in _DIRECT_WON_10K.findall(value) if (parsed := _number(token.split("만원")[0].strip())) is not None]
+    for eok, man in _EOK.findall(value):
+        eok_value = _number(eok)
+        man_value = _number(man) if man else 0.0
+        if eok_value is not None:
+            amounts.append(eok_value * 10_000 + man_value)
+    return amounts
+
+
+def _areas_in_sqm(value: str) -> list[float]:
+    result: list[float] = []
+    for token in _AREA.findall(value):
+        parsed = _number(token.split("㎡")[0].strip())
+        if parsed is not None:
+            result.append(parsed)
+    return result
+
+
+def _close_number(value: object, target: float, *, absolute: float = 0.5) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    return abs(float(value) - target) <= max(absolute, abs(float(value)) * 1e-6)
 

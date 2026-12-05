@@ -24,6 +24,7 @@ type Ai2Response = {
     transaction_type?: string | null;
     region?: string | null;
     lot_number?: string | null;
+    partial_ownership?: string | null;
   }>;
 };
 
@@ -236,6 +237,7 @@ export default function Ai2ScreenButton({
                           <th className="pr-2">대지면적</th>
                           <th className="pr-2">용도</th>
                           <th className="pr-2">거래유형</th>
+                          <th className="pr-2">지분</th>
                           <th>소재지</th>
                         </tr>
                       </thead>
@@ -249,6 +251,7 @@ export default function Ai2ScreenButton({
                             <td className="pr-2">{row.land_area ?? "—"}</td>
                             <td className="pr-2">{row.building_use ?? "—"}</td>
                             <td className="pr-2">{row.transaction_type ?? "—"}</td>
+                            <td className="pr-2">{row.partial_ownership ?? "—"}</td>
                             <td>{[row.region, row.lot_number].filter(Boolean).join(" ") || "—"}</td>
                           </tr>
                         ))}

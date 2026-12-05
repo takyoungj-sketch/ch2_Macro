@@ -34,6 +34,7 @@ class Ai2RowLookup(BaseModel):
     transaction_type: str | None = None
     region: str | None = None
     lot_number: str | None = None
+    partial_ownership: str | None = None
 
 
 class Ai2VerificationItem(BaseModel):

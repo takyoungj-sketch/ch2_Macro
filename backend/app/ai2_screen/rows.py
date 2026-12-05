@@ -83,7 +83,7 @@ def sanitize_row(row: dict[str, Any], row_no: int) -> dict[str, Any]:
         "unit_price": None,
         "unit_price_unit": "만원/㎡",
         "transaction_type": data.get("deal_type"),
-        "partial_ownership": bool(data.get("is_partial_ownership")),
+        "partial_ownership": "예" if bool(data.get("is_partial_ownership")) else "아니오",
         "features": {
             key: value
             for key, value in {
@@ -140,6 +140,7 @@ def _row_lookup(row: dict[str, Any]) -> dict[str, Any]:
         "transaction_type": row.get("deal_type"),
         "region": region or None,
         "lot_number": str(row.get("lot_number")).strip() if row.get("lot_number") not in (None, "") else None,
+        "partial_ownership": "예" if bool(row.get("is_partial_ownership")) else "아니오",
     }
 
 

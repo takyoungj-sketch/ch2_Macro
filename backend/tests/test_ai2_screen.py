@@ -33,6 +33,7 @@ def test_transaction_sanitizer_removes_identifiers_and_assigns_row_number():
     serialized = str(row)
     assert row["row_no"] == 7
     assert row["unit_price"] == 20.0
+    assert row["partial_ownership"] == "아니오"
     assert all(value not in serialized for value in ("99", "삭제 대상", "secret", "private"))
 
 
@@ -77,6 +78,21 @@ def test_row_lookup_only_returns_answer_numbers_and_keeps_lot_out_of_prompt_rows
     assert set(lookup) == {"323", "325", "999"}
     assert lookup["323"].lot_number == "12-3"
     assert "lot_number" not in str(sanitize_row({"lot_number": "12-3", "price": 1}, 323))
+
+
+def test_row_lookup_matches_date_amount_area_and_eok_without_false_matches():
+    lookup = _answer_row_lookup(
+        "2021-12-03, 320,000만원(99.15㎡)과 "
+        "2023-05-29 26억 5,000만원(2,260.65㎡)을 확인하세요. "
+        "2024-01-01 999만원은 찾지 못합니다.",
+        {
+            12: {"contract_date": "2021-12-03", "price": 320000, "gross_area": 99.15},
+            13: {"contract_date": "2021-12-03", "price": 320001, "gross_area": 99.99},
+            14: {"contract_date": "2023-05-29", "price": 265000, "gross_area": 2260.65},
+            15: {"contract_date": "2023-05-29", "price": 265001, "gross_area": 100},
+        },
+    )
+    assert set(lookup) == {"12", "14"}
 
 
 def test_sample_is_fixed_and_capped():
