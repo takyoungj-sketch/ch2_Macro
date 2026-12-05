@@ -10,6 +10,7 @@
 - 기준 `bb823993` 이후 main에는 이미 Cursor 검수 결과 문서가 있었다.
 - 반영 방식: `origin/main`을 기준으로 fix1을 반영한 뒤 지시대로 fetch → rebase → push
 - 반영 커밋: `892e921bedfb1aad784691cadd1d314fc04e003f`
+- 최종 Macro `origin/main`: `1bbbd81189ac370071de531df6e6fbf3fcc13a15`
 
 브랜치 끝이 지시서의 `495f9eca`와 일치했고, 충돌은 없었다. 로컬 검수 서버는 끄지 않았다.
 
@@ -40,6 +41,8 @@ tests/test_ai_allowances.py
 ```
 
 합계는 62 insertions, 28 deletions이다. `bb823993..892e921b` 누적 범위에는 이미 main에 있던 `tasks/LOCAL-REVIEW/fix1_REVIEW.md`도 포함된다.
+
+최종 main 기준 `git diff --stat bb823993..1bbbd811` 누적 결과는 7개 파일, 234 insertions, 28 deletions이며, 여기에는 검수·병합 RESULT 문서가 포함된다.
 
 ## push·배포
 
