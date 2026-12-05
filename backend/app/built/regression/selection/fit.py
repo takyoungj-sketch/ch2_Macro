@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 
 import numpy as np
 import pandas as pd
@@ -18,6 +19,8 @@ from app.built.regression.price_index import TimeAdjuster, deflate_prices
 from app.built.regression.selection.blocks import BlockId, spec_from_blocks
 from app.built.schemas import JointFTest, RegressionVariableSpec, ResponseScale
 from app.regression_error_distribution import error_distribution
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -423,7 +426,11 @@ def _rolling_time_cv_mape(
         if not failures:
             try:
                 distribution = error_distribution(cv_actuals, cv_preds)
-            except (TypeError, ValueError):
+            except Exception as exc:  # noqa: BLE001 — 진단 실패는 CV 결과를 무효화하지 않는다
+                _LOGGER.warning(
+                    "regression CV diagnostic failed at error_distribution: %s",
+                    type(exc).__name__,
+                )
                 distribution = None
         errors = np.asarray(fold_errors, dtype=float)
         return CvPhase(
