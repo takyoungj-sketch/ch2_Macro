@@ -221,6 +221,10 @@ def needs_macro(
 
 def caller_access(request: Request) -> str:
     """anonymous | login | macro | absent | db_error. 토큰이 없는데 DB가 없으면 anonymous."""
+    from app.local_dev_access import local_dev_access_enabled
+
+    if local_dev_access_enabled(request):
+        return "macro"
     factory = get_platform_session_factory()
     token = request.cookies.get(COOKIE_NAME)
     if not token:

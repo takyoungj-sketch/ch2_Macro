@@ -57,6 +57,15 @@ def is_admin(request: Request) -> bool:
     cached = getattr(state, _STATE_KEY, None) if state is not None else None
     if cached is not None:
         return bool(cached)
+    from app.local_dev_access import local_dev_access_enabled
+
+    if local_dev_access_enabled(request):
+        if state is not None:
+            try:
+                setattr(state, _STATE_KEY, True)
+            except Exception:  # noqa: BLE001
+                pass
+        return True
     from app.admin_auth import _token_ok, caller_role
 
     try:

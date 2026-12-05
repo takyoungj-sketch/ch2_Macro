@@ -700,14 +700,21 @@ def logout(response: Response):
 
 
 @router.get("/status")
-def auth_status(user: Annotated[CurrentUser | None, Depends(get_optional_user)]):
+def auth_status(request: Request, user: Annotated[CurrentUser | None, Depends(get_optional_user)]):
+    from app.local_dev_access import local_dev_access_enabled
+
     providers = _oauth_providers()
     if user is None:
-        return {"logged_in": False, "providers": providers}
+        return {
+            "logged_in": False,
+            "local_dev_access": local_dev_access_enabled(request),
+            "providers": providers,
+        }
     return {
         "logged_in": True,
         "id": user.id,
         "nickname": user.nickname,
         "role": user.role,
+        "local_dev_access": local_dev_access_enabled(request),
         "providers": providers,
     }

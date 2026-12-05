@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     api_token: str = ""
     #: 명시적인 로컬 개발 접근. 운영 기본값은 비활성입니다.
     local_dev_access: bool = Field(default=False, validation_alias="CH2_LOCAL_DEV_ACCESS")
+    #: 로컬 개발 접근은 deploy 환경도 명시적으로 local이어야만 유효하다.
+    deploy_env: str = Field(default="production", validation_alias="CH2_DEPLOY_ENV")
     #: D-085 관리자 전용 기능 스위치(public|admin|off). 비우면 feature_gates 기본값(admin).
     #: backend/.env 로도 줄 수 있다(운영 서비스는 pydantic 이 .env 를 읽는다). 프로세스 환경변수가 우선.
     feature_rent_regression: str = Field(default="", validation_alias="FEATURE_RENT_REGRESSION")

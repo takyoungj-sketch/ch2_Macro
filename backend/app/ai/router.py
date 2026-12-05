@@ -88,6 +88,11 @@ def _run_with_allowance(body, request, response, handler):
     from app.config import settings
     from app.ai import allowances as quota
     from fastapi import HTTPException
+    from app.local_dev_access import local_dev_access_enabled
+
+    if local_dev_access_enabled(request):
+        with session_owner(_owner(request, response)):
+            return handler(body)
     if not settings.ai_subscription_quota_enabled:
         with session_owner(_owner(request, response)):
             return handler(body)
@@ -137,6 +142,10 @@ def _run_with_allowance(body, request, response, handler):
 def ai_allowance(request: Request):
     from app.config import settings
     from app.ai import allowances as quota
+    from app.local_dev_access import local_dev_access_enabled
+
+    if local_dev_access_enabled(request):
+        return {"mode": "staff", "items": []}
     if not settings.ai_subscription_quota_enabled:
         return {"mode": "legacy", "items": []}
     user = quota.request_user(request)

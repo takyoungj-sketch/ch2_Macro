@@ -63,6 +63,8 @@ async def _lifespan(app: FastAPI):
         _LOG.info("API_TOKEN 보호 활성: 비-/health 요청은 X-Api-Token 헤더 필요")
     else:
         _LOG.info("API_TOKEN 미설정 — 인증 미들웨어 비활성 (개발/로컬 모드)")
+    if settings.local_dev_access and settings.deploy_env.strip().lower() == "local":
+        _LOG.warning("CH2_LOCAL_DEV_ACCESS 활성 — loopback 로컬 요청을 관리자 검수용으로 허용")
     yield
     from app.api_param_warn import AGGREGATOR
 
@@ -228,6 +230,16 @@ if (settings.platform_database_url or "").strip():
     app.include_router(platform_ops_router, prefix="/api")
     app.include_router(platform_fieldnote_ai_router, prefix="/api/platform")
     _LOG.info("CH2 Platform API 활성: /api/auth/*, /api/board/*, /api/billing/*, /api/ops/*")
+else:
+    from app.local_dev_access import local_dev_access_enabled
+
+    @app.get("/api/auth/status", tags=["platform-auth"])
+    def local_auth_status(request: Request):
+        return {
+            "logged_in": False,
+            "local_dev_access": local_dev_access_enabled(request),
+            "providers": {},
+        }
 
 
 # 폐기 일정 헤더 — RFC 8594 Sunset. V1 통계 경로(/free/stats/*)에만 적용.

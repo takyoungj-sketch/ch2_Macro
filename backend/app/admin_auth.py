@@ -58,6 +58,10 @@ def caller_role(request: Request) -> str | None:
 
 def admin_access_status(request: Request) -> int | None:
     """None 이면 허용. 401(비로그인) 또는 403(관리자 아님)."""
+    from app.local_dev_access import local_dev_access_enabled
+
+    if local_dev_access_enabled(request):
+        return None
     if _token_ok(request):
         return None
     role = caller_role(request)
