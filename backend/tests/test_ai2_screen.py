@@ -1,11 +1,13 @@
 """AI2 화면 근거·표본·검증의 회귀 시험."""
 
 from decimal import Decimal
+import json
 
 import pytest
 
 from app.ai2_screen.claims import claims_in
 
+from app.ai2_screen.evidence import with_built_labels
 from app.ai2_screen.log import redact
 from app.ai2_screen.prompt import SYSTEM_PROMPT, build_messages, sanitize_context_for_model
 from app.ai2_screen.rows import _finite, _sample, sanitize_row
@@ -347,3 +349,67 @@ def test_non_admin_ask_does_not_call_model(monkeypatch):
     assert response.status_code == 401
     assert calls == []
 
+
+@pytest.mark.parametrize(("scale", "target", "area"), [
+    ("linear", "원값(만원)", "원값(㎡)"),
+    ("log", "자연로그(만원 원값)", "원값(㎡)"),
+    ("loglog", "자연로그(만원 원값)", "자연로그(㎡ 원값)"),
+])
+def test_model_evidence_reports_transforms_for_displayed_regression(scale, target, area):
+    context = {"facts": {"primary": {"coefficients": [
+        {"name": "const"}, {"name": "gross_area"}, {"name": "assessed_land_price"}, {"name": "zone_sample"},
+    ]}}}
+    enriched = with_built_labels(context, {"regression": {"response_scale": scale}})
+    messages = build_messages(context=enriched, rows=[sanitize_row({}, 1)], total_rows=1, question="질문", images=[])
+    text = messages[1]["content"][0]["text"]
+    facts = json.loads(text.splitlines()[1])["facts"]
+    assert facts["regression_transforms"] == {
+        "종속변수 거래금액": target,
+        "연면적": area,
+        "개별공시지가": "자연로그(원/㎡ 원값)",
+        "용도지역": "기준 범주 대비 더미",
+    }
+    assert "대지면적" not in facts["regression_transforms"]
+    assert "assessed_land_price(원/㎡)" in text
+
+
+def test_missing_or_unfitted_model_does_not_invent_transforms():
+    context = {"facts": {"primary": {"coefficients": []}}}
+    enriched = with_built_labels(context, {"regression": {"response_scale": "loglog"}})
+    assert "regression_transforms" not in enriched["facts"]
+
+
+def test_list_markers_are_ignored_and_original_answer_offsets_are_retained():
+    answer = "📊 분석\n1. 금액 356,364만원\n2) 3.5 확인\n**3. 근거 없는 값** 991"
+    verification, _ = verify_answer(answer, {"facts": {"coefficient": 3.5}}, rows={40: {"price": 356364}})
+    assert verification.unsupported_numbers == ["991"]
+    assert len(verification.number_spans) == 3
+    assert verification.number_spans[0].start == answer.index("356,364") + 1
+
+
+def test_row_and_quantity_ranges_match_only_supported_endpoints():
+    rows = {
+        3: {"gross_area": 60.1, "price": 30000, "contract_date": "2021-05-01"},
+        7: {"gross_area": 70.1, "price": 40000, "contract_date": "2026-04-01"},
+    }
+    verification, matched = verify_answer("3번부터 7번까지 면적 60~70㎡, 금액 3~4억입니다.\n2021년부터 2026년까지", {}, rows=rows)
+    assert matched == {3, 7}
+    assert verification.unsupported_numbers == []
+    assert all(span.kind == "row_match" for span in verification.number_spans)
+    partial, _ = verify_answer("60~77㎡", {}, rows=rows)
+    assert partial.unsupported_numbers == ["77㎡"]
+
+
+def test_contract_year_endpoints_can_match_the_query_period():
+    context = {"scope": {"period": {"contract_year_from": 2021, "as_of_month": "2026-10"}}}
+    verification, _ = verify_answer("2021~2026년", context)
+    assert [span.kind for span in verification.number_spans] == ["evidence_match", "evidence_match"]
+
+
+def test_list_marker_does_not_replace_explicit_row_anchor_in_price_mismatch():
+    answer = "1. 40번 거래 3억 5,636만원"
+    rows = {40: {"price": 356364}, 41: {"price": 35636}}
+    verification, matched = verify_answer(answer, {}, rows=rows)
+    assert matched == {40}
+    assert [span.kind for span in verification.number_spans] == ["row_mismatch"]
+    assert verification.items[0].row_values == {"40": {"price": 356364}}

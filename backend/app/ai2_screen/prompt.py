@@ -22,6 +22,7 @@ _MODEL_SCOPE_KEYS = (
 )
 _MODEL_FACT_KEYS = (
     "response_scale",
+    "regression_transforms",
     "scatter_tab",
     "include_partial",
     "partial_tx_count",

@@ -1,6 +1,6 @@
 """Parse displayed quantities and associate transaction claims with answer rows."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import re
 
@@ -8,7 +8,12 @@ _NUM = r"\d+(?:,\d{3})*(?:\.\d+)?"
 _MONEY = rf"(?:{_NUM}\s*억(?:\s*(?:{_NUM}\s*만\s*원|원))?|{_NUM}\s*만\s*원)"
 _MONEY_PART = re.compile(rf"({_NUM})\s*(억|만)")
 _DATE = r"20\d{2}(?:-\d{2}-\d{2}|년[ \t]*\d{1,2}월(?:[ \t]*\d{1,2}일)?)"
-_ROW_REF = r"(?:행[ \t]*|#)[0-9]{1,5}(?!\d)|\d{1,5}(?:[ \t]*[·,][ \t]*\d{1,5})*[ \t]*번(?!지)"
+_ROW_REF = (
+    r"\d{1,5}[ \t]*번[ \t]*(?:부터|[~～])[ \t]*\d{1,5}[ \t]*번(?!지)"
+    r"|(?:행[ \t]*|#)[0-9]{1,5}(?!\d)|\d{1,5}(?:[ \t]*[·,][ \t]*\d{1,5})*[ \t]*번(?!지)"
+)
+_LIST_MARKER = re.compile(r"(?m)^[ \t]*(?:>[ \t]*)?(?:[-*][ \t]+)?(?:\*\*)?\d+[.)](?=[ \t])")
+_RANGE_JOIN = re.compile(r"[ \t*]*(?:[~～]|부터)[ \t*]*")
 _SPLIT = re.compile(r"\r?\n|[.!?](?=\s|$)")
 _TOKEN = re.compile(
     rf"(?P<date>(?<![\d-]){_DATE}(?![\d-]))"
@@ -17,6 +22,7 @@ _TOKEN = re.compile(
     rf"(?P<money>-?{_MONEY})(?P<per_suffix>\s*/\s*(?:㎡|m²|m2)|\s*(?:㎡|m²)\s*당)?"
     rf"|(?P<assessed>(?<![\d.,]){_NUM}\s*원\s*/\s*(?:㎡|m²|m2))"
     rf"|(?P<area>(?<![\d.,]){_NUM}\s*(?:㎡|m²|m2)(?!\s*당))"
+    rf"|(?P<year>(?<![\d.,])20\d{{2}}[ \t]*년)"
     rf"|(?P<age>(?<![\d.,])\d{{1,3}}(?:\.\d+)?\s*년)"
     rf"|(?P<count>(?<![\d.,])\d{{1,5}}\s*건)"
     rf"|(?P<number>(?<![\w.])-?{_NUM}%?)"
@@ -90,11 +96,25 @@ def claims_in(text: str, offset: int = 0) -> list[Claim]:
         if kind == "unit_price" and label in ("개별공시지가", "공시지가"):
             kind, value, step, fields = "assessed", value * 10_000, step * 10_000, _FIELDS["assessed"]
         claims.append(Claim(start + offset, match.end() + offset, text[start:match.end()], kind, value, step, fields))
+    for index, (left, right) in enumerate(zip(claims, claims[1:])):
+        connector = text[left.end - offset:right.start - offset]
+        if left.kind == "number" and _RANGE_JOIN.fullmatch(connector):
+            if right.kind in ("area", "age", "year", "count"):
+                claims[index] = replace(left, kind=right.kind, fields=right.fields)
+            elif right.kind in ("price", "unit_price", "assessed"):
+                units = _MONEY_PART.findall(right.raw)
+                if len(units) == 1 and right.kind != "assessed":
+                    unit = 10_000 if units[0][1] == "억" else 1
+                    claims[index] = replace(
+                        left, kind=right.kind, fields=right.fields, value=left.value * unit, step=left.step * unit,
+                    )
     return claims
 
 
 def answer_groups(answer: str):
     """Keep independent examples apart when a line lists more than one date or row."""
+    # Keep original offsets and remove ordinal prefixes before splitting on periods.
+    answer = _LIST_MARKER.sub(lambda match: " " * len(match[0]), answer)
     start = 0
     for delimiter in (*_SPLIT.finditer(answer), None):
         end = delimiter.start() if delimiter is not None else len(answer)
@@ -114,6 +134,9 @@ def answer_groups(answer: str):
 
 
 def row_values(claim: Claim, row: dict) -> dict[str, float]:
+    if claim.kind == "year":
+        date = str(row.get("contract_date") or "")
+        return {"contract_year": int(date[:4])} if re.match(r"20\d{2}-", date) else {}
     fields = claim.fields
     if claim.kind == "number" and not claim.raw.endswith("%"):
         fields = tuple(field for group in _FIELDS.values() for field in group)

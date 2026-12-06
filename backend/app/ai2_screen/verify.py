@@ -39,6 +39,12 @@ def verify_answer(
 ) -> tuple[Ai2Verification, set[int]]:
     facts = context.get("facts", {})
     values = _numbers(facts)
+    scope = context.get("scope") or {}
+    period = scope.get("period") or {}
+    year_bounds = _numbers([period.get("contract_year_from"), period.get("contract_year_to")])
+    as_of = period.get("as_of_month") or scope.get("as_of_month")
+    if isinstance(as_of, str) and re.match(r"20\d{2}-", as_of):
+        year_bounds.append(int(as_of[:4]))
     lookup = rows or {}
     row_numbers: set[int] = set()
     matched_rows: set[int] = set()
@@ -60,7 +66,8 @@ def verify_answer(
             detail = None
             candidates = linked if anchored else lookup
             matches = matching_rows(claim, candidates)
-            if (not claim.fields or not anchored) and any(claim.matches(candidate) for candidate in values):
+            evidence_values = year_bounds if claim.kind == "year" else values
+            if (not claim.fields or not anchored) and any(claim.matches(candidate) for candidate in evidence_values):
                 kind = "evidence_match"
                 checked += 1
             elif matches:
