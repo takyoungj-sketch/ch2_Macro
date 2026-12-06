@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import math
 import re
 from typing import Any
 
-from .schemas import Ai2Verification, Ai2VerificationItem
+from .claims import answer_groups, linked_rows, matching_rows, row_values
+from .schemas import Ai2NumberSpan, Ai2Verification, Ai2VerificationItem
 
-_NUMBER = re.compile(r"(?<![\w.])-?\d+(?:,\d{3})*(?:\.\d+)?%?")
 _ADJ_R2 = re.compile(r"(?:조정\s*결정계수|조정\s*R\s*²|조정\s*R2|adjusted\s*R2)\D{0,20}(-?\d+(?:\.\d+)?)", re.I)
 _R2 = re.compile(r"(?:결정계수|R\s*²|R2)\D{0,20}(-?\d+(?:\.\d+)?)", re.I)
 _ADJ_PREFIX = re.compile(r"조정\s{0,2}$", re.I)
@@ -34,24 +35,72 @@ def verify_answer(
     answer: str,
     context: dict[str, Any],
     *,
-    transaction_claims: set[tuple[int, int]] | None = None,
-) -> Ai2Verification:
-    facts = context.get("facts") if isinstance(context, dict) else {}
+    rows: dict[int, dict] | None = None,
+) -> tuple[Ai2Verification, set[int]]:
+    facts = context.get("facts", {})
     values = _numbers(facts)
-    claims = _NUMBER.findall(answer or "")
-    transaction_claims = transaction_claims or set()
+    lookup = rows or {}
+    row_numbers: set[int] = set()
+    matched_rows: set[int] = set()
     unsupported: list[str] = []
     checked = 0
-    for match in _NUMBER.finditer(answer or ""):
-        raw = match.group()
-        value = _parse(raw)
-        tolerance = max(1e-6, abs(value) * 1e-5)
-        if match.span() in transaction_claims or any(abs(value - candidate) <= tolerance for candidate in values):
-            checked += 1
-        else:
-            unsupported.append(raw)
-
+    spans: list[Ai2NumberSpan] = []
     items: list[Ai2VerificationItem] = []
+    offsets = [0]
+    for character in answer:
+        offsets.append(offsets[-1] + (2 if ord(character) > 0xffff else 1))
+
+    for group in answer_groups(answer):
+        linked = linked_rows(group, lookup)
+        anchored = any(claim.kind in ("date", "row") for claim in group)
+        row_numbers.update(linked)
+        for claim in group:
+            if claim.kind in ("date", "row"):
+                continue
+            detail = None
+            candidates = linked if anchored else lookup
+            matches = matching_rows(claim, candidates)
+            if (not claim.fields or not anchored) and any(claim.matches(candidate) for candidate in values):
+                kind = "evidence_match"
+                checked += 1
+            elif matches:
+                checked += 1
+                if linked or len(matches) == 1:
+                    matched_rows.update(matches)
+                kind = "row_match"
+            elif linked and claim.kind in ("price", "area", "unit_price"):
+                expected = {
+                    str(number): evidence for number, row in linked.items()
+                    if (evidence := row_values(claim, row))
+                }
+                if expected:
+                    kind = "row_mismatch"
+                    labels = {
+                        "price": ("금액", "만원"), "gross_area": ("연면적", "㎡"),
+                        "land_area": ("대지면적", "㎡"), "unit_price_gross": ("연면적 기준 단가", "만원/㎡"),
+                        "unit_price_land": ("대지면적 기준 단가", "만원/㎡"),
+                    }
+                    detail = " · ".join(
+                        f"{number}번 " + ", ".join(f"{labels[field][0]} {Decimal(str(value)).normalize():,f}{labels[field][1]}"
+                                                  for field, value in fields.items())
+                        for number, fields in expected.items()
+                    )
+                    items.append(Ai2VerificationItem(
+                        kind="row_mismatch", status="warning", value=claim.raw,
+                        message=f"답의 {claim.raw}와 거래 행 값이 다릅니다. {detail}.",
+                        row_numbers=[int(number) for number in expected],
+                        answer_value=claim.value, row_values=expected,
+                    ))
+                else:
+                    kind = "unsupported"
+            else:
+                kind = "unsupported"
+            if kind == "unsupported":
+                unsupported.append(claim.raw)
+            spans.append(Ai2NumberSpan(
+                start=offsets[claim.start], end=offsets[claim.end], kind=kind, detail=detail,
+            ))
+
     primary = facts.get("primary") if isinstance(facts, dict) else {}
     if isinstance(primary, dict):
         r_squared = primary.get("r_squared")
@@ -88,12 +137,13 @@ def verify_answer(
             )
         )
     status = "warning" if items else "pass"
-    if not claims and not values:
+    if not spans and not values:
         status = "unsupported"
     return Ai2Verification(
         status=status,
         checked_numbers=checked,
+        transaction_matches=len(matched_rows),
+        number_spans=spans,
         unsupported_numbers=unsupported[:20],
         items=items,
-    )
-
+    ), row_numbers

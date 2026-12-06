@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import json
-import re
 import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.admin_auth import require_admin_access
 from app.ai.structured_context import signatures_match, structured_bundle
 from app.built.db import get_built_db
+from app.built.schemas import RegressionRunRequest
 from app.config import settings
 from app.feature_gates import AI2_SCREEN, require_feature
 
 from . import log
+from .evidence import with_built_labels
 from .prompt import build_messages
 from .provider import MODEL, call
 from .rows import fetch_built_rows_with_lookup
@@ -44,17 +46,6 @@ _MAX_PROMPT_TOKENS = 250_000
 _MAX_OUTPUT_TOKENS = 2_000
 _WARNING_KRW = 5_000.0
 _STOP_KRW = 10_000.0
-_ROW_NUMBER_GROUP = re.compile(r"(?<!\d)(\d{1,5}(?:\s*[·,]\s*\d{1,5})*)\s*번")
-_DATE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
-_AREA = re.compile(r"(?<![\d.])\d[\d,]*(?:\.\d+)?\s*㎡")
-_DIRECT_WON_10K = re.compile(r"(?<![\d.])\d[\d,]*(?:\.\d+)?\s*만원")
-_NUMBER_CLAIM = re.compile(r"(?<![\w.])-?\d+(?:,\d{3})*(?:\.\d+)?%?")
-_EOK = re.compile(
-    r"(?<![\d.])(\d[\d,]*(?:\.\d+)?)\s*억"
-    r"(?:\s*(\d[\d,]*(?:\.\d+)?)\s*만(?:원)?)?"
-)
-
-
 @router.get("/status", response_model=Ai2Status)
 def status() -> Ai2Status:
     return Ai2Status(enabled=True, model=MODEL)
@@ -82,8 +73,9 @@ async def ask(
         db, query_scope=envelope.query_scope, seed_text=seed_text
     )
     log_sensitive_values = _lookup_sensitive_values(row_lookup)
+    evidence_context = with_built_labels(context.model_dump(mode="json"), envelope.query_scope)
     messages = build_messages(
-        context=context.model_dump(mode="json"),
+        context=evidence_context,
         rows=rows,
         total_rows=total_rows,
         question=question,
@@ -123,13 +115,10 @@ async def ask(
     result = call(api_key=settings.openai_api_key.strip(), messages=messages, max_output_tokens=_MAX_OUTPUT_TOKENS)
     cost = usage_cost_krw(result.usage)
     answer = result.text or ""
-    verification = verify_answer(
-        answer,
-        context.model_dump(mode="json"),
-        transaction_claims=_answer_transaction_claims(answer, row_lookup),
-    )
-    answer_row_lookup = _answer_row_lookup(answer, row_lookup)
-    verification.transaction_matches = _answer_transaction_matches(answer, row_lookup)
+    verification, matched_rows = verify_answer(answer, evidence_context, rows=row_lookup)
+    answer_row_lookup = {
+        str(row_no): Ai2RowLookup.model_validate(row_lookup[row_no]) for row_no in sorted(matched_rows)
+    }
     screen_count, fit_count = _screen_counts(context)
     if screen_count >= 0 and total_rows != screen_count:
         verification.items.append(
@@ -140,6 +129,14 @@ async def ask(
             )
         )
         verification.status = "warning"
+    if envelope.query_scope.get("regression") is not None and total_rows == len(rows) and fit_count >= 0:
+        replay_fit = sum(row.get("fit") == "포함" for row in rows)
+        if replay_fit != fit_count:
+            verification.items.append(Ai2VerificationItem(
+                kind="fit_count", status="warning",
+                message=f"거래 행 적합 {replay_fit}건과 화면 적합 {fit_count}건이 다릅니다.",
+            ))
+            verification.status = "warning"
     for message in _scope_mismatches(context, envelope.query_scope):
         verification.items.append(
             Ai2VerificationItem(
@@ -204,7 +201,7 @@ def _validate_query_scope(scope: dict) -> None:
         "gross_area_max", "land_area_min", "land_area_max", "building_age_min",
         "building_age_max", "road_code_min", "road_code_max",
         "exclude_outliers_iqr", "outlier_iqr_multiplier",
-        "include_partial", "exclude_direct_trades",
+        "include_partial", "exclude_direct_trades", "regression",
     }
     unknown = set(scope) - allowed
     if unknown:
@@ -216,6 +213,16 @@ def _validate_query_scope(scope: dict) -> None:
         value = scope.get(key, [])
         if not isinstance(value, list) or len(value) > 200 or any(not isinstance(item, str) for item in value):
             raise HTTPException(422, "화면 조회 조건 형식이 올바르지 않습니다.")
+    regression = scope.get("regression")
+    if regression is not None:
+        try:
+            req = RegressionRunRequest.model_validate(regression)
+        except ValidationError as exc:
+            raise HTTPException(422, "적용된 회귀 요청 형식이 올바르지 않습니다.") from exc
+        if max(len(req.region_codes), len(req.region_addrs), len(req.ri_list), len(req.addr3_list), len(req.addr4_list)) > 200:
+            raise HTTPException(422, "적용된 회귀 요청 지역 조건이 너무 많습니다.")
+
+
 async def _read_images(images: list[UploadFile]) -> list[tuple[str, bytes]]:
     if len(images) > _MAX_IMAGES:
         raise HTTPException(413, "이미지는 최대 4장까지 첨부할 수 있습니다.")
@@ -288,171 +295,3 @@ def _lookup_sensitive_values(lookup: dict[int, dict]) -> tuple[str, ...]:
             if value not in (None, ""):
                 values.add(str(value))
     return tuple(sorted(values))
-
-
-def _answer_row_numbers(answer: str) -> set[int]:
-    numbers: set[int] = set()
-    for match in _ROW_NUMBER_GROUP.finditer(answer or ""):
-        for value in re.split(r"\s*[·,]\s*", match.group(1)):
-            try:
-                numbers.add(int(value))
-            except ValueError:
-                continue
-    return numbers
-
-
-def _answer_value_rows(answer: str, lookup: dict[int, dict]) -> set[int]:
-    matched: set[int] = set()
-    for clause, _ in _answer_clauses(answer):
-        dates = _DATE.findall(clause)
-        if not dates:
-            continue
-        amounts = _amounts_in_10k(clause)
-        areas = _areas_in_sqm(clause)
-        if not amounts and not areas:
-            continue
-        for row_no, row in lookup.items():
-            row_date = str(row.get("contract_date") or "")[:10]
-            if row_date not in dates:
-                continue
-            if any(_close_number(row.get("price"), amount) for amount in amounts) or any(
-                _close_number(row.get("gross_area"), area, absolute=0.01) for area in areas
-            ) or any(
-                _close_number(row.get("land_area"), area, absolute=0.01) for area in areas
-            ):
-                matched.add(row_no)
-    return matched
-
-
-def _answer_transaction_matches(answer: str, lookup: dict[int, dict]) -> int:
-    return len(_answer_value_rows(answer, lookup))
-
-
-def _answer_clauses(answer: str) -> list[tuple[str, int]]:
-    text = answer or ""
-    clauses: list[tuple[str, int]] = []
-    start = 0
-    for delimiter in re.finditer(r"\r?\n|[.!?](?=\s|$)", text):
-        if text[start:delimiter.end()].strip():
-            clauses.append((text[start:delimiter.end()], start))
-        start = delimiter.end()
-    if text[start:].strip():
-        clauses.append((text[start:], start))
-    return clauses
-
-
-def _answer_transaction_claims(answer: str, lookup: dict[int, dict]) -> set[tuple[int, int]]:
-    claims: set[tuple[int, int]] = set()
-    value_rows = _answer_value_rows(answer, lookup)
-    if not value_rows:
-        return claims
-    for clause, offset in _answer_clauses(answer):
-        dates = _DATE.findall(clause)
-        if not dates:
-            continue
-        amounts = _amounts_in_10k(clause)
-        areas = _areas_in_sqm(clause)
-        for row_no in value_rows:
-            row = lookup[row_no]
-            row_date = str(row.get("contract_date") or "")[:10]
-            if row_date not in dates:
-                continue
-            amount_matches = any(_close_number(row.get("price"), amount) for amount in amounts)
-            area_matches = any(
-                _close_number(row.get("gross_area"), area, absolute=0.01)
-                or _close_number(row.get("land_area"), area, absolute=0.01)
-                for area in areas
-            )
-            if not (amount_matches or area_matches):
-                continue
-            for date_match in _DATE.finditer(clause):
-                if date_match.group() == row_date:
-                    claims.update(
-                        (
-                            offset + date_match.start() + number.start(),
-                            offset + date_match.start() + number.end(),
-                        )
-                        for number in _NUMBER_CLAIM.finditer(date_match.group())
-                    )
-            if amount_matches:
-                for amount_match in _DIRECT_WON_10K.finditer(clause):
-                    amount = _number(amount_match.group().split("만원")[0].strip())
-                    if amount is not None and _close_number(row.get("price"), amount):
-                        claims.update(
-                            (
-                                offset + amount_match.start() + number.start(),
-                                offset + amount_match.start() + number.end(),
-                            )
-                            for number in _NUMBER_CLAIM.finditer(amount_match.group())
-                        )
-                for eok_match in _EOK.finditer(clause):
-                    eok = _number(eok_match.group(1))
-                    man = _number(eok_match.group(2)) if eok_match.group(2) else 0.0
-                    if eok is not None and _close_number(row.get("price"), eok * 10_000 + man):
-                        for group_index in (1, 2):
-                            if eok_match.group(group_index):
-                                group_start = eok_match.start(group_index)
-                                claims.update(
-                                    (
-                                        offset + group_start + number.start(),
-                                        offset + group_start + number.end(),
-                                    )
-                                    for number in _NUMBER_CLAIM.finditer(eok_match.group(group_index))
-                                )
-            if area_matches:
-                for area_match in _AREA.finditer(clause):
-                    area = _number(area_match.group().split("㎡")[0].strip())
-                    if _close_number(row.get("gross_area"), area or 0, absolute=0.01) or _close_number(
-                        row.get("land_area"), area or 0, absolute=0.01
-                    ):
-                        claims.update(
-                            (
-                                offset + area_match.start() + number.start(),
-                                offset + area_match.start() + number.end(),
-                            )
-                            for number in _NUMBER_CLAIM.finditer(area_match.group())
-                        )
-    return claims
-
-
-def _answer_row_lookup(answer: str, lookup: dict[int, dict]) -> dict[str, Ai2RowLookup]:
-    matched = _answer_row_numbers(answer)
-    matched.update(_answer_value_rows(answer, lookup))
-    return {
-        str(row_no): Ai2RowLookup.model_validate(lookup[row_no])
-        for row_no in sorted(matched)
-        if row_no in lookup
-    }
-
-
-def _number(text: str) -> float | None:
-    try:
-        return float(text.replace(",", ""))
-    except ValueError:
-        return None
-
-
-def _amounts_in_10k(value: str) -> list[float]:
-    amounts = [parsed for token in _DIRECT_WON_10K.findall(value) if (parsed := _number(token.split("만원")[0].strip())) is not None]
-    for eok, man in _EOK.findall(value):
-        eok_value = _number(eok)
-        man_value = _number(man) if man else 0.0
-        if eok_value is not None:
-            amounts.append(eok_value * 10_000 + man_value)
-    return amounts
-
-
-def _areas_in_sqm(value: str) -> list[float]:
-    result: list[float] = []
-    for token in _AREA.findall(value):
-        parsed = _number(token.split("㎡")[0].strip())
-        if parsed is not None:
-            result.append(parsed)
-    return result
-
-
-def _close_number(value: object, target: float, *, absolute: float = 0.5) -> bool:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return False
-    return abs(float(value) - target) <= max(absolute, abs(float(value)) * 1e-6)
-

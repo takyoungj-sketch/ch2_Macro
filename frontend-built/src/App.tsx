@@ -1125,6 +1125,7 @@ export default function App() {
     const time = source?.time;
     const filters = source?.sample_filters;
     return {
+      regression: appliedBody ?? undefined,
       asset_type: assetType,
       addr1: addr1 || undefined,
       addr2: addr2 || undefined,
@@ -1153,7 +1154,7 @@ export default function App() {
       include_partial: source?.include_partial ?? filters?.include_partial ?? false,
       exclude_direct_trades: source?.exclude_direct_trades ?? false,
     };
-  }, [regM.data, assetType, addr1, addr2, guList, leafList]);
+  }, [regM.data, appliedBody, assetType, addr1, addr2, guList, leafList]);
 
   useEffect(() => {
     if (!aiRegressionContext) return;

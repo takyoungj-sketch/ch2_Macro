@@ -30,6 +30,8 @@ class Ai2RowLookup(BaseModel):
     price: float | int | None = None
     gross_area: float | int | None = None
     land_area: float | int | None = None
+    unit_price_gross: float | None = None
+    unit_price_land: float | None = None
     building_use: str | None = None
     transaction_type: str | None = None
     region: str | None = None
@@ -42,6 +44,17 @@ class Ai2VerificationItem(BaseModel):
     status: Literal["pass", "warning", "unsupported"]
     message: str
     value: str | None = None
+    row_numbers: list[int] | None = None
+    answer_value: float | None = None
+    row_values: dict[str, dict[str, float]] | None = None
+
+
+class Ai2NumberSpan(BaseModel):
+    # Offsets are UTF-16 so the browser can slice the original answer directly.
+    start: int
+    end: int
+    kind: Literal["evidence_match", "row_match", "unsupported", "row_mismatch"]
+    detail: str | None = None
 
 
 class Ai2Verification(BaseModel):
@@ -49,6 +62,7 @@ class Ai2Verification(BaseModel):
     checked_numbers: int = 0
     transaction_matches: int = 0
     unsupported_numbers: list[str] = Field(default_factory=list)
+    number_spans: list[Ai2NumberSpan] = Field(default_factory=list)
     items: list[Ai2VerificationItem] = Field(default_factory=list)
 
 

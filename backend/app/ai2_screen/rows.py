@@ -8,10 +8,12 @@ import random
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from app.built.transaction_scope import build_transaction_where
+
+from .fit import regression_rows
 
 TRANSACTION_LIMIT = 2_000
 
@@ -59,16 +61,37 @@ def _finite(value: Any) -> Any:
     return None
 
 
+def _label(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 def _iso(value: Any) -> str | None:
     if value is None:
         return None
     return value.isoformat() if hasattr(value, "isoformat") else str(value)
 
 
+def _price_text(price: int | float | None) -> str | None:
+    if price is None:
+        return None
+    sign = "-" if price < 0 else ""
+    eok, man = divmod(Decimal(str(abs(price))), 10_000)
+    if not eok:
+        return f"{sign}{man.normalize():,f}만원"
+    return f"{sign}{eok:,f}억" + (f" {man.normalize():,f}만원" if man else "")
+
+
+def _unit_price(price: float | None, area: float | None) -> float | None:
+    return round(price / area, 6) if price is not None and area not in (None, 0) else None
+
+
 def sanitize_row(row: dict[str, Any], row_no: int) -> dict[str, Any]:
     """허용된 분석 필드만 골라 모델용 공통 행으로 바꾼다."""
     data = {key: value for key, value in row.items() if key not in _FORBIDDEN_KEYS}
-    out: dict[str, Any] = {
+    price = _finite(data.get("price"))
+    gross_area = _finite(data.get("gross_area"))
+    land_area = _finite(data.get("land_area"))
+    return {
         "row_no": row_no,
         "period": _iso(data.get("contract_date"))
         or (
@@ -77,30 +100,33 @@ def sanitize_row(row: dict[str, Any], row_no: int) -> dict[str, Any]:
             else data.get("trade_year_label")
         ),
         "asset_type": data.get("asset_type"),
-        "price": _finite(data.get("price")),
+        "price": price,
+        "price_text": _price_text(price),
         "price_unit": "만원",
-        "area_sqm": _finite(data.get("gross_area")),
-        "unit_price": None,
+        "area_sqm": gross_area,
+        "land_area": land_area,
+        "unit_price": _unit_price(price, gross_area),
+        "unit_price_land": _unit_price(price, land_area),
+        "zone_type": _label(data.get("zone_type")),
+        "assessed_land_price": _finite(data.get("assessed_land_price")),
+        "fit": data.get("fit"),
         "unit_price_unit": "만원/㎡",
         "transaction_type": data.get("deal_type"),
         "partial_ownership": "예" if bool(data.get("is_partial_ownership")) else "아니오",
         "features": {
             key: value
             for key, value in {
-                "building_use": data.get("building_use"),
+                "building_use": _label(data.get("building_use")),
                 "building_scale": _finite(data.get("building_scale")),
                 "land_scale": _finite(data.get("land_scale")),
                 "building_age": _finite(data.get("building_age")),
                 "road_code": _finite(data.get("road_code")),
-                "road_width": data.get("road_width_label"),
-                "partial_ownership_label": data.get("partial_ownership_label"),
+                "road_width": _label(data.get("road_width_label")),
+                "partial_ownership_label": _label(data.get("partial_ownership_label")),
             }.items()
             if value is not None
         },
     }
-    if out["price"] is not None and out["area_sqm"] not in (None, 0):
-        out["unit_price"] = round(float(out["price"]) / float(out["area_sqm"]), 6)
-    return out
 
 
 def _iqr_filter(rows: list[dict[str, Any]], multiplier: float) -> list[dict[str, Any]]:
@@ -136,7 +162,11 @@ def _row_lookup(row: dict[str, Any]) -> dict[str, Any]:
         "price": _finite(row.get("price")),
         "gross_area": _finite(row.get("gross_area")),
         "land_area": _finite(row.get("land_area")),
-        "building_use": row.get("building_use"),
+        "building_age": _finite(row.get("building_age")),
+        "assessed_land_price": _finite(row.get("assessed_land_price")),
+        "unit_price_gross": _unit_price(_finite(row.get("price")), _finite(row.get("gross_area"))),
+        "unit_price_land": _unit_price(_finite(row.get("price")), _finite(row.get("land_area"))),
+        "building_use": _label(row.get("building_use")),
         "transaction_type": row.get("deal_type"),
         "region": region or None,
         "lot_number": str(row.get("lot_number")).strip() if row.get("lot_number") not in (None, "") else None,
@@ -153,6 +183,23 @@ def fetch_built_rows_with_lookup(
     """화면 조회 조건의 built 행을 읽는다. 원본 식별자는 SELECT하지 않는다."""
     if not isinstance(query_scope, dict):
         return [], 0, {}
+    if query_scope.get("regression") is not None:
+        connection = db.connection() if callable(getattr(db, "connection", None)) else db
+        rows = regression_rows(connection, query_scope["regression"])
+        sampled, total = _sample(rows, seed_text)
+        extras = {}
+        if sampled:
+            statement = text(
+                "SELECT id, contract_year, contract_month, building_scale, land_scale,"
+                " age_bucket, partial_ownership_label, lot_number FROM built_transactions WHERE id IN :ids"
+            ).bindparams(bindparam("ids", expanding=True))
+            ids = [row["transaction_id"] for row in sampled]
+            extras = {row["id"]: row for row in connection.execute(statement, {"ids": ids}).mappings()}
+        for row in sampled:
+            row.update(extras.get(row["transaction_id"], {}))
+            row["contract_date"] = row.get("diag_contract_date")
+            row["deal_type"] = row.get("diag_deal_type")
+        return _with_lookup(sampled, total)
     region_codes = [str(value) for value in query_scope.get("region_codes", []) if str(value).strip()]
     region_addrs = [str(value) for value in query_scope.get("region_addrs", []) if str(value).strip()]
     connection = db.connection() if callable(getattr(db, "connection", None)) else db
@@ -202,6 +249,10 @@ def fetch_built_rows_with_lookup(
     if bool(query_scope.get("exclude_outliers_iqr")):
         rows = _iqr_filter(rows, float(query_scope.get("outlier_iqr_multiplier") or 1.5))
     sampled, total = _sample(rows, seed_text)
+    return _with_lookup(sampled, total)
+
+
+def _with_lookup(sampled: list[dict[str, Any]], total: int):
     sanitized: list[dict[str, Any]] = []
     lookup: dict[int, dict[str, Any]] = {}
     for index, row in enumerate(sampled, start=1):

@@ -29,6 +29,7 @@ _MODEL_FACT_KEYS = (
     "analysis_scope",
     "partial_regressions",
     "correlations",
+    "scatter_axis",
     "comparisons",
 )
 _MODEL_EXPLAIN_KEYS = (
@@ -101,7 +102,7 @@ def sanitize_context_for_model(context: dict[str, Any]) -> dict[str, Any]:
 
 SYSTEM_PROMPT = """CH2 Macro의 관리자 전용 분석 보조입니다. 사용자는 감정평가사입니다.
 이번 요청에는 세 가지 자료가 있습니다. (1) 현재 화면의 통계·회귀 결과(서버가 계산한 값), (2) 같은 조회 조건의 거래 목록(지번·주소를 뺀 행, 전체 N건 중 n건), (3) 사용자가 첨부한 화면 캡처(있을 때).
-거래 목록의 각 행은 머리줄의 항목 순서를 따릅니다. 금액 단위는 만원, 면적 단위는 ㎡입니다.
+거래 목록의 각 행은 머리줄의 항목 순서를 따릅니다. price는 거래금액(만원), price_text는 같은 금액의 억·만원 표기입니다. area_sqm은 연면적(㎡), land_area는 대지면적(㎡)입니다. unit_price_gross와 unit_price_land는 각각 연면적과 대지면적 기준 단가(만원/㎡)이며, assessed_land_price는 개별공시지가(원/㎡), fit은 현재 회귀 적합 포함 여부입니다.
 개별 부동산의 적정가격을 확정하거나 매수·매도를 권유하지 않습니다. 미래 가격을 단정하지 않습니다. 자료에 없는 수치를 지어내지 않습니다.
 p값을 우연일 확률이나 귀무가설이 참일 확률로 말하지 않습니다. 결정계수(R²)와 조정 결정계수(조정 R²)는 다른 지표입니다.
 연관과 원인, 단가와 총액, 통제한 관계와 실제 분포는 다릅니다. 금리·정책·뉴스 같은 외부 자료는 조회하지 않았습니다.
@@ -116,8 +117,14 @@ def _csv_rows(rows: list[dict[str, Any]]) -> str:
         "period",
         "asset_type",
         "price(만원)",
-        "area_sqm(㎡)",
-        "unit_price(만원/㎡)",
+        "price_text",
+        "area_sqm(㎡, 연면적)",
+        "land_area(㎡, 대지면적)",
+        "unit_price_gross(만원/㎡, 연면적 기준)",
+        "unit_price_land(만원/㎡, 대지면적 기준)",
+        "zone_type",
+        "assessed_land_price(원/㎡)",
+        "fit",
         "transaction_type",
         "partial_ownership",
         "features",
@@ -130,8 +137,14 @@ def _csv_rows(rows: list[dict[str, Any]]) -> str:
             row.get("period"),
             row.get("asset_type"),
             row.get("price"),
+            row.get("price_text"),
             row.get("area_sqm"),
+            row.get("land_area"),
             row.get("unit_price"),
+            row.get("unit_price_land"),
+            row.get("zone_type"),
+            row.get("assessed_land_price"),
+            row.get("fit"),
             row.get("transaction_type"),
             row.get("partial_ownership"),
             features,

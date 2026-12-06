@@ -1,0 +1,153 @@
+"""Parse displayed quantities and associate transaction claims with answer rows."""
+
+from dataclasses import dataclass
+import math
+import re
+
+_NUM = r"\d+(?:,\d{3})*(?:\.\d+)?"
+_MONEY = rf"(?:{_NUM}\s*억(?:\s*(?:{_NUM}\s*만\s*원|원))?|{_NUM}\s*만\s*원)"
+_MONEY_PART = re.compile(rf"({_NUM})\s*(억|만)")
+_DATE = r"20\d{2}(?:-\d{2}-\d{2}|년[ \t]*\d{1,2}월(?:[ \t]*\d{1,2}일)?)"
+_ROW_REF = r"(?:행[ \t]*|#)[0-9]{1,5}(?!\d)|\d{1,5}(?:[ \t]*[·,][ \t]*\d{1,5})*[ \t]*번(?!지)"
+_SPLIT = re.compile(r"\r?\n|[.!?](?=\s|$)")
+_TOKEN = re.compile(
+    rf"(?P<date>(?<![\d-]){_DATE}(?![\d-]))"
+    rf"|(?P<row>(?<![\d.])(?:{_ROW_REF}))"
+    rf"|(?<![\d.,])(?:(?P<per>㎡\s*당|m²\s*당)\s*(?:약\s*)?)?"
+    rf"(?P<money>-?{_MONEY})(?P<per_suffix>\s*/\s*(?:㎡|m²|m2)|\s*(?:㎡|m²)\s*당)?"
+    rf"|(?P<assessed>(?<![\d.,]){_NUM}\s*원\s*/\s*(?:㎡|m²|m2))"
+    rf"|(?P<area>(?<![\d.,]){_NUM}\s*(?:㎡|m²|m2)(?!\s*당))"
+    rf"|(?P<age>(?<![\d.,])\d{{1,3}}(?:\.\d+)?\s*년)"
+    rf"|(?P<number>(?<![\w.])-?{_NUM}%?)"
+)
+_MONEY_LABEL = re.compile(r"(개별공시지가|공시지가|연면적|대지면적|대지|연면적 기준|대지면적 기준)\s*[:=]?\s*(?:약\s*)?$")
+_FIELDS = {
+    "price": ("price",),
+    "unit_price": ("unit_price_gross", "unit_price_land"),
+    "area": ("gross_area", "land_area"),
+    "age": ("building_age",),
+    "assessed": ("assessed_land_price",),
+}
+
+
+def _number(raw: str) -> float:
+    return float(raw.replace(",", ""))
+
+
+def _step(raw: str) -> float:
+    return 10.0 ** (-len(raw.partition(".")[2]))
+
+
+@dataclass(frozen=True)
+class Claim:
+    start: int
+    end: int
+    raw: str
+    kind: str
+    value: float | None = None
+    step: float = 1
+    fields: tuple[str, ...] = ()
+
+    def matches(self, candidate: object) -> bool:
+        return (
+            isinstance(candidate, (int, float))
+            and not isinstance(candidate, bool)
+            and abs(candidate - self.value) <= self.step / 2 + 1e-10
+        )
+
+
+def claims_in(text: str, offset: int = 0) -> list[Claim]:
+    claims = []
+    for match in _TOKEN.finditer(text):
+        kind = match.lastgroup
+        if match["money"] is not None:
+            start = match.start("money")
+            raw = match["money"]
+            parts = list(_MONEY_PART.finditer(raw))
+            units = [10_000 if part[2] == "억" else 1 for part in parts]
+            value = sum(_number(part[1]) * unit for part, unit in zip(parts, units))
+            if raw.startswith("-"):
+                value = -value
+            step = _step(parts[-1][1]) * units[-1]
+            kind = "unit_price" if match["per"] or match["per_suffix"] else "price"
+        else:
+            start = match.start()
+            raw = match.group()
+            value, step = None, 1
+            if kind not in ("date", "row"):
+                digits = re.match(rf"-?{_NUM}", raw)[0]
+                value, step = _number(digits), _step(digits)
+        if value is not None and not math.isfinite(value):
+            continue
+        fields = _FIELDS.get(kind, ())
+        preceding = _MONEY_LABEL.search(text[:match.start()])
+        label = preceding[1] if preceding else ""
+        if kind in ("area", "unit_price") and label:
+            land = label.startswith("대지")
+            if land or label.startswith("연면적"):
+                fields = (fields[int(land)],)
+        if kind == "unit_price" and label in ("개별공시지가", "공시지가"):
+            kind, value, step, fields = "assessed", value * 10_000, step * 10_000, _FIELDS["assessed"]
+        claims.append(Claim(start + offset, match.end() + offset, text[start:match.end()], kind, value, step, fields))
+    return claims
+
+
+def answer_groups(answer: str):
+    """Keep independent examples apart when a line lists more than one date or row."""
+    start = 0
+    for delimiter in (*_SPLIT.finditer(answer), None):
+        end = delimiter.start() if delimiter is not None else len(answer)
+        claims = claims_in(answer[start:end], start)
+        start = delimiter.end() if delimiter is not None else end
+        group = []
+        anchors = set()
+        for claim in claims:
+            if claim.kind in ("date", "row") and claim.kind in anchors:
+                yield group
+                group, anchors = [], set()
+            group.append(claim)
+            if claim.kind in ("date", "row"):
+                anchors.add(claim.kind)
+        if group:
+            yield group
+
+
+def row_values(claim: Claim, row: dict) -> dict[str, float]:
+    fields = claim.fields
+    if claim.kind == "number" and not claim.raw.endswith("%"):
+        fields = tuple(field for group in _FIELDS.values() for field in group)
+    return {field: row[field] for field in fields if row.get(field) is not None}
+
+
+def matching_rows(claim: Claim, rows: dict[int, dict]) -> set[int]:
+    return {number for number, row in rows.items() if any(claim.matches(v) for v in row_values(claim, row).values())}
+
+
+def date_key(raw: str) -> str:
+    if "년" not in raw:
+        return raw
+    year, month, *day = re.findall(r"\d+", raw)
+    return f"{year}-{int(month):02}" + (f"-{int(day[0]):02}" if day else "")
+
+
+def linked_rows(group: list[Claim], lookup: dict[int, dict]) -> dict[int, dict]:
+    explicit = {int(number) for claim in group if claim.kind == "row" for number in re.findall(r"\d+", claim.raw)}
+    if explicit:
+        return {number: lookup[number] for number in explicit if number in lookup}
+    dates = tuple(date_key(claim.raw) for claim in group if claim.kind == "date")
+    if not dates:
+        return {}
+    rows = {
+        number: row for number, row in lookup.items()
+        if str(row.get("contract_date") or "").startswith(dates)
+    }
+    if len(rows) == 1 and len(dates[0]) == 10 and any(claim.fields for claim in group):
+        return rows
+    scores = dict.fromkeys(rows, 0)
+    for claim in group:
+        if not claim.fields:
+            continue
+        for number in matching_rows(claim, rows):
+            scores[number] += 1
+    best = max(scores.values(), default=0)
+    return {number: rows[number] for number, score in scores.items() if best and score == best}

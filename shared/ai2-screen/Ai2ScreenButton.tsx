@@ -1,6 +1,7 @@
 // @ts-nocheck — shared 패키지는 각 frontend의 node_modules에서 타입을 해석한다.
-import { Fragment, useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent } from "react";
 import type { AiContextPayload } from "../ai-assistant/aiClient";
+import { renderAnswerMarkdown, type NumberSpan } from "./answerMarkdown";
 
 type Ai2Response = {
   answer: string;
@@ -13,6 +14,7 @@ type Ai2Response = {
     checked_numbers?: number;
     transaction_matches?: number;
     unsupported_numbers?: string[];
+    number_spans?: NumberSpan[];
     items?: Array<{ message?: string; status?: string }>;
   };
   usage?: { prompt_tokens?: number; completion_tokens?: number; estimated_krw?: number; elapsed_ms?: number; budget_warning?: boolean };
@@ -32,52 +34,6 @@ type Ai2Response = {
 const MAX_IMAGES = 4;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const API_TOKEN = (import.meta.env.VITE_API_TOKEN ?? "").trim();
-
-function renderInlineMarkdown(text: string, keyPrefix: string) {
-  return text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, index) => {
-    if (part.startsWith("**") && part.endsWith("**")) {
-      return <strong key={`${keyPrefix}-bold-${index}`}>{part.slice(2, -2)}</strong>;
-    }
-    if (part.startsWith("`") && part.endsWith("`")) {
-      return <code key={`${keyPrefix}-code-${index}`}>{part.slice(1, -1)}</code>;
-    }
-    return <Fragment key={`${keyPrefix}-text-${index}`}>{part}</Fragment>;
-  });
-}
-
-function renderAnswerMarkdown(value: string) {
-  const blocks: JSX.Element[] = [];
-  let bullets: string[] = [];
-  const flushBullets = () => {
-    if (bullets.length === 0) return;
-    blocks.push(
-      <ul key={`bullets-${blocks.length}`} className="list-disc space-y-1 pl-5">
-        {bullets.map((item, index) => <li key={index}>{renderInlineMarkdown(item, `bullet-${index}`)}</li>)}
-      </ul>,
-    );
-    bullets = [];
-  };
-  value.split(/\r?\n/).forEach((line, index) => {
-    const bullet = line.match(/^\s*[-*]\s+(.+)$/);
-    if (bullet) {
-      bullets.push(bullet[1]);
-      return;
-    }
-    flushBullets();
-    if (!line.trim()) {
-      blocks.push(<div key={`space-${index}`} className="h-2" />);
-      return;
-    }
-    const heading = line.match(/^#{1,3}\s+(.+)$/);
-    blocks.push(
-      heading
-        ? <p key={`heading-${index}`} className="font-semibold">{renderInlineMarkdown(heading[1], `heading-${index}`)}</p>
-        : <p key={`line-${index}`}>{renderInlineMarkdown(line, `line-${index}`)}</p>,
-    );
-  });
-  flushBullets();
-  return blocks;
-}
 
 export default function Ai2ScreenButton({
   context,
@@ -211,7 +167,7 @@ export default function Ai2ScreenButton({
                   {item.message}
                 </p>
               ))}
-              <div>{renderAnswerMarkdown(answer.answer)}</div>
+              <div>{renderAnswerMarkdown(answer.answer, answer.verification?.number_spans)}</div>
               <p className="text-xs text-slate-500">
                 [근거 상태] 거래 행 {answer.evidence?.transactions?.sent ?? 0}/{answer.evidence?.transactions?.total ?? 0}건 · 화면 조회{" "}
                 {answer.evidence?.transactions?.screen_query ?? "확인 불가"}건 · 적합{" "}

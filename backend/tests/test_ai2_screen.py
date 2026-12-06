@@ -2,15 +2,15 @@
 
 from decimal import Decimal
 
+import pytest
+
+from app.ai2_screen.claims import claims_in
+
 from app.ai2_screen.log import redact
 from app.ai2_screen.prompt import SYSTEM_PROMPT, build_messages, sanitize_context_for_model
 from app.ai2_screen.rows import _finite, _sample, sanitize_row
-from app.ai2_screen.router import (
-    _answer_row_lookup,
-    _answer_transaction_claims,
-    _answer_transaction_matches,
-    _scope_mismatches,
-)
+from app.ai2_screen.router import _scope_mismatches
+from app.ai2_screen.schemas import Ai2RowLookup
 from app.ai2_screen.verify import verify_answer
 
 
@@ -73,32 +73,29 @@ def test_scope_mismatch_warns_when_query_differs_from_signed_screen_facts():
 
 
 def test_row_lookup_only_returns_answer_numbers_and_keeps_lot_out_of_prompt_rows():
-    lookup = _answer_row_lookup(
-        "323·325번과 999번을 확인하세요.",
-        {
+    rows = {
             323: {"price": 52000, "lot_number": "12-3"},
             325: {"price": 63000, "lot_number": "45"},
             999: {"price": 100, "lot_number": "77"},
-        },
-    )
-    assert set(lookup) == {"323", "325", "999"}
-    assert lookup["323"].lot_number == "12-3"
+    }
+    _, matched = verify_answer("323·325번과 999번을 확인하세요.", {}, rows=rows)
+    assert matched == {323, 325, 999}
+    assert Ai2RowLookup.model_validate(rows[323]).lot_number == "12-3"
     assert "lot_number" not in str(sanitize_row({"lot_number": "12-3", "price": 1}, 323))
 
 
 def test_row_lookup_matches_date_amount_area_and_eok_without_false_matches():
-    lookup = _answer_row_lookup(
+    _, matched = verify_answer(
         "2021-12-03, 320,000만원(99.15㎡)과 "
         "2023-05-29 26억 5,000만원(2,260.65㎡)을 확인하세요. "
-        "2024-01-01 999만원은 찾지 못합니다.",
-        {
+        "2024-01-01 999만원은 찾지 못합니다.", {}, rows={
             12: {"contract_date": "2021-12-03", "price": 320000, "gross_area": 99.15},
             13: {"contract_date": "2021-12-03", "price": 320001, "gross_area": 99.99},
             14: {"contract_date": "2023-05-29", "price": 265000, "gross_area": 2260.65},
             15: {"contract_date": "2023-05-29", "price": 265001, "gross_area": 100},
         },
     )
-    assert set(lookup) == {"12", "14"}
+    assert matched == {12, 14}
 
 
 def test_sample_is_fixed_and_capped():
@@ -165,7 +162,7 @@ def test_log_redaction_keeps_ordinary_text_but_removes_sensitive_assignments_and
 
 
 def test_r_squared_label_mismatch_is_warning_without_rewriting():
-    verification = verify_answer(
+    verification, _ = verify_answer(
         "조정 R²는 0.24833996입니다.",
         {"facts": {"primary": {"r_squared": 0.24833996, "adj_r_squared": 0.16577124}}},
     )
@@ -174,7 +171,7 @@ def test_r_squared_label_mismatch_is_warning_without_rewriting():
 
 
 def test_adjusted_r_squared_spacing_is_not_misclassified():
-    verification = verify_answer(
+    verification, _ = verify_answer(
         "조정R² 0.1658입니다.",
         {"facts": {"primary": {"r_squared": 0.24833996, "adj_r_squared": 0.1658}}},
     )
@@ -189,34 +186,95 @@ def test_transaction_match_count_uses_date_and_amount_or_area_rows():
         14: {"contract_date": "2023-05-29", "price": 265000, "gross_area": 2260.65},
         15: {"contract_date": "2023-05-29", "price": 100, "gross_area": 100},
     }
-    assert _answer_transaction_matches(answer, lookup) == 2
-    assert set(_answer_row_lookup(answer, lookup)) == {"12", "14"}
-    verification = verify_answer(
-        answer,
-        {"facts": {}},
-        transaction_claims=_answer_transaction_claims(answer, lookup),
-    )
+    verification, matched = verify_answer(answer, {"facts": {}}, rows=lookup)
+    assert verification.transaction_matches == 2
+    assert matched == {12, 14}
     assert "2021" not in verification.unsupported_numbers
     assert "320,000" not in verification.unsupported_numbers
 
 
 def test_transaction_claims_are_matched_number_by_number_with_mixed_units():
     answer = "2025-05-29 265억, 2,260.65㎡, 그리고 99,999만원을 함께 확인합니다."
-    lookup = {
-        312: {
-            "contract_date": "2025-05-29",
-            "price": 2650000,
-            "gross_area": 2260.65,
-            "land_area": 9545,
-        }
+    lookup = {312: {"contract_date": "2025-05-29", "price": 2650000, "gross_area": 2260.65, "land_area": 9545}}
+    verification, matched = verify_answer(answer, {"facts": {}}, rows=lookup)
+    assert matched == {312}
+    assert verification.transaction_matches == 1
+    assert [item.value for item in verification.items if item.kind == "row_mismatch"] == ["99,999만원"]
+
+
+@pytest.mark.parametrize(("text", "kind", "value"), [
+    ("35억 6,364만원", "price", 356364),
+    ("9억 183만원", "price", 90183),
+    ("3억", "price", 30000),
+    ("1,892만원/㎡", "unit_price", 1892),
+    ("약 215만원", "price", 215),
+    ("1,820만원", "price", 1820),
+    ("2.5억 원", "price", 25000),
+    ("1억 2,345만 원", "price", 12345),
+    ("㎡당 약 215만원", "unit_price", 215),
+    ("214.81만원 / m²", "unit_price", 214.81),
+    ("0만원", "price", 0),
+    ("-3억 2,000만원", "price", -32000),
+])
+def test_korean_money_is_a_single_claim(text, kind, value):
+    (claim,) = claims_in(text)
+    assert claim.kind == kind
+    assert claim.value == value
+
+
+def test_displayed_precision_and_date_plus_unit_price():
+    rows = {
+        40: {"contract_date": "2024-05-23", "price": 356364, "unit_price_gross": 214.81},
+        20: {"contract_date": "2025-05-23", "price": 1396420, "unit_price_gross": 1891.93},
+        21: {"contract_date": "2025-05-23", "unit_price_gross": 1521.02},
     }
-    verification = verify_answer(
-        answer,
-        {"facts": {}},
-        transaction_claims=_answer_transaction_claims(answer, lookup),
+    answer = "2024-05-23 215만원/㎡, 2025-05-23 1,892만원/㎡."
+    verification, matched = verify_answer(answer, {}, rows=rows)
+    assert matched == {20, 40}
+    assert verification.transaction_matches == 2
+    assert [span.kind for span in verification.number_spans] == ["row_match", "row_match"]
+
+
+def test_today_four_wrong_prices_in_original_answer():
+    answer = (
+        "- **업무시설**: 2024-05-23 거래는 1,658.95㎡, 연식 51년, 3억 5,636만원(㎡당 약 215만원)입니다. "
+        "2026-04-22 거래는 1,146㎡, 연식 41년, 9억 183만원(㎡당 약 787만원)으로, 연면적은 같은 규모대지만 총액과 단가가 크게 다릅니다.\\n"
+        "- **제1종 근린생활시설**: 2025-05-23 거래는 738.12㎡, 연식 25년, 13억 9,642만원(㎡당 약 1,892만원)입니다. "
+        "2022-12-13 거래는 1,517.37㎡, 연식 29년, 6억 5,200만원(㎡당 약 430만원)으로, 연식은 비슷하지만 규모와 단가 차이가 큽니다."
     )
-    assert _answer_transaction_matches(answer, lookup) == 1
-    assert set(verification.unsupported_numbers) == {"99,999"}
+    rows = {
+        40: {"contract_date": "2024-05-23", "price": 356364, "gross_area": 1658.95, "unit_price_gross": 214.81, "building_age": 51},
+        5: {"contract_date": "2026-04-22", "price": 901830, "gross_area": 1146, "unit_price_gross": 786.937173, "building_age": 41},
+        21: {"contract_date": "2025-05-23", "price": 1396421, "gross_area": 738.12, "unit_price_gross": 1891.861757, "building_age": 25},
+        51: {"contract_date": "2022-12-13", "price": 652000, "gross_area": 1517.37, "unit_price_gross": 429.690847, "building_age": 29},
+    }
+    verification, matched = verify_answer(answer, {}, rows=rows)
+    assert matched == set(rows)
+    mismatches = [item for item in verification.items if item.kind == "row_mismatch"]
+    assert [item.value for item in mismatches] == ["3억 5,636만원", "9억 183만원", "13억 9,642만원", "6억 5,200만원"]
+    assert mismatches[0].row_values == {"40": {"price": 356364}}
+    assert sum(span.kind == "row_mismatch" for span in verification.number_spans) == 4
+
+
+def test_explicit_row_takes_precedence_and_spans_use_utf16():
+    answer = "📊 40번 거래 3억 5,636만원, 998.47㎡"
+    rows = {40: {"price": 356364, "gross_area": 100}, 41: {"price": 35636}}
+    verification, matched = verify_answer(answer, {"facts": {"n": 35636}}, rows=rows)
+    assert matched == {40}
+    assert len(verification.number_spans) == 2
+    assert verification.number_spans[0].start == answer.index("3억") + 1
+    assert all(span.kind == "row_mismatch" for span in verification.number_spans)
+
+
+def test_korean_date_or_row_anchor_prevents_a_wrong_price_from_matching_another_row():
+    rows = {
+        40: {"contract_date": "2024-05-23", "price": 356364},
+        41: {"contract_date": "2024-06-21", "price": 35636},
+    }
+    for answer in ("2024년 5월 23일 3억 5,636만원", "행 40 · 3억 5,636만원", "#40 3억 5,636만원"):
+        verification, linked = verify_answer(answer, {}, rows=rows)
+        assert linked == {40}
+        assert [span.kind for span in verification.number_spans] == ["row_mismatch"]
 
 
 def _route_app():
