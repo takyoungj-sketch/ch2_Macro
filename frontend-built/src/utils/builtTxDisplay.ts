@@ -82,6 +82,10 @@ export function builtTxLotMatches(r: BuiltTransactionRow, query: string): boolea
   return [display.text, r.lot_number?.trim() || null].some((value) => value?.toLowerCase().includes(q));
 }
 
+export function builtTxHasRecoveredLot(rows: readonly BuiltTransactionRow[]): boolean {
+  return rows.some((row) => builtTxLotDisplay(row).recovered);
+}
+
 /** 실거래 신고의 건축연도. 없으면 null. 대장 사용승인연도는 넣지 않는다. */
 export function builtTxBuildingYear(r: BuiltTransactionRow): number | null {
   if (r.building_year != null) return r.building_year;

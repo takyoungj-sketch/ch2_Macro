@@ -6,6 +6,7 @@ import {
   APPROVE_YEAR_MARK,
   builtTxAdminCols,
   builtTxDisplayedYear,
+  builtTxHasRecoveredLot,
   builtTxLotDisplay,
   builtTxLotMatches,
   builtTxSortValue,
@@ -505,7 +506,7 @@ export default function BuiltTransactionTable({
   };
 
   const showAssetCol = isUnifiedAsset(assetType);
-  const hasRecoveredLot = useMemo(() => items.some((row) => builtTxLotDisplay(row).recovered), [items]);
+  const hasRecoveredLot = builtTxHasRecoveredLot(pageRows);
 
   return (
     <div className="space-y-2 flex flex-col flex-1 min-h-0">
@@ -861,7 +862,10 @@ export default function BuiltTransactionTable({
                               <sup
                                 data-lot-recovered
                                 aria-label="추정"
-                                className="ml-0.5 text-slate-400 dark:text-slate-500"
+                                className={clsx(
+                                  "ml-0.5 text-slate-600",
+                                  r.id === selectedRowId ? "dark:!text-slate-300" : "dark:text-slate-400",
+                                )}
                               >
                                 추
                               </sup>

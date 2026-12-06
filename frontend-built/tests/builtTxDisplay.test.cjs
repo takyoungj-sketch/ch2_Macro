@@ -53,3 +53,10 @@ test("지번 정렬값은 표시값이고 검색은 복원·원자료 모두 일
   assert.equal(display.builtTxLotMatches(originalOnly, "7**"), true);
   assert.equal(display.builtTxLotMatches(recovered, "없는지번"), false);
 });
+
+test("범례는 현재 페이지의 복원 지번 유무로만 표시한다", () => {
+  assert.equal(display.builtTxHasRecoveredLot([]), false);
+  assert.equal(display.builtTxHasRecoveredLot([originalOnly]), false);
+  assert.equal(display.builtTxHasRecoveredLot([recovered]), true);
+  assert.equal(display.builtTxHasRecoveredLot([originalOnly, recovered]), true);
+});
