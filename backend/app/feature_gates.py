@@ -22,6 +22,7 @@ RENT_REGRESSION = "rent_regression"
 LAND_REGRESSION = "land_regression"
 LAND_LEDGER_LINK = "land_ledger_link"
 COLLECTIVE_NEXT = "collective_next"
+AI2_SCREEN = "ai2_screen"
 
 MODES = ("public", "admin", "off")
 
@@ -31,6 +32,8 @@ FEATURES: dict[str, str] = {
     LAND_REGRESSION: "admin",
     LAND_LEDGER_LINK: "admin",
     COLLECTIVE_NEXT: "admin",
+    # AI2 화면 실험은 명시적으로 FEATURE_AI2_SCREEN=admin 으로 켠다.
+    AI2_SCREEN: "off",
 }
 
 HIDDEN_DETAIL = "아직 공개하지 않은 기능입니다."

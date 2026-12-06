@@ -222,6 +222,7 @@ function builtScope(raw: unknown) {
   }
   put(copy, "include_partial", flag(source.include_partial));
   put(copy, "partial_tx_count", finite(source.partial_tx_count));
+  put(copy, "scope_n_tx", finite(source.scope_n_tx));
   put(copy, "exclude_direct_trades", flag(source.exclude_direct_trades));
   put(copy, "direct_tx_excluded", finite(source.direct_tx_excluded));
   return filled(copy);

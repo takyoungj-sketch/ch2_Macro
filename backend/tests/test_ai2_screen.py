@@ -1,0 +1,415 @@
+"""AI2 화면 근거·표본·검증의 회귀 시험."""
+
+from decimal import Decimal
+import json
+
+import pytest
+
+from app.ai2_screen.claims import claims_in
+
+from app.ai2_screen.evidence import with_built_labels
+from app.ai2_screen.log import redact
+from app.ai2_screen.prompt import SYSTEM_PROMPT, build_messages, sanitize_context_for_model
+from app.ai2_screen.rows import _finite, _sample, sanitize_row
+from app.ai2_screen.router import _scope_mismatches
+from app.ai2_screen.schemas import Ai2RowLookup
+from app.ai2_screen.verify import verify_answer
+
+
+def test_system_prompt_keeps_the_approved_opening_and_negative_rules():
+    assert SYSTEM_PROMPT.startswith("CH2 Macro의 관리자 전용 분석 보조입니다. 사용자는 감정평가사입니다.")
+    assert "결정계수(R²)와 조정 결정계수(조정 R²)는 다른 지표입니다." in SYSTEM_PROMPT
+    assert "행동" not in SYSTEM_PROMPT
+
+
+def test_transaction_sanitizer_removes_identifiers_and_assigns_row_number():
+    row = sanitize_row(
+        {
+            "id": 99,
+            "addr1": "충청북도",
+            "display_address": "삭제 대상",
+            "transaction_hash": "secret",
+            "buyer_type": "private",
+            "asset_type": "commercial",
+            "contract_year": 2024,
+            "contract_month": 3,
+            "price": 1000,
+            "gross_area": 50,
+        },
+        7,
+    )
+    serialized = str(row)
+    assert row["row_no"] == 7
+    assert row["unit_price"] == 20.0
+    assert row["partial_ownership"] == "아니오"
+    assert all(value not in serialized for value in ("99", "삭제 대상", "secret", "private"))
+
+
+def test_finite_accepts_decimal_and_numeric_text_but_not_bool_or_non_finite():
+    assert _finite(Decimal("1234.5")) == 1234.5
+    assert _finite("678.25") == 678.25
+    assert _finite(12) == 12
+    assert _finite(True) is None
+    assert _finite("NaN") is None
+
+
+def test_scope_mismatch_warns_when_query_differs_from_signed_screen_facts():
+    context = type(
+        "Context",
+        (),
+        {
+            "facts": {
+                "analysis_scope": {
+                    "include_partial": False,
+                    "exclude_direct_trades": False,
+                    "sample_filters": {"exclude_outliers_iqr": False, "outlier_iqr_multiplier": 1.5},
+                }
+            }
+        },
+    )()
+    messages = _scope_mismatches(
+        context,
+        {"include_partial": True, "exclude_direct_trades": True, "exclude_outliers_iqr": True, "outlier_iqr_multiplier": 3},
+    )
+    assert len(messages) == 4
+
+
+def test_row_lookup_only_returns_answer_numbers_and_keeps_lot_out_of_prompt_rows():
+    rows = {
+            323: {"price": 52000, "lot_number": "12-3"},
+            325: {"price": 63000, "lot_number": "45"},
+            999: {"price": 100, "lot_number": "77"},
+    }
+    _, matched = verify_answer("323·325번과 999번을 확인하세요.", {}, rows=rows)
+    assert matched == {323, 325, 999}
+    assert Ai2RowLookup.model_validate(rows[323]).lot_number == "12-3"
+    assert "lot_number" not in str(sanitize_row({"lot_number": "12-3", "price": 1}, 323))
+
+
+def test_row_lookup_matches_date_amount_area_and_eok_without_false_matches():
+    _, matched = verify_answer(
+        "2021-12-03, 320,000만원(99.15㎡)과 "
+        "2023-05-29 26억 5,000만원(2,260.65㎡)을 확인하세요. "
+        "2024-01-01 999만원은 찾지 못합니다.", {}, rows={
+            12: {"contract_date": "2021-12-03", "price": 320000, "gross_area": 99.15},
+            13: {"contract_date": "2021-12-03", "price": 320001, "gross_area": 99.99},
+            14: {"contract_date": "2023-05-29", "price": 265000, "gross_area": 2260.65},
+            15: {"contract_date": "2023-05-29", "price": 265001, "gross_area": 100},
+        },
+    )
+    assert matched == {12, 14}
+
+
+def test_sample_is_fixed_and_capped():
+    rows = [{"id": index, "price": index, "gross_area": 1} for index in range(2_100)]
+    first, total = _sample(rows, "same-screen")
+    second, second_total = _sample(rows, "same-screen")
+    assert total == second_total == 2_100
+    assert len(first) == len(second) == 2_000
+    assert [row["id"] for row in first] == [row["id"] for row in second]
+
+
+def test_prompt_order_is_screen_rows_images_question():
+    messages = build_messages(
+        context={"app": "built", "facts": {"primary": {"n": 1}}},
+        rows=[{"row_no": 1, "price": 10, "features": {}}],
+        total_rows=1,
+        question="질문",
+        images=[("image/png", b"\x89PNG\r\n\x1a\n")],
+    )
+    content = messages[1]["content"]
+    assert content[0]["text"].startswith("현재 화면의 통계·회귀 결과")
+    assert content[1]["type"] == "image_url"
+    assert content[2]["text"] == "사용자 질문:\n질문"
+
+
+def test_model_context_sanitizer_removes_forbidden_fields_recursively():
+    context = {
+        "app": "built",
+        "panel": "RegressionCard",
+        "facts": {
+            "primary": {"r_squared": 0.2},
+            "display_address": "SECRET-ADDRESS",
+            "nested": {"transaction_id": "SECRET-ID", "safe_number": 123},
+            "unknown": "drop this",
+        },
+        "unexpected": "drop this too",
+    }
+    sanitized = sanitize_context_for_model(context)
+    serialized = str(sanitized)
+    assert "SECRET-ADDRESS" not in serialized
+    assert "SECRET-ID" not in serialized
+    assert "unknown" not in serialized
+    assert "unexpected" not in serialized
+    assert sanitized["facts"]["primary"]["r_squared"] == 0.2
+    messages = build_messages(
+        context=context,
+        rows=[],
+        total_rows=0,
+        question="질문",
+        images=[],
+    )
+    assert "SECRET-ADDRESS" not in str(messages)
+    assert "SECRET-ID" not in str(messages)
+
+
+def test_log_redaction_keeps_ordinary_text_but_removes_sensitive_assignments_and_lookup_values():
+    raw = "거래 323번, 금액 320,000만원, transaction_id=SECRET-ID, 12-3번지"
+    redacted = redact(raw, ("청주시 읍면동 12-3", "12-3"))
+    assert "323번" in redacted
+    assert "320,000만원" in redacted
+    assert "SECRET-ID" not in redacted
+    assert "12-3번지" not in redacted
+    assert "청주시 읍면동 12-3" not in redact("청주시 읍면동 12-3", ("청주시 읍면동 12-3",))
+
+
+def test_r_squared_label_mismatch_is_warning_without_rewriting():
+    verification, _ = verify_answer(
+        "조정 R²는 0.24833996입니다.",
+        {"facts": {"primary": {"r_squared": 0.24833996, "adj_r_squared": 0.16577124}}},
+    )
+    assert verification.status == "warning"
+    assert any(item.kind == "r_squared_label" for item in verification.items)
+
+
+def test_adjusted_r_squared_spacing_is_not_misclassified():
+    verification, _ = verify_answer(
+        "조정R² 0.1658입니다.",
+        {"facts": {"primary": {"r_squared": 0.24833996, "adj_r_squared": 0.1658}}},
+    )
+    assert verification.status == "pass"
+    assert not any(item.kind == "r_squared_label" for item in verification.items)
+
+
+def test_transaction_match_count_uses_date_and_amount_or_area_rows():
+    answer = "2021-12-03 320,000만원(99.15㎡), 2023-05-29 26억 5,000만원을 확인합니다."
+    lookup = {
+        12: {"contract_date": "2021-12-03", "price": 320000, "gross_area": 99.15},
+        14: {"contract_date": "2023-05-29", "price": 265000, "gross_area": 2260.65},
+        15: {"contract_date": "2023-05-29", "price": 100, "gross_area": 100},
+    }
+    verification, matched = verify_answer(answer, {"facts": {}}, rows=lookup)
+    assert verification.transaction_matches == 2
+    assert matched == {12, 14}
+    assert "2021" not in verification.unsupported_numbers
+    assert "320,000" not in verification.unsupported_numbers
+
+
+def test_transaction_claims_are_matched_number_by_number_with_mixed_units():
+    answer = "2025-05-29 265억, 2,260.65㎡, 그리고 99,999만원을 함께 확인합니다."
+    lookup = {312: {"contract_date": "2025-05-29", "price": 2650000, "gross_area": 2260.65, "land_area": 9545}}
+    verification, matched = verify_answer(answer, {"facts": {}}, rows=lookup)
+    assert matched == {312}
+    assert verification.transaction_matches == 1
+    assert [item.value for item in verification.items if item.kind == "row_mismatch"] == ["99,999만원"]
+
+
+@pytest.mark.parametrize(("text", "kind", "value"), [
+    ("35억 6,364만원", "price", 356364),
+    ("9억 183만원", "price", 90183),
+    ("3억", "price", 30000),
+    ("1,892만원/㎡", "unit_price", 1892),
+    ("약 215만원", "price", 215),
+    ("1,820만원", "price", 1820),
+    ("2.5억 원", "price", 25000),
+    ("1억 2,345만 원", "price", 12345),
+    ("㎡당 약 215만원", "unit_price", 215),
+    ("214.81만원 / m²", "unit_price", 214.81),
+    ("0만원", "price", 0),
+    ("-3억 2,000만원", "price", -32000),
+])
+def test_korean_money_is_a_single_claim(text, kind, value):
+    (claim,) = claims_in(text)
+    assert claim.kind == kind
+    assert claim.value == value
+
+
+def test_displayed_precision_and_date_plus_unit_price():
+    rows = {
+        40: {"contract_date": "2024-05-23", "price": 356364, "unit_price_gross": 214.81},
+        20: {"contract_date": "2025-05-23", "price": 1396420, "unit_price_gross": 1891.93},
+        21: {"contract_date": "2025-05-23", "unit_price_gross": 1521.02},
+    }
+    answer = "2024-05-23 215만원/㎡, 2025-05-23 1,892만원/㎡."
+    verification, matched = verify_answer(answer, {}, rows=rows)
+    assert matched == {20, 40}
+    assert verification.transaction_matches == 2
+    assert [span.kind for span in verification.number_spans] == ["row_match", "row_match"]
+
+
+def test_today_four_wrong_prices_in_original_answer():
+    answer = (
+        "- **업무시설**: 2024-05-23 거래는 1,658.95㎡, 연식 51년, 3억 5,636만원(㎡당 약 215만원)입니다. "
+        "2026-04-22 거래는 1,146㎡, 연식 41년, 9억 183만원(㎡당 약 787만원)으로, 연면적은 같은 규모대지만 총액과 단가가 크게 다릅니다.\\n"
+        "- **제1종 근린생활시설**: 2025-05-23 거래는 738.12㎡, 연식 25년, 13억 9,642만원(㎡당 약 1,892만원)입니다. "
+        "2022-12-13 거래는 1,517.37㎡, 연식 29년, 6억 5,200만원(㎡당 약 430만원)으로, 연식은 비슷하지만 규모와 단가 차이가 큽니다."
+    )
+    rows = {
+        40: {"contract_date": "2024-05-23", "price": 356364, "gross_area": 1658.95, "unit_price_gross": 214.81, "building_age": 51},
+        5: {"contract_date": "2026-04-22", "price": 901830, "gross_area": 1146, "unit_price_gross": 786.937173, "building_age": 41},
+        21: {"contract_date": "2025-05-23", "price": 1396421, "gross_area": 738.12, "unit_price_gross": 1891.861757, "building_age": 25},
+        51: {"contract_date": "2022-12-13", "price": 652000, "gross_area": 1517.37, "unit_price_gross": 429.690847, "building_age": 29},
+    }
+    verification, matched = verify_answer(answer, {}, rows=rows)
+    assert matched == set(rows)
+    mismatches = [item for item in verification.items if item.kind == "row_mismatch"]
+    assert [item.value for item in mismatches] == ["3억 5,636만원", "9억 183만원", "13억 9,642만원", "6억 5,200만원"]
+    assert mismatches[0].row_values == {"40": {"price": 356364}}
+    assert sum(span.kind == "row_mismatch" for span in verification.number_spans) == 4
+
+
+def test_explicit_row_takes_precedence_and_spans_use_utf16():
+    answer = "📊 40번 거래 3억 5,636만원, 998.47㎡"
+    rows = {40: {"price": 356364, "gross_area": 100}, 41: {"price": 35636}}
+    verification, matched = verify_answer(answer, {"facts": {"n": 35636}}, rows=rows)
+    assert matched == {40}
+    assert len(verification.number_spans) == 2
+    assert verification.number_spans[0].start == answer.index("3억") + 1
+    assert all(span.kind == "row_mismatch" for span in verification.number_spans)
+
+
+def test_korean_date_or_row_anchor_prevents_a_wrong_price_from_matching_another_row():
+    rows = {
+        40: {"contract_date": "2024-05-23", "price": 356364},
+        41: {"contract_date": "2024-06-21", "price": 35636},
+    }
+    for answer in ("2024년 5월 23일 3억 5,636만원", "행 40 · 3억 5,636만원", "#40 3억 5,636만원"):
+        verification, linked = verify_answer(answer, {}, rows=rows)
+        assert linked == {40}
+        assert [span.kind for span in verification.number_spans] == ["row_mismatch"]
+
+
+def test_multiple_trades_on_a_single_date_can_have_different_area_values():
+    rows = {
+        37: {"contract_date": "2024-06-12", "gross_area": 227.55, "land_area": 260},
+        38: {"contract_date": "2024-06-12", "gross_area": 63, "land_area": 260},
+    }
+    answer = "2024년 6월 12일 거래 2건은 대지면적 260㎡가 같지만, 연면적은 227.55㎡와 63㎡입니다."
+    verification, linked = verify_answer(answer, {}, rows=rows)
+    assert linked == {37, 38}
+    assert not any(item.kind == "row_mismatch" for item in verification.items)
+
+
+def _route_app():
+    from fastapi import FastAPI
+
+    from app.ai2_screen.router import router
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    return app
+
+
+def test_status_is_closed_when_feature_gate_is_off(monkeypatch):
+    from app.admin_auth import require_admin_access
+    from fastapi.testclient import TestClient
+
+    app = _route_app()
+    app.dependency_overrides[require_admin_access] = lambda: None
+    monkeypatch.setenv("FEATURE_AI2_SCREEN", "off")
+    assert TestClient(app).get("/api/lab/ai2/status").status_code == 403
+
+
+def test_status_rejects_anonymous_and_allows_qa_admin(monkeypatch):
+    from app.config import settings
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("FEATURE_AI2_SCREEN", "admin")
+    app = _route_app()
+    client = TestClient(app)
+    assert client.get("/api/lab/ai2/status").status_code == 401
+    monkeypatch.setattr(settings, "qa_audit_token", "test-ai2-token")
+    assert client.get(
+        "/api/lab/ai2/status",
+        headers={"X-Qa-Audit-Token": "test-ai2-token"},
+    ).status_code == 200
+
+
+def test_status_rejects_general_member(monkeypatch):
+    import app.admin_auth as admin_auth
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("FEATURE_AI2_SCREEN", "admin")
+    monkeypatch.setattr(admin_auth, "caller_role", lambda _request: "member")
+    assert TestClient(_route_app()).get("/api/lab/ai2/status").status_code == 403
+
+
+def test_non_admin_ask_does_not_call_model(monkeypatch):
+    import app.ai2_screen.router as ai2_router
+    from fastapi.testclient import TestClient
+
+    calls = []
+    monkeypatch.setenv("FEATURE_AI2_SCREEN", "admin")
+    monkeypatch.setattr(ai2_router, "call", lambda **_: calls.append(True))
+    client = TestClient(_route_app())
+    response = client.post(
+        "/api/lab/ai2/ask",
+        data={"question": "질문", "context_json": "{}", "query_scope_json": "{}"},
+    )
+    assert response.status_code == 401
+    assert calls == []
+
+
+@pytest.mark.parametrize(("scale", "target", "area"), [
+    ("linear", "원값(만원)", "원값(㎡)"),
+    ("log", "자연로그(만원 원값)", "원값(㎡)"),
+    ("loglog", "자연로그(만원 원값)", "자연로그(㎡ 원값)"),
+])
+def test_model_evidence_reports_transforms_for_displayed_regression(scale, target, area):
+    context = {"facts": {"primary": {"coefficients": [
+        {"name": "const"}, {"name": "gross_area"}, {"name": "assessed_land_price"}, {"name": "zone_sample"},
+    ]}}}
+    enriched = with_built_labels(context, {"regression": {"response_scale": scale}})
+    messages = build_messages(context=enriched, rows=[sanitize_row({}, 1)], total_rows=1, question="질문", images=[])
+    text = messages[1]["content"][0]["text"]
+    facts = json.loads(text.splitlines()[1])["facts"]
+    assert facts["regression_transforms"] == {
+        "종속변수 거래금액": target,
+        "연면적": area,
+        "개별공시지가": "자연로그(원/㎡ 원값)",
+        "용도지역": "기준 범주 대비 더미",
+    }
+    assert "대지면적" not in facts["regression_transforms"]
+    assert "assessed_land_price(원/㎡)" in text
+
+
+def test_missing_or_unfitted_model_does_not_invent_transforms():
+    context = {"facts": {"primary": {"coefficients": []}}}
+    enriched = with_built_labels(context, {"regression": {"response_scale": "loglog"}})
+    assert "regression_transforms" not in enriched["facts"]
+
+
+def test_list_markers_are_ignored_and_original_answer_offsets_are_retained():
+    answer = "📊 분석\n1. 금액 356,364만원\n2) 3.5 확인\n**3. 근거 없는 값** 991"
+    verification, _ = verify_answer(answer, {"facts": {"coefficient": 3.5}}, rows={40: {"price": 356364}})
+    assert verification.unsupported_numbers == ["991"]
+    assert len(verification.number_spans) == 3
+    assert verification.number_spans[0].start == answer.index("356,364") + 1
+
+
+def test_row_and_quantity_ranges_match_only_supported_endpoints():
+    rows = {
+        3: {"gross_area": 60.1, "price": 30000, "contract_date": "2021-05-01"},
+        7: {"gross_area": 70.1, "price": 40000, "contract_date": "2026-04-01"},
+    }
+    verification, matched = verify_answer("3번부터 7번까지 면적 60~70㎡, 금액 3~4억입니다.\n2021년부터 2026년까지", {}, rows=rows)
+    assert matched == {3, 7}
+    assert verification.unsupported_numbers == []
+    assert all(span.kind == "row_match" for span in verification.number_spans)
+    partial, _ = verify_answer("60~77㎡", {}, rows=rows)
+    assert partial.unsupported_numbers == ["77㎡"]
+
+
+def test_contract_year_endpoints_can_match_the_query_period():
+    context = {"scope": {"period": {"contract_year_from": 2021, "as_of_month": "2026-10"}}}
+    verification, _ = verify_answer("2021~2026년", context)
+    assert [span.kind for span in verification.number_spans] == ["evidence_match", "evidence_match"]
+
+
+def test_list_marker_does_not_replace_explicit_row_anchor_in_price_mismatch():
+    answer = "1. 40번 거래 3억 5,636만원"
+    rows = {40: {"price": 356364}, 41: {"price": 35636}}
+    verification, matched = verify_answer(answer, {}, rows=rows)
+    assert matched == {40}
+    assert [span.kind for span in verification.number_spans] == ["row_mismatch"]
+    assert verification.items[0].row_values == {"40": {"price": 356364}}

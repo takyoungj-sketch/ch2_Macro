@@ -1,0 +1,195 @@
+"""AI2 prompt 조립과 이미지 message 변환."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from typing import Any
+
+
+_MODEL_CONTEXT_KEYS = ("app", "panel", "purpose", "scope", "facts", "explain")
+_MODEL_SCOPE_KEYS = (
+    "region_label",
+    "region_codes",
+    "asset_type",
+    "filters",
+    "region_level",
+    "region_code_count",
+    "period",
+    "as_of_month",
+    "stats_reference_date",
+)
+_MODEL_FACT_KEYS = (
+    "response_scale",
+    "regression_transforms",
+    "scatter_tab",
+    "include_partial",
+    "partial_tx_count",
+    "primary",
+    "analysis_scope",
+    "partial_regressions",
+    "correlations",
+    "scatter_axis",
+    "comparisons",
+)
+_MODEL_EXPLAIN_KEYS = (
+    "spec_id",
+    "spec_version",
+    "title",
+    "summary",
+    "formula",
+    "index_rule",
+    "reference",
+    "floor_groups",
+    "controls",
+    "interpretation",
+    "limitations",
+    "interpretation_hints",
+    "presets",
+)
+_FORBIDDEN_CONTEXT_KEY = re.compile(
+    r"(?i)(?:address|주소|지번|소재지|addr[1-5]|display_address|lot|parcel|road|"
+    r"(^|_)id$|(^|_)hash$|transaction_id|transaction_hash|building_key|"
+    r"buyer|seller|^recovered_)"
+)
+_PARCEL_VALUE = re.compile(
+    r"(?<!\d)(?:산\s*\d+(?:-\d+)?|\d{1,5}(?:-\d{1,5})?\s*번지)(?!\d)"
+)
+_DROP = object()
+
+
+def _sanitize_model_value(value: Any, key: str | None = None) -> Any:
+    if key and _FORBIDDEN_CONTEXT_KEY.search(key):
+        return _DROP
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for child_key, child_value in value.items():
+            sanitized = _sanitize_model_value(child_value, str(child_key))
+            if sanitized is not _DROP:
+                result[str(child_key)] = sanitized
+        return result
+    if isinstance(value, list):
+        return [
+            sanitized
+            for item in value
+            if (sanitized := _sanitize_model_value(item)) is not _DROP
+        ]
+    if isinstance(value, str):
+        return _PARCEL_VALUE.sub("[지번 제거]", value)
+    return value
+
+
+def sanitize_context_for_model(context: dict[str, Any]) -> dict[str, Any]:
+    """모델에 보낼 화면 근거를 허용 키와 비식별 값으로 새로 만든다."""
+    if not isinstance(context, dict):
+        return {}
+    result: dict[str, Any] = {}
+    for key in _MODEL_CONTEXT_KEYS:
+        if key not in context:
+            continue
+        value = context[key]
+        if key == "scope" and isinstance(value, dict):
+            value = {child_key: value[child_key] for child_key in _MODEL_SCOPE_KEYS if child_key in value}
+        elif key == "facts" and isinstance(value, dict):
+            value = {child_key: value[child_key] for child_key in _MODEL_FACT_KEYS if child_key in value}
+        elif key == "explain" and isinstance(value, dict):
+            value = {child_key: value[child_key] for child_key in _MODEL_EXPLAIN_KEYS if child_key in value}
+        sanitized = _sanitize_model_value(value, key)
+        if sanitized is not _DROP:
+            result[key] = sanitized
+    return result
+
+
+SYSTEM_PROMPT = """CH2 Macro의 관리자 전용 분석 보조입니다. 사용자는 감정평가사입니다.
+이번 요청에는 세 가지 자료가 있습니다. (1) 현재 화면의 통계·회귀 결과(서버가 계산한 값), (2) 같은 조회 조건의 거래 목록(지번·주소를 뺀 행, 전체 N건 중 n건), (3) 사용자가 첨부한 화면 캡처(있을 때).
+거래 목록의 각 행은 머리줄의 항목 순서를 따릅니다. price는 거래금액(만원), price_text는 같은 금액의 억·만원 표기입니다. area_sqm은 연면적(㎡), land_area는 대지면적(㎡)입니다. unit_price_gross와 unit_price_land는 각각 연면적과 대지면적 기준 단가(만원/㎡)이며, assessed_land_price는 개별공시지가(원/㎡), fit은 현재 회귀 적합 포함 여부입니다.
+개별 부동산의 적정가격을 확정하거나 매수·매도를 권유하지 않습니다. 미래 가격을 단정하지 않습니다. 자료에 없는 수치를 지어내지 않습니다.
+p값을 우연일 확률이나 귀무가설이 참일 확률로 말하지 않습니다. 결정계수(R²)와 조정 결정계수(조정 R²)는 다른 지표입니다.
+연관과 원인, 단가와 총액, 통제한 관계와 실제 분포는 다릅니다. 금리·정책·뉴스 같은 외부 자료는 조회하지 않았습니다.
+지번·주소·원본 식별자를 추측하거나 복원하지 않습니다."""
+
+
+def _csv_rows(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return "(거래 행 없음)"
+    headers = [
+        "row_no",
+        "period",
+        "asset_type",
+        "price(만원)",
+        "price_text",
+        "area_sqm(㎡, 연면적)",
+        "land_area(㎡, 대지면적)",
+        "unit_price_gross(만원/㎡, 연면적 기준)",
+        "unit_price_land(만원/㎡, 대지면적 기준)",
+        "zone_type",
+        "assessed_land_price(원/㎡)",
+        "fit",
+        "transaction_type",
+        "partial_ownership",
+        "features",
+    ]
+    lines = ["|".join(headers)]
+    for row in rows:
+        features = json.dumps(row.get("features") or {}, ensure_ascii=False, separators=(",", ":"))
+        values = [
+            row.get("row_no"),
+            row.get("period"),
+            row.get("asset_type"),
+            row.get("price"),
+            row.get("price_text"),
+            row.get("area_sqm"),
+            row.get("land_area"),
+            row.get("unit_price"),
+            row.get("unit_price_land"),
+            row.get("zone_type"),
+            row.get("assessed_land_price"),
+            row.get("fit"),
+            row.get("transaction_type"),
+            row.get("partial_ownership"),
+            features,
+        ]
+        lines.append("|".join("" if value is None else str(value).replace("|", " ") for value in values))
+    return "\n".join(lines)
+
+
+def build_text_parts(
+    *,
+    context: dict[str, Any],
+    rows: list[dict[str, Any]],
+    total_rows: int,
+) -> tuple[str, str]:
+    screen = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+    evidence = (
+        "현재 화면의 통계·회귀 결과:\n"
+        + screen
+        + "\n\n같은 조회 조건의 거래 목록 "
+        + f"(전체 {total_rows}건 중 {len(rows)}건):\n"
+        + _csv_rows(rows)
+    )
+    return evidence, "사용자 질문:\n"
+
+
+def build_messages(
+    *,
+    context: dict[str, Any],
+    rows: list[dict[str, Any]],
+    total_rows: int,
+    question: str,
+    images: list[tuple[str, bytes]],
+) -> list[dict[str, Any]]:
+    safe_context = sanitize_context_for_model(context)
+    evidence, question_label = build_text_parts(context=safe_context, rows=rows, total_rows=total_rows)
+    content: list[dict[str, Any]] = [{"type": "text", "text": evidence}]
+    for mime, data in images:
+        encoded = base64.b64encode(data).decode("ascii")
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{encoded}", "detail": "high"},
+            }
+        )
+    content.append({"type": "text", "text": question_label + question})
+    return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}]
+
