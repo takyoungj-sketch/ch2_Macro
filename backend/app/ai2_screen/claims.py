@@ -18,6 +18,7 @@ _TOKEN = re.compile(
     rf"|(?P<assessed>(?<![\d.,]){_NUM}\s*원\s*/\s*(?:㎡|m²|m2))"
     rf"|(?P<area>(?<![\d.,]){_NUM}\s*(?:㎡|m²|m2)(?!\s*당))"
     rf"|(?P<age>(?<![\d.,])\d{{1,3}}(?:\.\d+)?\s*년)"
+    rf"|(?P<count>(?<![\d.,])\d{{1,5}}\s*건)"
     rf"|(?P<number>(?<![\w.])-?{_NUM}%?)"
 )
 _MONEY_LABEL = re.compile(r"(개별공시지가|공시지가|연면적|대지면적|대지|연면적 기준|대지면적 기준)\s*[:=]?\s*(?:약\s*)?$")
@@ -149,5 +150,9 @@ def linked_rows(group: list[Claim], lookup: dict[int, dict]) -> dict[int, dict]:
             continue
         for number in matching_rows(claim, rows):
             scores[number] += 1
-    best = max(scores.values(), default=0)
-    return {number: rows[number] for number, score in scores.items() if best and score == best}
+    stated_count = max((int(claim.value) for claim in group if claim.kind == "count"), default=1)
+    positive = sorted((score for score in scores.values() if score > 0), reverse=True)
+    if not positive:
+        return {}
+    threshold = positive[min(max(1, stated_count), len(positive)) - 1]
+    return {number: rows[number] for number, score in scores.items() if score >= threshold}

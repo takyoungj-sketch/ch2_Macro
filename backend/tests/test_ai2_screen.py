@@ -277,6 +277,17 @@ def test_korean_date_or_row_anchor_prevents_a_wrong_price_from_matching_another_
         assert [span.kind for span in verification.number_spans] == ["row_mismatch"]
 
 
+def test_multiple_trades_on_a_single_date_can_have_different_area_values():
+    rows = {
+        37: {"contract_date": "2024-06-12", "gross_area": 227.55, "land_area": 260},
+        38: {"contract_date": "2024-06-12", "gross_area": 63, "land_area": 260},
+    }
+    answer = "2024년 6월 12일 거래 2건은 대지면적 260㎡가 같지만, 연면적은 227.55㎡와 63㎡입니다."
+    verification, linked = verify_answer(answer, {}, rows=rows)
+    assert linked == {37, 38}
+    assert not any(item.kind == "row_mismatch" for item in verification.items)
+
+
 def _route_app():
     from fastapi import FastAPI
 
