@@ -857,7 +857,15 @@ export default function BuiltTransactionTable({
                             title={lot.title}
                           >
                             {formatBuiltTxCell(lot.text)}
-                            {lot.recovered && <sup className="ml-0.5 text-slate-400 dark:text-slate-500">*</sup>}
+                            {lot.recovered && (
+                              <sup
+                                data-lot-recovered
+                                aria-label="추정"
+                                className="ml-0.5 text-slate-400 dark:text-slate-500"
+                              >
+                                추
+                              </sup>
+                            )}
                           </span>
                         );
                       })()}
@@ -941,7 +949,7 @@ export default function BuiltTransactionTable({
           {processed.length > 0
             ? `${(offset + 1).toLocaleString("ko-KR")}–${Math.min(offset + pageRows.length, processed.length).toLocaleString("ko-KR")} / ${processed.length.toLocaleString("ko-KR")}`
             : "0건"}
-          {hasRecoveredLot && <span>* 건축물대장 결합으로 복원한 지번입니다(추정).</span>}
+          {hasRecoveredLot && <span>추: 건축물대장 결합으로 복원한 지번입니다(추정).</span>}
         </span>
         <div className="flex gap-2">
           <button

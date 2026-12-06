@@ -5,6 +5,7 @@ const Module = require("node:module");
 const ts = require("typescript");
 
 const filename = require.resolve("../src/utils/builtTxDisplay.ts");
+const tableSource = fs.readFileSync(require.resolve("../src/components/BuiltTransactionTable.tsx"), "utf8");
 const compiled = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -17,7 +18,7 @@ const recovered = { id: 1, lot_number: "1**", recovered_lot: "산123-45" };
 const recoveredWithoutOriginal = { id: 2, lot_number: null, recovered_lot: "45-6" };
 const originalOnly = { id: 3, lot_number: "7**", recovered_lot: null };
 
-test("복원 지번은 표시 별표와 추정·원자료 문구를 갖는다", () => {
+test("복원 지번은 표시값과 추정·원자료 문구를 갖는다", () => {
   assert.deepEqual(display.builtTxLotDisplay(recovered), {
     text: "산123-45",
     recovered: true,
@@ -32,6 +33,17 @@ test("복원 지번이 없으면 원자료를 그대로 표시한다", () => {
     recovered: false,
     title: "7**",
   });
+  assert.equal("7**".includes("추"), false);
+});
+
+test("원자료 가림 별표는 복원 표시 요소로 오인하지 않는다", () => {
+  assert.equal(Boolean(originalOnly.recovered_lot?.trim()), false);
+  assert.equal("7**".includes("*"), true);
+  assert.equal("7**".includes("추"), false);
+  assert.equal(display.builtTxLotDisplay(originalOnly).recovered, false);
+  assert.equal(display.builtTxLotDisplay(recovered).recovered, true);
+  assert.match(tableSource, /lot\.recovered && \(\s*<sup[\s\S]*data-lot-recovered/);
+  assert.equal((tableSource.match(/data-lot-recovered/g) ?? []).length, 1);
 });
 
 test("지번 정렬값은 표시값이고 검색은 복원·원자료 모두 일치한다", () => {
