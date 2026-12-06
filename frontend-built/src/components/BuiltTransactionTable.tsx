@@ -6,7 +6,8 @@ import {
   APPROVE_YEAR_MARK,
   builtTxAdminCols,
   builtTxDisplayedYear,
-  builtTxLotHoverTitle,
+  builtTxLotDisplay,
+  builtTxLotMatches,
   builtTxSortValue,
   formatBuiltTxCell,
   formatBuiltTxStructure,
@@ -399,6 +400,9 @@ export default function BuiltTransactionTable({
       const q = textFilters[col.key]?.trim().toLowerCase();
       if (!q) continue;
       rows = rows.filter((r) => {
+        if (col.key === "lot") {
+          return builtTxLotMatches(r, q);
+        }
         const v = builtTxSortValue(r, col.key);
         return v != null && String(v).toLowerCase().includes(q);
       });
@@ -501,6 +505,7 @@ export default function BuiltTransactionTable({
   };
 
   const showAssetCol = isUnifiedAsset(assetType);
+  const hasRecoveredLot = useMemo(() => items.some((row) => builtTxLotDisplay(row).recovered), [items]);
 
   return (
     <div className="space-y-2 flex flex-col flex-1 min-h-0">
@@ -568,7 +573,7 @@ export default function BuiltTransactionTable({
                     key={col.key}
                     style={
                       col.key === "lot"
-                        ? { width: "2.25rem", maxWidth: "2.25rem", paddingLeft: "0.25rem", paddingRight: "0.25rem" }
+                        ? { width: "5.5rem", maxWidth: "5.5rem", paddingLeft: "0.25rem", paddingRight: "0.25rem" }
                         : col.key === "road_name"
                           ? { width: "6.5rem", maxWidth: "6.5rem", minWidth: "6.5rem" }
                           : col.key === "assessed_land_price"
@@ -843,13 +848,19 @@ export default function BuiltTransactionTable({
                     <td className="border px-2 py-1 max-w-[88px] truncate" title={admin.ri ?? undefined}>
                       {formatBuiltTxCell(admin.ri)}
                     </td>
-                    <td className="border px-1 py-1 w-[2.25rem] max-w-[2.25rem]">
-                      <span
-                        className={clsx("block max-w-[1.75rem] truncate", r.recovered_lot?.trim() && "cursor-help")}
-                        title={builtTxLotHoverTitle(r)}
-                      >
-                        {formatBuiltTxCell(admin.lot)}
-                      </span>
+                    <td className="border px-1 py-1 w-[5.5rem] max-w-[5.5rem]">
+                      {(() => {
+                        const lot = builtTxLotDisplay(r);
+                        return (
+                          <span
+                            className={clsx("block max-w-[5rem] truncate", lot.recovered && "cursor-help")}
+                            title={lot.title}
+                          >
+                            {formatBuiltTxCell(lot.text)}
+                            {lot.recovered && <sup className="ml-0.5 text-slate-400 dark:text-slate-500">*</sup>}
+                          </span>
+                        );
+                      })()}
                     </td>
                     <td className="border px-2 py-1 whitespace-nowrap">
                       {r.is_partial_ownership ? "지분" : "—"}
@@ -926,10 +937,11 @@ export default function BuiltTransactionTable({
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-        <span className="text-slate-400">
+        <span className="flex flex-wrap items-center gap-2 text-slate-400">
           {processed.length > 0
             ? `${(offset + 1).toLocaleString("ko-KR")}–${Math.min(offset + pageRows.length, processed.length).toLocaleString("ko-KR")} / ${processed.length.toLocaleString("ko-KR")}`
             : "0건"}
+          {hasRecoveredLot && <span>* 건축물대장 결합으로 복원한 지번입니다(추정).</span>}
         </span>
         <div className="flex gap-2">
           <button

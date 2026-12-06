@@ -1,0 +1,43 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const Module = require("node:module");
+const ts = require("typescript");
+
+const filename = require.resolve("../src/utils/builtTxDisplay.ts");
+const compiled = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const loaded = new Module(filename, module);
+loaded.filename = filename;
+loaded._compile(compiled, filename);
+const display = loaded.exports;
+
+const recovered = { id: 1, lot_number: "1**", recovered_lot: "산123-45" };
+const recoveredWithoutOriginal = { id: 2, lot_number: null, recovered_lot: "45-6" };
+const originalOnly = { id: 3, lot_number: "7**", recovered_lot: null };
+
+test("복원 지번은 표시 별표와 추정·원자료 문구를 갖는다", () => {
+  assert.deepEqual(display.builtTxLotDisplay(recovered), {
+    text: "산123-45",
+    recovered: true,
+    title: "건축물대장 결합으로 복원한 지번입니다(추정). 신고 원자료: 1**",
+  });
+  assert.equal(display.builtTxLotDisplay(recoveredWithoutOriginal).title.endsWith("원자료: 없음"), true);
+});
+
+test("복원 지번이 없으면 원자료를 그대로 표시한다", () => {
+  assert.deepEqual(display.builtTxLotDisplay(originalOnly), {
+    text: "7**",
+    recovered: false,
+    title: "7**",
+  });
+});
+
+test("지번 정렬값은 표시값이고 검색은 복원·원자료 모두 일치한다", () => {
+  assert.equal(display.builtTxSortValue(recovered, "lot"), "산123-45");
+  assert.equal(display.builtTxLotMatches(recovered, "123-45"), true);
+  assert.equal(display.builtTxLotMatches(recovered, "1**"), true);
+  assert.equal(display.builtTxLotMatches(originalOnly, "7**"), true);
+  assert.equal(display.builtTxLotMatches(recovered, "없는지번"), false);
+});

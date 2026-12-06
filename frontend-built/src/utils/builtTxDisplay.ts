@@ -40,7 +40,7 @@ export function builtTxAdminCols(r: BuiltTransactionRow) {
     gu_eup: guEup,
     dong_ri: dong,
     ri,
-    lot: r.lot_number?.trim() || null,
+    lot: builtTxLotDisplay(r).text,
   };
 }
 
@@ -56,10 +56,30 @@ export function formatBuiltTxStructure(value?: string | null): string {
   return structureGroupLabel(value) || "—";
 }
 
-export function builtTxLotHoverTitle(r: BuiltTransactionRow): string | undefined {
+export interface BuiltTxLotDisplay {
+  text: string | null;
+  recovered: boolean;
+  title?: string;
+}
+
+export function builtTxLotDisplay(r: BuiltTransactionRow): BuiltTxLotDisplay {
   const recovered = r.recovered_lot?.trim();
-  if (recovered) return recovered;
-  return r.lot_number?.trim() || undefined;
+  const original = r.lot_number?.trim() || null;
+  if (recovered) {
+    return {
+      text: recovered,
+      recovered: true,
+      title: `건축물대장 결합으로 복원한 지번입니다(추정). 신고 원자료: ${original ?? "없음"}`,
+    };
+  }
+  return { text: original, recovered: false, title: original ?? undefined };
+}
+
+export function builtTxLotMatches(r: BuiltTransactionRow, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  const display = builtTxLotDisplay(r);
+  return [display.text, r.lot_number?.trim() || null].some((value) => value?.toLowerCase().includes(q));
 }
 
 /** 실거래 신고의 건축연도. 없으면 null. 대장 사용승인연도는 넣지 않는다. */
@@ -138,7 +158,7 @@ export function builtTxSortValue(
     case "ri":
       return admin.ri ?? "";
     case "lot":
-      return admin.lot ?? "";
+      return builtTxLotDisplay(r).text ?? "";
     case "share":
       return r.is_partial_ownership ? "지분" : "—";
     case "deal_type":
