@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from app import admin_auth, feature_gates
 from app.feature_gates import (
+    AI2_SCREEN,
     COLLECTIVE_NEXT,
     FEATURES,
     HIDDEN_DETAIL,
@@ -96,9 +97,11 @@ def test_registry_defaults_are_admin():
         LAND_REGRESSION: "admin",
         LAND_LEDGER_LINK: "admin",
         COLLECTIVE_NEXT: "admin",
+        AI2_SCREEN: "off",
     }
-    for name in FEATURES:
+    for name in (RENT_REGRESSION, LAND_REGRESSION, LAND_LEDGER_LINK, COLLECTIVE_NEXT):
         assert feature_mode(name) == "admin"
+    assert feature_mode(AI2_SCREEN) == "off"
 
 
 @pytest.mark.parametrize("raw,expected", [("public", "public"), ("OFF", "off"), (" admin ", "admin"), ("yes", "admin"), ("", "admin")])
@@ -190,8 +193,9 @@ def test_features_for_admin_lists_private(monkeypatch):
     _as_role(monkeypatch, "admin")
     r = _client_with_probes().get("/api/features")
     body = r.json()
-    assert set(body["features"]) == set(FEATURES)
-    assert set(body["private"]) == set(FEATURES)
+    enabled = set(FEATURES) - {AI2_SCREEN}
+    assert set(body["features"]) == enabled
+    assert set(body["private"]) == enabled
 
 
 def test_public_feature_is_listed_without_badge(monkeypatch):
