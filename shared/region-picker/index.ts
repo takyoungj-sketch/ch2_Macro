@@ -43,4 +43,5 @@ export {
   uniqueSejongEupCodeForAdminName,
 } from "./sejongRegion";
 export { mapBoundaryAddability, type MapBoundaryKind, type MapBoundaryProperties } from "./mapBoundary";
+export { isMapSetupUnavailable, shouldShowNeighborStatus, type MapConfigStatus } from "./mapHubStatus";
 export type { RegionLevel, RegionNameInfo, RegionSearchResult } from "./types";

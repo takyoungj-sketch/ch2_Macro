@@ -16,7 +16,11 @@ import MapGL, {
 import "maplibre-gl/dist/maplibre-gl.css";
 
 import { clampMapMenuPos } from "@ch2/macro-shell";
-import { mapBoundaryAddability } from "@ch2/region-picker";
+import {
+  isMapSetupUnavailable,
+  mapBoundaryAddability,
+  shouldShowNeighborStatus,
+} from "@ch2/region-picker";
 import {
   fetchCollectiveBuildingMapPoints,
   fetchCollectiveMapResolveCodes,
@@ -1421,14 +1425,18 @@ export default function CollectiveRegionMapHub({
     setContextMenu(null);
   }, [analysisUnits, contextMenu, onAddUnit, scope.addr1, scope.addr2, selectedCodes]);
 
-  const showSetupHint = !combinedMap && !VWORLD_KEY && !configQ.data?.vworld_configured;
+  const showSetupHint =
+    !combinedMap &&
+    isMapSetupUnavailable(VWORLD_KEY, configQ.data?.vworld_configured);
   const upperOnly = mapLevel === "sido" || mapLevel === "sigungu";
   const canMultiAdd = mapLevel === "eupmyeondong" || mapLevel === "beopjungri";
-  const showNeighborStatus =
-    !upperOnly &&
-    analysisUnits.length > 0 &&
-    neighborGraphReady &&
-    neighborSelectableSet.size > 0;
+  const showNeighborStatus = shouldShowNeighborStatus({
+    hasSelection: analysisUnits.length > 0,
+    upperOnly,
+    neighborGraphReady,
+    candidateCount: neighborSelectableSet.size,
+    withinSelectionLimit: analysisUnits.length < MAX_COLLECTIVE_ANALYSIS_UNITS,
+  });
   useEffect(() => {
     if (showSetupHint) {
       console.warn("VWorld map configuration is unavailable.");
@@ -1736,33 +1744,33 @@ export default function CollectiveRegionMapHub({
         />
 
         {(resolveQ.isFetching || boundariesQ.isFetching) && hasAddr ? (
-          <div className="absolute top-2 left-2 z-10 text-[11px] bg-white/90 px-2 py-1 rounded shadow">
+          <div className="absolute top-2 left-2 z-10 rounded bg-white px-2 py-1 text-[11px] text-slate-700 shadow">
             경계 불러오는 중…
           </div>
         ) : null}
         {roadViewport && viewportKeys.length > 0 && (viewportRoadsQ.isError || viewportRoadsQ.data?.truncated || !!viewportRoadsQ.data?.unavailable) && (
-          <p role="status" className="absolute bottom-14 right-3 z-10 rounded bg-slate-950/90 px-2 py-1 text-xs text-white">
+          <p role="status" className="absolute bottom-14 right-3 z-10 rounded bg-white px-2 py-1 text-xs text-slate-700 shadow">
             일부 도로선을 확인할 수 없습니다
           </p>
         )}
         {placePending ? (
-          <div className="absolute top-2 left-2 z-10 text-[11px] bg-white/90 px-2 py-1 rounded shadow">
+          <div className="absolute top-2 left-2 z-10 rounded bg-white px-2 py-1 text-[11px] text-slate-700 shadow">
             {commercial ? "도로 위치 찾는 중…" : "건물 위치 찾는 중…"}
           </div>
         ) : null}
         {(commercial || combinedMap) && roadLineQ.isFetching ? (
-          <div className="absolute top-2 left-2 z-10 text-[11px] bg-white/90 px-2 py-1 rounded shadow">
+          <div className="absolute top-2 left-2 z-10 rounded bg-white px-2 py-1 text-[11px] text-slate-700 shadow">
             도로 구간 불러오는 중…
           </div>
         ) : null}
         {combinedMap && primaryRoad && !roadLineQ.isFetching &&
           (!configQ.data?.vworld_configured || roadLineQ.isError || (roadLineQ.isSuccess && !roadLineFc)) && (
-            <p role="status" className="absolute bottom-12 left-3 z-10 rounded bg-slate-950/90 px-2 py-1 text-xs text-white">
+            <p role="status" className="absolute bottom-12 left-3 z-10 rounded bg-white px-2 py-1 text-xs text-slate-700 shadow">
               {primaryRoad.roadName} · 지도 위치 미확인
             </p>
           )}
         {placeRequested && placeGeocodeQ.isSuccess && !placeMarker ? (
-          <div className="absolute top-2 left-2 z-10 text-[11px] bg-amber-50 text-amber-800 px-2 py-1 rounded shadow">
+          <div className="absolute top-2 left-2 z-10 rounded bg-amber-50 px-2 py-1 text-[11px] text-amber-900 shadow">
             {commercial ? "도로 위치를 찾지 못했습니다." : "건물 위치를 찾지 못했습니다."}
           </div>
         ) : null}
@@ -1770,12 +1778,12 @@ export default function CollectiveRegionMapHub({
         roadLineQ.isSuccess &&
         !roadLineFc &&
         (placeMarker || selectedAdminBbox) ? (
-          <div className="absolute top-10 left-2 z-10 text-[11px] bg-amber-50 text-amber-800 px-2 py-1 rounded shadow">
+          <div className="absolute top-10 left-2 z-10 rounded bg-amber-50 px-2 py-1 text-[11px] text-amber-900 shadow">
             도로 선은 찾지 못해 위치로 표시합니다.
           </div>
         ) : null}
         {!boundariesQ.isFetching && showNeighborStatus ? (
-          <div className="absolute bottom-2 left-2 z-10 text-[11px] bg-white/90 px-2 py-1 rounded shadow text-slate-600">
+          <div className="absolute bottom-2 left-2 z-10 rounded bg-white px-2 py-1 text-[11px] text-slate-700 shadow">
             추가할 수 있는 인접 지역 {neighborSelectableSet.size}곳
           </div>
         ) : null}

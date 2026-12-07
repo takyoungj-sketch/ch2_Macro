@@ -16,7 +16,11 @@ import {
   vworldSatelliteTileUrl,
 } from "../api/mapClient";
 import { clampMapMenuPos } from "@ch2/macro-shell";
-import { mapBoundaryAddability } from "@ch2/region-picker";
+import {
+  isMapSetupUnavailable,
+  mapBoundaryAddability,
+  shouldShowNeighborStatus,
+} from "@ch2/region-picker";
 import { REGIONS_CATALOG_QUERY_KEY } from "../constants/regionsCatalog";
 import { MAX_PAID_LEAF_BEOPJUNGRI_PICK } from "../constants/tierPickLimits";
 import { fetchRegions } from "../api/client";
@@ -809,14 +813,18 @@ export default function RegionMapHub({
     tierSelection,
   ]);
 
-  const showSetupHint = !VWORLD_KEY && !configQ.data?.vworld_configured;
-  const showNeighborStatus =
-    viewMode === "paid" &&
-    mapScope.hasSelection &&
-    mapScope.level !== "sido" &&
-    mapScope.level !== "sigungu" &&
-    neighborGraphReady &&
-    neighborSelectableSet.size > 0;
+  const showSetupHint = isMapSetupUnavailable(
+    VWORLD_KEY,
+    configQ.data?.vworld_configured,
+  );
+  const showNeighborStatus = shouldShowNeighborStatus({
+    hasSelection: viewMode === "paid" && mapScope.hasSelection,
+    upperOnly: mapScope.level === "sido" || mapScope.level === "sigungu",
+    neighborGraphReady,
+    candidateCount: neighborSelectableSet.size,
+    withinSelectionLimit:
+      paidSubSigunguSelectionsCount(tierSelection) < MAX_PAID_LEAF_BEOPJUNGRI_PICK,
+  });
   useEffect(() => {
     if (showSetupHint) {
       console.warn("VWorld map configuration is unavailable.");
@@ -1031,12 +1039,12 @@ export default function RegionMapHub({
         ) : null}
 
         {boundariesQ.isFetching ? (
-          <div className="absolute top-2 left-2 z-10 text-[11px] bg-white/90 dark:bg-slate-800/90 px-2 py-1 rounded shadow">
+          <div className="absolute top-2 left-2 z-10 rounded bg-white px-2 py-1 text-[11px] text-slate-700 shadow">
             경계 불러오는 중…
           </div>
         ) : null}
         {!boundariesQ.isFetching && showNeighborStatus ? (
-          <div className="absolute bottom-2 left-2 z-10 text-[11px] bg-white/90 dark:bg-slate-800/90 px-2 py-1 rounded shadow text-slate-600 dark:text-slate-300">
+          <div className="absolute bottom-2 left-2 z-10 rounded bg-white px-2 py-1 text-[11px] text-slate-700 shadow">
             추가할 수 있는 인접 지역 {neighborSelectableSet.size}곳
           </div>
         ) : null}
