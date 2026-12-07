@@ -35,7 +35,8 @@ test("publishes only current successful explorer data and matched display fields
   assert.equal(scoped.local.predictive[0].search_cv_mape, 24.9);
   assert.equal(scoped.local.selected.refit_reference_categories["도로조건"], "25m미만");
   assert.equal(scoped.twins.twin1.n, 218);
-  assert.deepEqual(scoped.twins.comparison, twinComparison(data, 0, "계산 완료", "계산 완료").modelValues);
+  assert.deepEqual(scoped.twins.comparison.map(({ model_label, ...row }) => row),
+    twinComparison(data, 0, "계산 완료", "계산 완료").modelValues);
   assert.deepEqual(scoped.twins.twin1.regions, ["미아동", "예시동"]);
   const attached = attachAi2ExploreEvidence({ facts: {} }, scoped, "current");
   assert.equal(attachAi2ExploreEvidence({ facts: {} }, scoped, "different").facts.screen_local_explore, undefined);
@@ -65,4 +66,34 @@ test("upper reference categories come from that fitted model", () => {
   const [refit] = value.facts.screen_upper_refits;
   assert.equal(refit.reference_categories["도로조건"], "12m미만");
   assert.deepEqual(refit.category_labels["도로조건"], ["12m미만", "25m이상"]);
+});
+
+test("explains the Local baseline and paired confirmation scope without equating it to the basic regression", () => {
+  const pairedStage = { ...stage2,
+    inspect_pool: { ...stage2.inspect_pool, paired_local_confirm_cv_mape: 22.75,
+      paired_local_confirm_eval_n: 8, confirm_eval_n: 8 },
+    research: { ...stage2.research, scored_on: "anchor_common", paired_local_confirm_cv_mape: 22.75,
+      paired_local_confirm_eval_n: 8, confirm_eval_n: 8 } };
+  const view = buildAi2ExploreEvidence({ ...input, data: { ...data, stage2: pairedStage } });
+  const { screen_twin_explore: twin, screen_local_explore: local } =
+    attachAi2ExploreEvidence({ facts: { primary: { n: 86 } } }, view, "current").facts;
+  assert.deepEqual(twin.comparison.map(row => row.model_label),
+    ["모형 탐색 예측형 1위 (탐색 공통 적합 표본)", "Twin1 확장 모형", "Twin2 확장 표본 재탐색 모형"]);
+  assert.equal(twin.comparison[0].confirm, 22.75);
+  assert.equal(twin.comparison[0].scale, "linear");
+  assert.equal(twin.comparison_scope.common_confirm_eval_n, 8);
+  assert.match(twin.comparison_scope.local_cv_basis, /Twin1 검사 풀/);
+  assert.equal(twin.basic_regression_validation.fit_n, 86);
+  assert.match(twin.basic_regression_validation.basis, /기본 회귀 자체 표본/);
+  assert.deepEqual(local.basic_regression_validation, twin.basic_regression_validation);
+
+  const differentLocal = { ...pairedStage, research: { ...pairedStage.research, paired_local_confirm_cv_mape: 29 } };
+  const different = buildAi2ExploreEvidence({ ...input, data: { ...data, stage2: differentLocal } });
+  assert.equal(different.twins.comparison_scope.common_confirm_eval_n, undefined);
+  assert.equal(different.twins.comparison[0].confirm, 22.75);
+  const withoutPair = { ...pairedStage, inspect_pool: { ...pairedStage.inspect_pool, scored_on: null } };
+  const standalone = buildAi2ExploreEvidence({ ...input, data: { ...data, stage2: withoutPair } });
+  assert.equal(standalone.twins.comparison_scope.common_confirm_eval_n, undefined);
+  assert.equal(standalone.twins.comparison_scope.local_cv_basis, "Local 탐색 자체 검증값");
+  assert.equal(standalone.twins.comparison[0].search, first.metrics.cv_mape);
 });
