@@ -8,6 +8,7 @@ public.comments
 public.device_ai_usage
 public.entitlements
 public.ops_events
+public.payment_ledger
 public.posts
 public.subscriptions
 public.users

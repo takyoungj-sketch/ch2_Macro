@@ -107,6 +107,17 @@ def _local_platform_url():
     return url
 
 
+def _apply_ledger_migration(engine) -> None:
+    sql = (BACKEND.parent / "db" / "085_platform_payment_ledger.sql").read_text(encoding="utf-8")
+    raw = engine.raw_connection()
+    try:
+        with raw.cursor() as cursor:
+            cursor.execute(sql)
+        raw.commit()
+    finally:
+        raw.close()
+
+
 @pytest.fixture(scope="module")
 def platform():
     url = _local_platform_url()
@@ -169,6 +180,7 @@ def platform():
                 );
                 """
             ))
+        _apply_ledger_migration(engine)
         yield {"engine": engine, "dsn": target.render_as_string(hide_password=False)}
     finally:
         try:
@@ -187,7 +199,7 @@ def db(platform, monkeypatch):
     monkeypatch.setattr(settings, "ch2_entitlement_mode", "v2")
     monkeypatch.setattr(settings, "ch2_policy_start", START)
     session = sessionmaker(bind=platform["engine"])()
-    session.execute(text("TRUNCATE TABLE entitlements, subscriptions, users RESTART IDENTITY CASCADE"))
+    session.execute(text("TRUNCATE TABLE payment_ledger, entitlements, subscriptions, users RESTART IDENTITY CASCADE"))
     session.commit()
     yield session
     session.close()
