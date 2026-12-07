@@ -18,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.platform import payment_ledger
 from app.platform.billing_period import KST, anchor, aware, next_period_end
 from app.platform.entitlements import grant_bundle, upsert_entitlement
 from app.platform.toss_client import (
@@ -379,16 +380,35 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
         due = aware(row["next_billing_at"])
         order_id = order_id_for(sub_id, due, row["created_at"])
         kind, payment = _lookup(order_id)
-        if kind == "absent" and bool(row["cancel_at_period_end"]):
+        cancel = bool(row["cancel_at_period_end"])
+        if kind == "absent" and cancel:
             _mark_expired(db, row)
             return "expired"
+        # 원장은 승인 호출보다 먼저 커밋한다. 해지 예약인데 조회가 불명이면
+        # 이번에는 청구도 확인된 결제도 없으므로 새 행을 만들지 않는다.
+        if not (kind == "unknown" and cancel):
+            payment_ledger.record_attempt(
+                db,
+                order_id=order_id,
+                user_id=int(row["user_id"]),
+                subscription_id=sub_id,
+                plan_id=plan_id,
+                amount_krw=PRICE_KRW,
+                kind="first" if str(row["status"]) == "pending" else "renewal",
+                at=now,
+                reason=f"lookup_{kind}",
+                basis="lookup",
+            )
+            db.commit()
         if kind == "unknown":
+            _mark_unknown(db, order_id, now, basis="lookup", reason="lookup_unknown")
             _warn_if_stale(sub_id, order_id, due, now)
             return "unknown"
         if kind == "approved":
-            return "approved" if _grant(db, row, order_id) else "unknown"
+            granted = _grant(db, row, order_id, payment=payment, basis="lookup", now=now)
+            return "approved" if granted else "unknown"
         if kind == "declined":
-            _mark_past_due(db, row)
+            _mark_past_due(db, row, order_id, basis="lookup", code=_failure_code(payment), now=now)
             return "declined"
         try:
             payment = charge_billing(
@@ -402,19 +422,25 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
             )
         except TossApiError as exc:
             if interpret_charge_failure(exc.status_code, exc.code) == "declined":
-                _mark_past_due(db, row)
+                _mark_past_due(db, row, order_id, basis="charge_response", code=str(exc.code), now=now)
                 return "declined"
+            _mark_unknown(
+                db, order_id, now, basis="charge_response", reason=exc.code or f"http_{exc.status_code}"
+            )
             _warn_if_stale(sub_id, order_id, due, now)
             return "unknown"
         except httpx.TransportError:
+            _mark_unknown(db, order_id, now, basis="charge_response", reason="transport_error")
             _warn_if_stale(sub_id, order_id, due, now)
             return "unknown"
         charged = interpret_lookup(payment=payment)
         if charged == "approved":
-            return "approved" if _grant(db, row, order_id) else "unknown"
+            granted = _grant(db, row, order_id, payment=payment, basis="charge_response", now=now)
+            return "approved" if granted else "unknown"
         if charged == "declined":
-            _mark_past_due(db, row)
+            _mark_past_due(db, row, order_id, basis="charge_response", code=_failure_code(payment), now=now)
             return "declined"
+        _mark_unknown(db, order_id, now, basis="charge_response", reason="unconfirmed_response")
         _warn_if_stale(sub_id, order_id, due, now)
         return "unknown"
     finally:
@@ -488,7 +514,36 @@ def _release_billing_lock(conn, sub_id: int) -> None:
         conn.close()
 
 
-def _grant(db: Session, row, order_id: str) -> bool:
+def _mark_unknown(db: Session, order_id: str, now: datetime, *, basis: str, reason: str) -> None:
+    """구독은 그대로 두고 원장에만 미확정을 남긴다."""
+    payment_ledger.record_unknown(db, order_id, at=now, basis=basis, reason=reason)
+    db.commit()
+
+
+def _failure_code(payment: dict | None) -> str:
+    """실패 코드만 뽑는다. 없으면 결제 상태값을 쓴다."""
+    data = payment or {}
+    failure = data.get("failure")
+    code = failure.get("code") if isinstance(failure, dict) else None
+    return str(code or data.get("status") or "declined")
+
+
+def _approved_at(payment: dict | None, fallback: datetime) -> datetime:
+    try:
+        return aware(datetime.fromisoformat(str((payment or {}).get("approvedAt"))))
+    except ValueError:
+        return fallback
+
+
+def _grant(
+    db: Session,
+    row,
+    order_id: str,
+    *,
+    payment: dict | None = None,
+    basis: str = "charge_response",
+    now: datetime | None = None,
+) -> bool:
     trial_end = trial_end_for(row["user_created_at"])
     if trial_end is None:
         _log.error("billing grant skipped sub_id=%s policy_start_missing", row["id"])
@@ -527,6 +582,18 @@ def _grant(db: Session, row, order_id: str) -> bool:
             upsert_entitlement(
                 db, user_id=user_id, product=str(row["product"]), expires_at=period_end, source_sub_id=sub_id
             )
+        applied_at = aware(now or datetime.now(timezone.utc))
+        payment_key = (payment or {}).get("paymentKey")
+        payment_ledger.record_approved(
+            db,
+            order_id,
+            at=applied_at,
+            basis=basis,
+            payment_key=str(payment_key) if payment_key else None,
+            approved_at=_approved_at(payment, applied_at),
+            period_start=old_end,
+            period_end=period_end,
+        )
         db.commit()
         return True
     except IntegrityError:
@@ -535,7 +602,7 @@ def _grant(db: Session, row, order_id: str) -> bool:
         return False
 
 
-def _mark_past_due(db: Session, row) -> None:
+def _mark_past_due(db: Session, row, order_id: str, *, basis: str, code: str, now: datetime) -> None:
     db.execute(
         text(
             """
@@ -546,6 +613,7 @@ def _mark_past_due(db: Session, row) -> None:
         ),
         {"sid": int(row["id"]), "status": row["status"], "due": row["next_billing_at"]},
     )
+    payment_ledger.record_declined(db, order_id, at=now, basis=basis, code=code)
     db.commit()
 
 
