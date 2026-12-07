@@ -122,7 +122,8 @@ def test_prompt_order_is_screen_rows_images_question():
     assert (
         "근거에 포함된 화면 자료: 기본 회귀 결과(지역 정보 미제공, 적합 1건), "
         "조건별 추정(기본: 없음, 상위지역: 없음), 같은 조회 조건의 거래 행(1/1건). "
-        "포함되지 않음: 모형 탐색, 쌍둥이, 거래목록 집계·배분·유사물건."
+        "포함되지 않음: 거래목록 집계·배분·유사물건. 모형 탐색: 실행 안 됨. "
+        "쌍둥이: Twin1 실행 안 됨 · Twin2 실행 안 됨."
     ) in content[0]["text"].splitlines()
     assert content[1]["type"] == "image_url"
     assert content[2]["text"] == "사용자 질문:\n질문"
@@ -633,3 +634,78 @@ def test_model_lookup_uses_csv_numbers_and_excludes_admin_lookup_fields():
     assert lookup[1]["gross_area"] == 20
     assert lookup[1]["building_age"] == 17
     assert "lot_number" not in lookup[1]
+
+
+@pytest.mark.parametrize("join", ["~", " ~ ", "–", " – ", "부터 "])
+def test_money_range_inherits_won_only_for_explicit_range_first_endpoint(join):
+    raw = f"27억 2,600만{join}39억 9,413만원"
+    first, second = claims_in(raw)
+    assert first.raw == "27억 2,600만"
+    assert second.raw == "39억 9,413만원"
+    assert (first.value, second.value) == (272600, 399413)
+    context = {"facts": {"screen_upper_refits": [{"n": 192, "coefficients": [
+        {"estimate": 272600.2}, {"estimate": 399413}, {"estimate": 341625}, {"estimate": 448224},
+    ]}]}}
+    verification, _ = verify_answer(f"{raw}; 34억 1,625만 ~ 44억 8,224만원.", context)
+    assert verification.status == "pass"
+    assert verification.checked_numbers == 4
+
+
+def test_money_range_keeps_wrong_magnitude_and_sign_out_of_evidence():
+    context = {"facts": {"primary": {"coefficients": [{"estimate": 272600}, {"estimate": 399413}]}}}
+    verification, _ = verify_answer("-27억 2,600만–39억 9,413만원, 2억 7,260만부터 39억 9,413만원.", context)
+    assert verification.unsupported_numbers == ["-27억 2,600만", "2억 7,260만"]
+    (bare,) = claims_in("2,600만")
+    assert bare.raw == "2,600"
+    assert bare.kind == "number"
+
+
+def test_explore_projection_filters_identifier_numbers_and_takes_only_current_prediction():
+    context = {"scope": {"region_codes": ["1234567890"], "region_label": "조사동"}, "facts": {
+        "screen_local_explore": {
+            "sample": {"region": "조사동", "selection_n": 86, "fit_n": 86, "region_addrs": ["SECRET"]},
+            "predictive": [{"rank": 1, "search_cv_mape": 31.5432, "candidate_id": 175555.34}],
+            "explanatory": [{"rank": 1, "aic": 240.84, "model_signature": "SECRET"}],
+            "selected": {"mode": "예측형", "rank": 1, "coefficients": [{"estimate": -8.392, "transaction_id": 929999}]},
+        },
+        "screen_twin_explore": {
+            "twin1_ran": True, "twin2_ran": False, "selection_changed": True,
+            "candidates": [{"region": "시험동", "rank": 1, "similarity": .9821, "region_code": "1234567890",
+                            "detail_scores": {"ignore": 156789.54}}],
+            "twin1": {"n": 218, "region_count": 3, "adj_r_squared": .9176},
+            "twin2": {"n": 890001},
+            "comparison": [{"title": "Twin1", "n": 218}, {"title": "Twin2", "n": 890001}],
+        },
+        "screen_upper_refits": [{"n": 191, "scope_label": "조사구",
+                                  "reference_categories": {"도로조건": "23m미만", "road_name": "SECRET"},
+                                  "category_labels": {"도로조건": ["23m미만"]}}],
+        "screen_predictions": {
+            "candidate": {"model_signature": "SECRET-X", "verified_model_signature": "SECRET-X",
+                          "model_label": "예측형 1위", "y_hat": 456789, "n": 86},
+            "twin1": {"model_signature": "SECRET-Y", "verified_model_signature": "SECRET-Y", "y_hat": 728880},
+            "twin2": {"model_signature": "SECRET-Y", "verified_model_signature": "OTHER", "y_hat": 728881},
+        },
+    }}
+    messages = build_messages(context=context,rows=[],total_rows=0,question="질문",images=[])
+    text = messages[1]["content"][0]["text"]
+    assert "모형 탐색: 포함(예측형 1·설명형 1 후보, 탐색 표본 조사동 86건)" in text
+    assert "Twin1 포함(적합 218건, 지역 3곳) · Twin2 실행 안 됨" in text
+    assert "현재 체크 지역과 마지막 Twin1 실행 요청의 체크 지역이 다름" in text
+    assert '"reference_categories":{"도로조건":"23m미만"}' in text
+    for private in ("SECRET", "candidate_id", "detail_scores", "1234567890", "890001", "728880", "728881"):
+        assert private not in text
+    verification, _ = verify_answer("31.5432%, 218건, 456,789만원, 23m미만, 175555.34, 156789.54, 728880.", context)
+    assert verification.unsupported_numbers == ["175555.34", "156789.54", "728880"]
+
+
+def test_unrun_twins_and_wrong_prediction_signature_are_not_published():
+    context = {"facts": {
+        "screen_local_explore": {"sample": {"selection_n": 86}, "predictive": [{"rank": 1}], "selected": {"rank": 1}},
+        "screen_twin_explore": {"twin1_ran": False, "twin2_ran": False, "twin1": {"n": 818181},
+                               "selection_changed": True, "candidates": [{"region":"예시동","rank":1}]},
+        "screen_predictions": {"candidate": {"model_signature": "x", "verified_model_signature": "y", "y_hat": 881002}},
+    }}
+    safe = sanitize_context_for_model(context)["facts"]
+    assert "screen_predictions" not in safe
+    assert "twin1" not in safe["screen_twin_explore"]
+    assert safe["screen_twin_explore"]["selection_changed"] is False

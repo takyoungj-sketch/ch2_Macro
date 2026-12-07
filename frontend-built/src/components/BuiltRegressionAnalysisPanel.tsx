@@ -15,11 +15,13 @@ import type { ProfileLinkTarget } from "../utils/profileLink";
 import RecommendationModal from "./RecommendationModal";
 import UpperScopeAnalysisCard from "./UpperScopeAnalysisCard";
 import type { Ai2PredictionEvidence } from "@ch2/ai2-screen/builtEvidence";
+import type { Ai2ExploreEvidence } from "@ch2/ai2-screen/exploreEvidence";
 
 type Props = {
   upperOpened: boolean;
   onToggleUpper: () => void;
   onUpperAi2Prediction: (prediction: Ai2PredictionEvidence | null) => void;
+  onAi2Explore: (evidence: Ai2ExploreEvidence | null) => void;
   regBody: RegressionRunRequest;
   regData: RegressionRunResponse;
   resultRegBody: RegressionRunRequest;
@@ -51,6 +53,7 @@ export default function BuiltRegressionAnalysisPanel({
   upperOpened,
   onToggleUpper,
   onUpperAi2Prediction,
+  onAi2Explore,
 }: Props) {
   const [macroOpen, setMacroOpen] = useState(false);
   const scopeKey = useMemo(() => builtAnalysisScopeKey(regBody), [regBody]);
@@ -107,6 +110,7 @@ export default function BuiltRegressionAnalysisPanel({
       </section>
 
       <RecommendationModal
+        onAi2Explore={onAi2Explore}
         open={macroOpen}
         onClose={() => {
           onCancelRecommend?.();

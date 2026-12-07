@@ -22,11 +22,16 @@ import AnalysisHelpPanel from "./AnalysisHelpPanel";
 import DraggableModalShell from "./DraggableModalShell";
 import RecommendStagePanel from "./RecommendStagePanel";
 import PredictPanel from "./PredictPanel";
+import type { Ai2PredictionEvidence } from "@ch2/ai2-screen/builtEvidence";
+import {
+  ai2ExploreScopeKey, buildAi2ExploreEvidence, type Ai2ExploreEvidence, type LocalEvidenceView, type TwinEvidenceView,
+} from "@ch2/ai2-screen/exploreEvidence";
 import { BasicRegressionCoefficients, BasicRegressionEquation } from "./BasicRegressionDetails";
 import { contentSignature } from "../../../shared/regression-ui/signature";
 import { analysisPhase, phaseLabels } from "../../../shared/regression-ui/phase";
 
 type Props = {
+  onAi2Explore: (evidence: Ai2ExploreEvidence | null) => void;
   open: boolean;
   onClose: () => void;
   regBody: RegressionRunRequest;
@@ -43,6 +48,7 @@ type Props = {
 export default function RecommendationModal({
   open,
   onClose,
+  onAi2Explore,
   regBody,
   regData,
   baselineRegBody = regBody,
@@ -61,6 +67,12 @@ export default function RecommendationModal({
   const [researchRunId, setResearchRunId] = useState(0);
   const [runTwinResearch, setRunTwinResearch] = useState(false);
   const [heldData, setHeldData] = useState<RegressionRecommendResponse | null>(null);
+  const [heldRequest, setHeldRequest] = useState<RegressionSelectionRequest | null>(null);
+  const [selectedForAi2, setSelectedForAi2] = useState<LocalEvidenceView | null>(null);
+  const [twinViewForAi2, setTwinViewForAi2] = useState<TwinEvidenceView | null>(null);
+  const [candidateAi2Prediction, setCandidateAi2Prediction] = useState<Ai2PredictionEvidence | null>(null);
+  const [twin1Ai2Prediction, setTwin1Ai2Prediction] = useState<Ai2PredictionEvidence | null>(null);
+  const [twin2Ai2Prediction, setTwin2Ai2Prediction] = useState<Ai2PredictionEvidence | null>(null);
   const [localBaseline, setLocalBaseline] = useState<RegressionRecommendResponse | null>(null);
   const [resultTwinCodes, setResultTwinCodes] = useState<string[]>([]);
   const launchedStage1 = useRef(false);
@@ -174,6 +186,7 @@ export default function RecommendationModal({
       setTwin1Target(null);
       setResearchTarget(null);
       setHeldData(null);
+      setHeldRequest(null);
       setLocalBaseline(null);
       return;
     }
@@ -238,6 +251,7 @@ export default function RecommendationModal({
     const d = recommendM.data;
     if (!d) return;
     setHeldData(d);
+    setHeldRequest(recommendM.variables ?? null);
     setResultTwinCodes(recommendM.variables?.selected_twin_codes ?? []);
     if (!d.stage2?.ran) setLocalBaseline(d);
   }, [open, recommendM.data]);
@@ -335,10 +349,9 @@ export default function RecommendationModal({
     return data.stage1.fit_n;
   };
 
-  if (!open) return null;
-
+  const sourceRequest = recommendM.data ? recommendM.variables : heldRequest;
   const sourceData = recommendM.data ?? heldData;
-  const panelData =
+  const panelData = useMemo(() =>
     sourceData && localBaseline && sourceData.stage2?.ran
       ? {
           ...sourceData,
@@ -350,7 +363,7 @@ export default function RecommendationModal({
           analysis_scope: localBaseline.analysis_scope,
           diagnostics_checklist: localBaseline.diagnostics_checklist,
         }
-      : sourceData;
+      : sourceData, [sourceData, localBaseline]);
   const loading =
     recommendM.isPending && !panelData && !runStage2 && !runTwinResearch;
   const explored = Boolean(panelData);
@@ -369,6 +382,42 @@ export default function RecommendationModal({
   const researchPhase = analysisPhase({ pending: recommendM.isPending && requestStage === "twin2",
     failed: recommendM.isError && requestStage === "twin2", hasResult: !!panelData?.stage2?.research_ran,
     changed: twinSelectionChanged, unavailable: !twinEnabled || twinQ.isError });
+
+  useEffect(() => {
+    const fitMatches = (mutation: typeof predictFitM, body: RegressionRunRequest | null) =>
+      mutation.isSuccess && body != null && contentSignature(body) === contentSignature(mutation.variables);
+    const currentPrediction = (prediction: Ai2PredictionEvidence | null, mutation: typeof predictFitM, body: RegressionRunRequest | null) =>
+      prediction && fitMatches(mutation, body) && prediction.model_signature === mutation.data?.primary.analysis?.model_signature
+        ? prediction : undefined;
+    const selected = open ? selectedForAi2 : null;
+    const localFitVisible = selected?.estimateOpen && selected.label === predictTarget?.label && fitMatches(predictFitM, predictRegBody);
+    onAi2Explore(buildAi2ExploreEvidence({
+      scopeKey: ai2ExploreScopeKey(regBody),
+      resultScopeKey: sourceRequest ? ai2ExploreScopeKey(sourceRequest) : null,
+      data: panelData,
+      selected,
+      selectedRefit: localFitVisible ? predictFitM.data?.primary.predict_options : null,
+      twinView: open ? twinViewForAi2 : null,
+      choices: twinChoices,
+      regionNames: regionNameByCode,
+      profile: { asOf: twinQ.data?.as_of_month, years: twinQ.data?.window_years },
+      checked: checkedTwinCodes,
+      executed: sourceRequest?.selected_twin_codes,
+      twinStatus: phaseLabels[twinPhase],
+      researchStatus: phaseLabels[researchPhase],
+      predictions: {
+        candidate: localFitVisible ? currentPrediction(candidateAi2Prediction, predictFitM, predictRegBody) : undefined,
+        twin1: currentPrediction(twin1Ai2Prediction, twin1FitM, twin1RegBody),
+        twin2: currentPrediction(twin2Ai2Prediction, researchFitM, researchRegBody),
+      },
+    }));
+  }, [onAi2Explore, regBody, sourceRequest, panelData, open, selectedForAi2, twinViewForAi2, twinChoices, regionNameByCode,
+    twinQ.data, checkedTwinCodes, twinPhase, researchPhase, predictTarget?.label, predictFitM.isSuccess, predictFitM.data,
+    predictFitM.variables, predictRegBody, candidateAi2Prediction, twin1Ai2Prediction, twin2Ai2Prediction, twin1FitM.isSuccess,
+    twin1FitM.data, twin1FitM.variables, twin1RegBody, researchFitM.isSuccess, researchFitM.data, researchFitM.variables, researchRegBody]);
+
+  useEffect(() => () => onAi2Explore(null), [onAi2Explore]);
+  if (!open) return null;
 
   return (
     <DraggableModalShell
@@ -436,6 +485,8 @@ export default function RecommendationModal({
 
         {panelData && (
           <RecommendStagePanel
+            onAi2LocalView={setSelectedForAi2}
+            onAi2TwinView={setTwinViewForAi2}
             data={panelData}
             assetType={assetType}
             minePrimary={regData.primary}
@@ -523,6 +574,7 @@ export default function RecommendationModal({
                 )}
                 {!predictFitM.isPending && !predictFitM.isError && predictFitM.data && predictRegBody && predictTarget && (
                   <PredictPanel
+                    onAi2Prediction={setCandidateAi2Prediction}
                     embedded
                     basicPresentation
                     regData={predictFitM.data as RegressionRunResponse}
@@ -553,6 +605,7 @@ export default function RecommendationModal({
                   <>
                   <TwinFitDetails result={twin1FitM.data.primary} scale={twin1Target.scale} assetType={assetType} />
                   <PredictPanel
+                    onAi2Prediction={setTwin1Ai2Prediction}
                     embedded
                     basicPresentation
                     regData={twin1FitM.data as RegressionRunResponse}
@@ -583,6 +636,7 @@ export default function RecommendationModal({
                   <>
                   <TwinFitDetails result={researchFitM.data.primary} scale={researchTarget.scale} assetType={assetType} />
                   <PredictPanel
+                    onAi2Prediction={setTwin2Ai2Prediction}
                     embedded
                     basicPresentation
                     regData={researchFitM.data as RegressionRunResponse}

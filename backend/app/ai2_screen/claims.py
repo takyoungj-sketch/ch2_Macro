@@ -10,6 +10,9 @@ SIGNED_NUMBER = rf"{_NEGATIVE}?{_NUM}"
 _MINUS_TRANSLATION = str.maketrans("−–", "--")
 _MONEY = rf"(?:{_NUM}\s*억(?:\s*(?:{_NUM}\s*만\s*원|원))?|{_NUM}\s*만\s*원)"
 _MONEY_PART = re.compile(rf"({_NUM})\s*(억|만)")
+_MONEY_SHORT = rf"(?:{_NUM}[ \t]*억[ \t]*)?{_NUM}[ \t]*만"
+_MONEY_RANGE_JOIN = r"[ \t*]*(?:[~～–]|부터)[ \t*]*"
+_MONEY_PER_SUFFIX = r"\s*/\s*(?:㎡|m²|m2)|\s*(?:㎡|m²)\s*당"
 _DATE = r"20\d{2}(?:-\d{2}-\d{2}|년[ \t]*\d{1,2}월(?:[ \t]*\d{1,2}일)?)"
 _ROW_REF = (
     r"\d{1,5}[ \t]*번[ \t]*(?:부터|[~～])[ \t]*\d{1,5}[ \t]*번(?!지)"
@@ -21,8 +24,10 @@ _SPLIT = re.compile(r"\r?\n|[.!?](?=\s|$)")
 _TOKEN = re.compile(
     rf"(?P<date>(?<![\d-]){_DATE}(?![\d-]))"
     rf"|(?P<row>(?<![\d.])(?:{_ROW_REF}))"
+    rf"|(?<![\d.,])(?P<short_from>{_NEGATIVE}?{_MONEY_SHORT}){_MONEY_RANGE_JOIN}"
+    rf"(?P<short_to>{_NEGATIVE}?{_MONEY})(?P<short_per>{_MONEY_PER_SUFFIX})?"
     rf"|(?<![\d.,])(?:(?P<per>㎡\s*당|m²\s*당)\s*(?:약\s*)?)?"
-    rf"(?P<money>{_NEGATIVE}?{_MONEY})(?P<per_suffix>\s*/\s*(?:㎡|m²|m2)|\s*(?:㎡|m²)\s*당)?"
+    rf"(?P<money>{_NEGATIVE}?{_MONEY})(?P<per_suffix>{_MONEY_PER_SUFFIX})?"
     rf"|(?P<assessed>(?<![\d.,]){SIGNED_NUMBER}\s*원\s*/\s*(?:㎡|m²|m2))"
     rf"|(?P<area>(?<![\d.,]){SIGNED_NUMBER}\s*(?:㎡|m²|m2)(?!\s*당))"
     rf"|(?P<year>(?<![\d.,])20\d{{2}}[ \t]*년)"
@@ -70,20 +75,42 @@ class Claim:
         )
 
 
+def _money_claim(text: str, start: int, end: int, raw: str, kind: str, offset: int) -> Claim:
+    parts = list(_MONEY_PART.finditer(raw))
+    units = [10_000 if part[2] == "억" else 1 for part in parts]
+    value = sum(parse_number(part[1]) * unit for part, unit in zip(parts, units))
+    if raw[0] in "-−–":
+        value = -value
+    step = _step(parts[-1][1]) * units[-1]
+    return Claim(start + offset, end + offset, text[start:end], kind, value, step, _FIELDS[kind])
+
+
 def claims_in(text: str, offset: int = 0) -> list[Claim]:
     claims = []
     for match in _TOKEN.finditer(text):
         kind = match.lastgroup
+        if match["short_from"] is not None:
+            kind = "unit_price" if match["short_per"] else "price"
+            first = _money_claim(text, match.start("short_from"), match.end("short_from"), match["short_from"], kind, offset)
+            second = _money_claim(text, match.start("short_to"), match.end(), match["short_to"], kind, offset)
+            label = _MONEY_LABEL.search(text[:match.start()])
+            for claim in (first, second):
+                if not math.isfinite(claim.value):
+                    continue
+                if kind == "unit_price" and label:
+                    if label[1] in ("개별공시지가", "공시지가"):
+                        claim = replace(claim, kind="assessed", fields=_FIELDS["assessed"],
+                                        value=claim.value * 10_000, step=claim.step * 10_000)
+                    else:
+                        claim = replace(claim, fields=(claim.fields[int(label[1].startswith("대지"))],))
+                claims.append(claim)
+            continue
         if match["money"] is not None:
             start = match.start("money")
             raw = match["money"]
-            parts = list(_MONEY_PART.finditer(raw))
-            units = [10_000 if part[2] == "억" else 1 for part in parts]
-            value = sum(parse_number(part[1]) * unit for part, unit in zip(parts, units))
-            if raw[0] in "-−–":
-                value = -value
-            step = _step(parts[-1][1]) * units[-1]
             kind = "unit_price" if match["per"] or match["per_suffix"] else "price"
+            money = _money_claim(text, start, match.end(), raw, kind, offset)
+            value, step = money.value, money.step
         else:
             start = match.start()
             raw = match.group()

@@ -1,4 +1,5 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { twinComparison } from "@ch2/ai2-screen/exploreEvidence";
 import type { AnalysisExplain, RecommendationPoolCandidate, TwinExperimentStep, TwinSampleDetail } from "../types";
 import type { RecommendStagePanelProps } from "./RecommendStagePanel";
 import { BasicRegressionCoefficients, BasicRegressionEquation } from "./BasicRegressionDetails";
@@ -71,10 +72,10 @@ export default function MacroTwinResults(props: RecommendStagePanelProps & { onO
     twin1PredictActiveLabel, researchPredictActiveLabel, twin1PredictIdentity, researchPredictIdentity, onAdoptPool, adopting, minePrimary, mineScale, onOpenLocal } = props;
   const { stage1, stage2, analysis_scope } = data;
   const [poolIndex, setPoolIndex] = useState(0);
+  const [openEstimates, setOpenEstimates] = useState<{ twin1?: string; twin2?: string }>({});
+  const onAi2TwinView = props.onAi2TwinView;
   const pools = stage2?.pools ?? [];
   const visiblePool = pools[Math.min(poolIndex, Math.max(0, pools.length - 1))] ?? stage2?.inspect_pool ?? undefined;
-  const twin1 = stage2?.inspect_pool ?? visiblePool;
-  const twin2 = stage2?.research;
   const local = stage1.primary;
   const unitName = (code: string) => {
     const unit = analysis_scope.region_units.find(u => u.code === code);
@@ -99,13 +100,13 @@ export default function MacroTwinResults(props: RecommendStagePanelProps & { onO
   const twin2State = !twinResearchRunning && twin2Eligibility?.status === "below_criteria" ? "기준 미달 모형"
     : researchStatus ?? (twinResearchRunning ? "계산 중" : stage2?.research_ran ? "계산 완료" : "미실행");
   const resolvedAssetType = props.assetType ?? (analysis_scope.asset_slice === "unified" ? "commercial" : analysis_scope.asset_slice as NonNullable<RecommendStagePanelProps["assetType"]>);
-  // T-2: Twin을 실행했으면 Local도 Twin과 같은 내 지역 검증거래로 잰 값을 보인다.
-  const paired = stage2?.ran && twin1?.scored_on === "anchor_common";
-  const modelValues = [
-    { title: "Local", n: stage1.fit_n, adj: local.metrics.adj_r_squared, search: paired ? twin1?.paired_local_cv_mape : local.metrics.cv_mape, confirm: paired ? twin1?.paired_local_confirm_cv_mape : local.cv_report?.confirm?.mape, evalN: paired ? twin1?.paired_local_confirm_eval_n : null, status: stage1.representative_confirmed === false ? "대표모형 미확정" : "기준선", scale: local.response_scale },
-    { title: "Twin1", n: stage2?.ran ? twin1?.n : null, adj: stage2?.ran ? twin1?.adj_r_squared : null, search: stage2?.ran ? twin1?.cv_mape : null, confirm: stage2?.ran ? twin1?.confirm_cv_mape : null, evalN: stage2?.ran ? twin1?.confirm_eval_n : null, status: twin1State, scale: stage2?.ran ? twin1?.response_scale ?? stage2.fixed_response_scale : null },
-    { title: "Twin2", n: stage2?.research_ran ? twin2?.n : null, adj: stage2?.research_ran ? twin2?.adj_r_squared : null, search: stage2?.research_ran ? twin2?.cv_mape : null, confirm: stage2?.research_ran ? twin2?.confirm_cv_mape : null, evalN: stage2?.research_ran ? twin2?.confirm_eval_n : null, status: twin2State, scale: stage2?.research_ran ? twin2?.response_scale : null },
-  ];
+  const { twin1, twin2, paired, modelValues } = twinComparison(data, poolIndex, twin1State, twin2State);
+  const twin1Open = twin1 != null && openEstimates.twin1 === contentSignature(twin1);
+  const twin2Open = twin2 != null && openEstimates.twin2 === contentSignature(twin2);
+  useEffect(() => {
+    onAi2TwinView?.({ poolIndex, twin1Open, twin2Open });
+    return () => onAi2TwinView?.(null);
+  }, [onAi2TwinView, poolIndex, twin1Open, twin2Open]);
   const evalNs = modelValues.map(m => m.evalN).filter((n): n is number => n != null);
   const sameEvalN = paired && evalNs.length >= 2 && evalNs.every(n => n === evalNs[0]);
   const verdictKind = stage2?.twin_validation?.verdict;
@@ -116,7 +117,10 @@ export default function MacroTwinResults(props: RecommendStagePanelProps & { onO
   const steps = stage2?.twin_experiments ?? [];
   function estimate(pool: RecommendationPoolCandidate, slot: "twin1" | "twin2", active: boolean, panel: ReactNode) {
     return <details key={`${slot}:${contentSignature(pool)}`} className="rounded-lg border border-slate-200 p-3 dark:border-slate-700" onToggle={e => {
-      if ((e.target as HTMLDetailsElement).open && !active && onPredict && !twinSelectionChanged && !busy) {
+      if (e.target !== e.currentTarget) return;
+      const opened = e.currentTarget.open;
+      if (onAi2TwinView) setOpenEstimates(previous => ({ ...previous, [slot]: opened ? contentSignature(pool) : undefined }));
+      if (opened && !active && onPredict && !twinSelectionChanged && !busy) {
         const { vars, scale } = poolVars(pool);
         onPredict(vars, scale, slot === "twin1" ? "Twin 재적합 · Twin1" : "Twin 실험2 · Twin2", { pool, fitN: pool.n, slot });
       }

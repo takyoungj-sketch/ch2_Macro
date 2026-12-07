@@ -96,7 +96,8 @@ def _numbers(value: Any) -> list[float]:
         number = parse_number(value.strip())
         return [number] if math.isfinite(number) else []
     if isinstance(value, dict):
-        return [item for child in value.values() for item in _numbers(child)]
+        return [item for key, child in value.items()
+                if key not in ("regression_category_labels", "category_labels") for item in _numbers(child)]
     if isinstance(value, list):
         return [item for child in value for item in _numbers(child)]
     return []
@@ -110,7 +111,7 @@ def verify_answer(
 ) -> tuple[Ai2Verification, set[int]]:
     model_context = sanitize_context_for_model(context)
     facts = model_context.get("facts") or {}
-    values = _numbers({key: value for key, value in facts.items() if key != "regression_category_labels"})
+    values = _numbers(facts)
     primary = facts.get("primary") or {}
     warning = primary.get("warning")
     warning_claims = claims_in(warning) if isinstance(warning, str) else []
@@ -136,7 +137,9 @@ def verify_answer(
         offsets.append(offsets[-1] + (2 if ord(character) > 0xffff else 1))
 
     normalized, source = _normalize_math_numbers(answer)
-    normalized = _without_category_labels(normalized, facts.get('regression_category_labels'))
+    normalized = _without_category_labels(normalized, facts.get("regression_category_labels"))
+    for upper in facts.get("screen_upper_refits") or []:
+        normalized = _without_category_labels(normalized, upper.get("category_labels"))
     for group in answer_groups(normalized):
         linked = linked_rows(group, lookup)
         anchored = any(claim.kind in ("date", "row") for claim in group)
