@@ -709,3 +709,31 @@ def test_unrun_twins_and_wrong_prediction_signature_are_not_published():
     assert "screen_predictions" not in safe
     assert "twin1" not in safe["screen_twin_explore"]
     assert safe["screen_twin_explore"]["selection_changed"] is False
+
+
+def test_twin_comparison_basis_and_basic_regression_relation_survive_projection():
+    relation = {
+        "fit_n": 86,
+        "basis": "기본 회귀 자체 표본의 연도별 검증",
+        "comparison_relation": "Local은 검사 풀과 공통인 평가 거래로 재채점",
+        "transaction_id": 888888,
+    }
+    context = {"facts": {
+        "screen_local_explore": {
+            "sample": {"fit_n": 86}, "predictive": [{"rank": 1}], "basic_regression_validation": relation,
+        },
+        "screen_twin_explore": {
+            "twin1_ran": True,
+            "comparison": [{"title": "Local", "model_label": "모형 탐색 예측형 1위", "confirm": 22.75}],
+            "comparison_scope": {"local_cv_basis": "Twin1 검사 풀 공통 거래", "common_confirm_eval_n": 8},
+            "basic_regression_validation": relation,
+        },
+    }}
+    facts = sanitize_context_for_model(context)["facts"]
+    twins = facts["screen_twin_explore"]
+    assert twins["comparison"][0]["model_label"] == "모형 탐색 예측형 1위"
+    assert twins["comparison_scope"] == {"local_cv_basis": "Twin1 검사 풀 공통 거래", "common_confirm_eval_n": 8}
+    safe_relation = {key: value for key, value in relation.items() if key != "transaction_id"}
+    assert twins["basic_regression_validation"] == facts["screen_local_explore"]["basic_regression_validation"] == safe_relation
+    verification, _ = verify_answer("공통 확인 평가 거래 8건, 확인 CV 22.75%, 888888.", context)
+    assert verification.unsupported_numbers == ["888888"]

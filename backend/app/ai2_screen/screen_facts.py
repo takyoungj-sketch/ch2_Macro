@@ -90,7 +90,9 @@ _CANDIDATE_DETAIL = {
     "coefficients": _COEFFICIENTS,
     "refit_reference_categories": _REFERENCE_CATEGORIES,
 }
+_BASIC_VALIDATION = _fields("fit_n basis comparison_relation")
 _LOCAL = {
+    "basic_regression_validation": _BASIC_VALIDATION,
     "sample": {**_fields("region query_n selection_n fit_n"), "period": _PERIOD},
     "predictive": [_CANDIDATE],
     "explanatory": [_CANDIDATE],
@@ -112,8 +114,11 @@ _TWINS = {
     "twin1": _TWIN_POOL, "twin2": _TWIN_POOL,
     "regional_checks": [_fields("region rank role status basis raw_count effective_count min_required final_effective_count local_count")],
     "validation": _fields("verdict label basis epsilon_pp cv_mape_delta"),
-    "comparison": [_fields("title n adj search confirm evalN status scale")],
-    "comparison_scope": {**_fields("local_region common_anchor_evaluation"), "period": _PERIOD},
+    "comparison": [_fields("title n adj search confirm evalN status scale model_label")],
+    "comparison_scope": {
+        **_fields("local_region common_anchor_evaluation local_cv_basis common_confirm_eval_n"), "period": _PERIOD,
+    },
+    "basic_regression_validation": _BASIC_VALIDATION,
 }
 
 
