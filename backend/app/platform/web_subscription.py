@@ -382,11 +382,11 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
         kind, payment = _lookup(order_id)
         cancel = bool(row["cancel_at_period_end"])
         if kind == "absent" and cancel:
-            _mark_expired(db, row)
+            _mark_expired(db, row, order_id, now)
             return "expired"
-        # 원장은 승인 호출보다 먼저 커밋한다. 해지 예약인데 조회가 불명이면
-        # 이번에는 청구도 확인된 결제도 없으므로 새 행을 만들지 않는다.
-        if not (kind == "unknown" and cancel):
+        # 원장 행은 이미 일어난 결제(승인·실패)를 확인했거나 승인 호출 직전일 때만 만든다.
+        # 원장은 승인 호출보다 먼저 커밋한다. 조회가 불명이면 있는 행만 갱신한다.
+        if kind != "unknown":
             payment_ledger.record_attempt(
                 db,
                 order_id=order_id,
@@ -544,9 +544,18 @@ def _grant(
     basis: str = "charge_response",
     now: datetime | None = None,
 ) -> bool:
+    applied_at = aware(now or datetime.now(timezone.utc))
+    payment_key = (payment or {}).get("paymentKey")
+    evidence = {
+        "at": applied_at,
+        "basis": basis,
+        "payment_key": str(payment_key) if payment_key else None,
+        "approved_at": _approved_at(payment, applied_at),
+    }
     trial_end = trial_end_for(row["user_created_at"])
     if trial_end is None:
         _log.error("billing grant skipped sub_id=%s policy_start_missing", row["id"])
+        _keep_approval(db, order_id, "grant_failed_policy_start", evidence)
         return False
     due = aware(row["next_billing_at"])
     old_end = aware(row["current_period_end"]) if row["current_period_end"] else due
@@ -570,8 +579,8 @@ def _grant(
             },
         )
         if updated.rowcount != 1:
-            db.rollback()
             _log.info("billing grant skipped sub_id=%s already applied", row["id"])
+            _keep_approval(db, order_id, "grant_failed_not_updated", evidence)
             return False
         sub_id = int(row["id"])
         user_id = int(row["user_id"])
@@ -582,24 +591,23 @@ def _grant(
             upsert_entitlement(
                 db, user_id=user_id, product=str(row["product"]), expires_at=period_end, source_sub_id=sub_id
             )
-        applied_at = aware(now or datetime.now(timezone.utc))
-        payment_key = (payment or {}).get("paymentKey")
         payment_ledger.record_approved(
-            db,
-            order_id,
-            at=applied_at,
-            basis=basis,
-            payment_key=str(payment_key) if payment_key else None,
-            approved_at=_approved_at(payment, applied_at),
-            period_start=old_end,
-            period_end=period_end,
+            db, order_id, period_start=old_end, period_end=period_end, **evidence
         )
         db.commit()
         return True
     except IntegrityError:
         db.rollback()
         _log.warning("billing grant conflict sub_id=%s order_id=%s", row["id"], order_id)
+        _keep_approval(db, order_id, "grant_failed_conflict", evidence)
         return False
+
+
+def _keep_approval(db: Session, order_id: str, reason: str, evidence: dict) -> None:
+    """반영 트랜잭션을 버리고, 승인 사실만 따로 커밋한다. 구독·이용권은 건드리지 않는다."""
+    db.rollback()
+    payment_ledger.record_grant_failed(db, order_id, reason=reason, **evidence)
+    db.commit()
 
 
 def _mark_past_due(db: Session, row, order_id: str, *, basis: str, code: str, now: datetime) -> None:
@@ -617,8 +625,8 @@ def _mark_past_due(db: Session, row, order_id: str, *, basis: str, code: str, no
     db.commit()
 
 
-def _mark_expired(db: Session, row) -> None:
-    db.execute(
+def _mark_expired(db: Session, row, order_id: str, now: datetime) -> None:
+    updated = db.execute(
         text(
             """
             UPDATE subscriptions
@@ -629,6 +637,9 @@ def _mark_expired(db: Session, row) -> None:
         ),
         {"sid": int(row["id"]), "status": row["status"], "due": row["next_billing_at"]},
     )
+    if updated.rowcount == 1:
+        # 이전 시도의 행이 있을 때만 닫힌다. 행이 없으면 만들지 않는다.
+        payment_ledger.record_void(db, order_id, at=now, reason="absent_confirmed_cancel", basis="lookup")
     db.commit()
 
 

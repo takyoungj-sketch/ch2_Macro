@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS payment_ledger (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT payment_ledger_status_chk CHECK (
-        status IN ('attempted', 'approved', 'declined', 'unknown', 'canceled', 'partial_canceled')
+        status IN ('attempted', 'approved', 'declined', 'unknown', 'void', 'canceled', 'partial_canceled')
     )
 );
 

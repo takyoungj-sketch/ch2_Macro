@@ -241,7 +241,7 @@ def test_cancel_reserved_but_already_paid_is_still_recorded(db, monkeypatch):
 
 
 def test_history_only_grows_and_holds_no_secrets(db, monkeypatch, caplog):
-    phase = {"name": "lookup_down"}
+    phase = {"name": "charge_lost"}
 
     def lookup(order_id):
         if phase["name"] == "lookup_down":
@@ -257,7 +257,7 @@ def test_history_only_grows_and_holds_no_secrets(db, monkeypatch, caplog):
     _due_sub(db)
     snapshots = []
     with caplog.at_level("DEBUG"):
-        for name, hours in (("lookup_down", 0), ("charge_lost", 25), ("approve", 26)):
+        for name, hours in (("charge_lost", 0), ("lookup_down", 25), ("approve", 26)):
             phase["name"] = name
             ws.renew_due_subscriptions(db, now=NOW + timedelta(hours=hours))
             snapshots.append(_ledger(db)[0]["history"])
@@ -310,3 +310,185 @@ def test_only_one_active_web_subscription_per_member(db):
 def test_migration_can_run_again(db, platform):
     _apply_ledger_migration(platform["engine"])
     _apply_ledger_migration(platform["engine"])
+
+
+def _lookup_down(order_id):
+    raise httpx.ConnectTimeout("timeout")
+
+
+def _cannot_charge(billing_key, **kwargs):
+    pytest.fail("unexpected charge")
+
+
+def _charge_lost(billing_key, **kwargs):
+    raise httpx.ReadTimeout("timeout")
+
+
+def test_stop_during_lookup_leaves_no_row_and_no_charge(db, monkeypatch):
+    def stopped(order_id):
+        raise RuntimeError("lookup stopped")
+
+    _patch(monkeypatch, stopped, _cannot_charge)
+    _, sub_id = _due_sub(db)
+    with pytest.raises(RuntimeError, match="lookup stopped"):
+        ws._process_due(db, sub_id, NOW)
+    assert _ledger(db) == []
+
+
+def test_unknown_lookup_creates_no_row(db, monkeypatch):
+    _patch(monkeypatch, _lookup_down, _cannot_charge)
+    _, sub_id = _due_sub(db)
+    assert ws._process_due(db, sub_id, NOW) == "unknown"
+    assert _ledger(db) == []
+
+
+def test_unknown_lookup_updates_an_existing_row(db, monkeypatch):
+    def stopped(billing_key, **kwargs):
+        raise RuntimeError("process stopped")
+
+    _patch(monkeypatch, _not_found, stopped)
+    _, sub_id = _due_sub(db)
+    with pytest.raises(RuntimeError):
+        ws._process_due(db, sub_id, NOW)
+    db.rollback()
+    _patch(monkeypatch, _lookup_down, _cannot_charge)
+    for hours in (1, 2):
+        assert ws._process_due(db, sub_id, NOW + timedelta(hours=hours)) == "unknown"
+        (row,) = _ledger(db)
+        assert row["status"] == "unknown" and row["last_checked_at"] == NOW + timedelta(hours=hours)
+    assert [item["to"] for item in row["history"]] == ["attempted", "unknown"]
+
+
+def _lost_then_cancel(db, monkeypatch):
+    _patch(monkeypatch, _not_found, _charge_lost)
+    user_id, sub_id = _due_sub(db)
+    assert ws._process_due(db, sub_id, NOW) == "unknown"
+    snapshot = dict(ws._reread(db, sub_id))
+    db.rollback()
+    assert ws.set_cancel_at_period_end(db, user_id, True)
+    _patch(monkeypatch, _not_found, _cannot_charge)
+    return sub_id, snapshot
+
+
+def test_confirmed_absence_with_cancel_closes_the_attempt_as_void(db, monkeypatch):
+    sub_id, _ = _lost_then_cancel(db, monkeypatch)
+    assert ws._process_due(db, sub_id, NOW) == "expired"
+    assert _row(db, sub_id)["status"] == "expired"
+    (row,) = _ledger(db)
+    assert (row["status"], row["review_needed"]) == ("void", False)
+    assert row["retain_until"] == datetime(2031, 12, 31, 0, 0, tzinfo=KST)
+    assert _steps(row)[-1] == ("unknown", "void", "lookup", "absent_confirmed_cancel")
+
+
+def test_expiry_that_updates_nothing_leaves_the_ledger(db, monkeypatch):
+    sub_id, snapshot = _lost_then_cancel(db, monkeypatch)
+    # snapshot의 해지 예약 전 일정과 다른 일정으로, 다른 실행이 먼저 처리한 상황을 만든다.
+    stale = {**snapshot, "next_billing_at": END - timedelta(days=1)}
+    ws._mark_expired(db, stale, ws.order_id_for(sub_id, END, START), NOW)
+    assert _row(db, sub_id)["status"] == "pending"
+    assert [row["status"] for row in _ledger(db)] == ["unknown"]
+
+
+@pytest.mark.parametrize("revived", [False, True])
+def test_approval_after_void_is_flagged_not_overwritten(db, monkeypatch, revived):
+    sub_id, snapshot = _lost_then_cancel(db, monkeypatch)
+    assert ws._process_due(db, sub_id, NOW) == "expired"
+    order_id = ws.order_id_for(sub_id, END, START)
+    for _ in range(2):
+        if revived:
+            db.execute(
+                text("UPDATE subscriptions SET status = 'pending', next_billing_at = :due WHERE id = :sid"),
+                {"due": END, "sid": sub_id},
+            )
+            db.commit()
+            _patch(monkeypatch, _done, _cannot_charge)
+            ws._process_due(db, sub_id, NOW)
+        else:
+            assert ws._grant(db, snapshot, order_id, payment=_done(order_id), basis="lookup", now=NOW) is False
+        (row,) = _ledger(db)
+        assert (row["status"], row["review_needed"], row["approved_at"]) == ("void", True, None)
+    assert [item["reason"] for item in row["history"]].count("approved_after_void") == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("no_policy", "grant_failed_policy_start"),
+        ("zero_rows", "grant_failed_not_updated"),
+        ("active_index", "grant_failed_conflict"),
+    ],
+)
+def test_approved_but_not_granted_is_kept_and_later_recovered(db, platform, monkeypatch, failure, reason):
+    user_id, sub_id = _due_sub(db)
+    original_trial_end = ws.trial_end_for
+    if failure == "no_policy":
+        monkeypatch.setattr(ws, "trial_end_for", lambda _: None)
+    elif failure == "active_index":
+        _sub(db, user_id, status="active", due=None, ext="other-active")
+        db.commit()
+
+    def move_schedule(delta: str):
+        with platform["engine"].begin() as conn:
+            conn.execute(
+                text("UPDATE subscriptions SET next_billing_at = next_billing_at + CAST(:d AS interval) WHERE id = :sid"),
+                {"d": delta, "sid": sub_id},
+            )
+
+    def charge(billing_key, **kwargs):
+        if failure == "zero_rows":
+            move_schedule("1 day")
+        return _approved(billing_key, **kwargs)
+
+    _patch(monkeypatch, _not_found, charge)
+    assert ws._process_due(db, sub_id, NOW) == "unknown"
+    (row,) = _ledger(db)
+    assert (row["status"], row["review_needed"], row["toss_payment_key"]) == ("approved", True, "pay-key-fake")
+    assert row["approved_at"] == datetime.fromisoformat(APPROVED_AT) and row["retain_until"] is not None
+    assert (row["period_start"], row["period_end"]) == (None, None)
+    assert _steps(row)[-1] == ("attempted", "approved", "charge_response", reason)
+    assert _row(db, sub_id)["status"] == "pending" and _entitlements(db) == 0
+
+    if failure == "no_policy":
+        monkeypatch.setattr(ws, "trial_end_for", original_trial_end)
+    elif failure == "zero_rows":
+        move_schedule("-1 day")
+    else:
+        db.execute(text("UPDATE subscriptions SET status = 'expired' WHERE external_id = 'other-active'"))
+        db.commit()
+    _patch(monkeypatch, lambda order_id: _approved(None, order_id=order_id), _cannot_charge)
+    assert ws.renew_due_subscriptions(db, now=NOW) == 1
+    assert ws.renew_due_subscriptions(db, now=NOW) == 0
+    (recovered,) = _ledger(db)
+    assert (recovered["status"], recovered["review_needed"]) == ("approved", False)
+    assert (recovered["period_start"], recovered["period_end"]) == (END, FIRST_END)
+    assert recovered["history"][: len(row["history"])] == row["history"]
+    assert [item["reason"] for item in recovered["history"][len(row["history"]):]] == ["grant_recovered"]
+    assert _entitlements(db) == 2 and _row(db, sub_id)["current_period_end"] == FIRST_END
+
+
+def test_normal_duplicate_grant_does_not_ask_for_review(db, platform, monkeypatch):
+    def charge(billing_key, **kwargs):
+        other = sessionmaker(bind=platform["engine"])()
+        try:
+            snapshot = dict(ws._reread(other, sub_id))
+            other.rollback()
+            assert ws._grant(other, snapshot, kwargs["order_id"]) is True
+        finally:
+            other.close()
+        return _approved(billing_key, **kwargs)
+
+    _patch(monkeypatch, _not_found, charge)
+    _, sub_id = _due_sub(db)
+    assert ws._process_due(db, sub_id, NOW) == "unknown"
+    (row,) = _ledger(db)
+    assert (row["status"], row["review_needed"], row["period_end"]) == ("approved", False, FIRST_END)
+    assert [item["to"] for item in row["history"]] == ["attempted", "approved"]
+
+
+def test_migration_rerun_keeps_void_allowed(db, platform):
+    _apply_ledger_migration(platform["engine"])
+    _apply_ledger_migration(platform["engine"])
+    definition = db.execute(
+        text("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'payment_ledger_status_chk'")
+    ).scalar()
+    assert "'void'" in definition
