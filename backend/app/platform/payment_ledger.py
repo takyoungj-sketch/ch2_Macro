@@ -13,10 +13,12 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 # 도착 상태별로 바꿀 수 있는 이전 상태. 승인된 거래는 실패·미확정으로 되돌아가지 않는다.
+# void(거래 없음 확정, 청구하지 않고 종결)에서는 어느 상태로도 가지 않는다.
 _ALLOWED_FROM = {
     "approved": ("attempted", "unknown", "declined"),
     "declined": ("attempted", "unknown"),
     "unknown": ("attempted",),
+    "void": ("attempted", "unknown"),
 }
 
 
@@ -76,13 +78,14 @@ def record_approved(
     period_end: datetime,
     actor: str = "system",
 ) -> None:
+    """승인과 이용기간 반영. 구독·이용권 반영과 같은 트랜잭션에서 부른다."""
     _transition(
         db, order_id, "approved", at=at, reason="approved", basis=basis, actor=actor,
         assignments="""
             toss_payment_key = :payment_key,
             approved_at = :approved_at,
-            period_start = COALESCE(period_start, :period_start),
-            period_end = COALESCE(period_end, :period_end),
+            period_start = :period_start,
+            period_end = :period_end,
             failed_code = NULL,
             retain_until = CAST(:approved_at AS timestamptz) + INTERVAL '5 years',
         """,
@@ -92,6 +95,59 @@ def record_approved(
             "period_start": period_start,
             "period_end": period_end,
         },
+    )
+    _recover_grant(
+        db, order_id, at=at, basis=basis, actor=actor,
+        period_start=period_start, period_end=period_end,
+    )
+    _flag_approval_after_void(db, order_id, at=at, basis=basis, actor=actor)
+
+
+def record_grant_failed(
+    db: Session,
+    order_id: str,
+    *,
+    at: datetime,
+    basis: str,
+    reason: str,
+    payment_key: str | None,
+    approved_at: datetime,
+    actor: str = "system",
+) -> None:
+    """승인은 확인됐지만 반영하지 못했다. 이용기간은 비우고 확인 필요를 켠다.
+
+    이미 approved인 행(정상 중복 실행, 또는 앞서 남긴 실패)은 바꾸지 않는다.
+    """
+    _transition(
+        db, order_id, "approved", at=at, reason=reason, basis=basis, actor=actor,
+        assignments="""
+            toss_payment_key = :payment_key,
+            approved_at = :approved_at,
+            failed_code = NULL,
+            review_needed = TRUE,
+            retain_until = CAST(:approved_at AS timestamptz) + INTERVAL '5 years',
+        """,
+        values={
+            "payment_key": payment_key[:200] if payment_key else None,
+            "approved_at": approved_at,
+        },
+    )
+    _flag_approval_after_void(db, order_id, at=at, basis=basis, actor=actor)
+
+
+def record_void(
+    db: Session,
+    order_id: str,
+    *,
+    at: datetime,
+    reason: str,
+    basis: str,
+    actor: str = "system",
+) -> None:
+    """거래 없음이 확정됐고 더는 청구하지 않는 시도를 닫는다. 행이 없으면 아무것도 하지 않는다."""
+    _transition(
+        db, order_id, "void", at=at, reason=reason, basis=basis, actor=actor,
+        assignments="retain_until = attempted_at + INTERVAL '5 years',",
     )
 
 
@@ -133,6 +189,60 @@ def record_unknown(
             """
         ),
         {"oid": order_id, "at": at},
+    )
+
+
+def _recover_grant(
+    db: Session,
+    order_id: str,
+    *,
+    at: datetime,
+    basis: str,
+    actor: str,
+    period_start: datetime,
+    period_end: datetime,
+) -> None:
+    """approved + 이용기간 없음 → 이용기간 있음. 이용기간이 있는 행은 바꾸지 않는다."""
+    db.execute(
+        text(
+            """
+            UPDATE payment_ledger
+            SET period_start = :period_start,
+                period_end = :period_end,
+                review_needed = FALSE,
+                history = history || jsonb_build_array(jsonb_build_object(
+                    'at', CAST(:at_text AS text), 'from', status, 'to', status,
+                    'reason', 'grant_recovered', 'basis', CAST(:basis AS text),
+                    'actor', CAST(:actor AS text)
+                )),
+                updated_at = now()
+            WHERE order_id = :oid AND status = 'approved' AND period_end IS NULL
+            """
+        ),
+        {
+            "oid": order_id, "period_start": period_start, "period_end": period_end,
+            "at_text": _stamp(at), "basis": basis, "actor": actor,
+        },
+    )
+
+
+def _flag_approval_after_void(db: Session, order_id: str, *, at: datetime, basis: str, actor: str) -> None:
+    """void로 닫은 주문의 승인이 확인되면 사고다. 상태를 덮지 않고 확인 필요만 한 번 켠다."""
+    db.execute(
+        text(
+            """
+            UPDATE payment_ledger
+            SET review_needed = TRUE,
+                history = history || jsonb_build_array(jsonb_build_object(
+                    'at', CAST(:at_text AS text), 'from', status, 'to', status,
+                    'reason', 'approved_after_void', 'basis', CAST(:basis AS text),
+                    'actor', CAST(:actor AS text)
+                )),
+                updated_at = now()
+            WHERE order_id = :oid AND status = 'void' AND review_needed = FALSE
+            """
+        ),
+        {"oid": order_id, "at_text": _stamp(at), "basis": basis, "actor": actor},
     )
 
 
