@@ -50,9 +50,10 @@ test("인접 후보 상태는 선택 한도 미만에서만 표시하고 해제 
   assert.equal(shouldShowNeighborStatus({ ...base, candidateCount: 0, withinSelectionLimit: true }), false);
 });
 
-test("지도 설정 안내는 false 확정 때만 표시한다", () => {
-  assert.equal(isMapSetupUnavailable("", undefined), false);
-  assert.equal(isMapSetupUnavailable("", true), false);
-  assert.equal(isMapSetupUnavailable("", false), true);
-  assert.equal(isMapSetupUnavailable("client-key", false), false);
+test("지도 설정 안내는 대기 중 숨기고 false 또는 최종 오류에서 표시한다", () => {
+  assert.equal(isMapSetupUnavailable("", undefined, false), false);
+  assert.equal(isMapSetupUnavailable("", true, false), false);
+  assert.equal(isMapSetupUnavailable("", false, false), true);
+  assert.equal(isMapSetupUnavailable("", undefined, true), true);
+  assert.equal(isMapSetupUnavailable("client-key", undefined, true), false);
 });

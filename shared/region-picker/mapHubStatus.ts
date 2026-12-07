@@ -3,8 +3,9 @@ export type MapConfigStatus = boolean | undefined;
 export function isMapSetupUnavailable(
   clientKey: string,
   configured: MapConfigStatus,
+  isError: boolean,
 ): boolean {
-  return !clientKey.trim() && configured === false;
+  return !clientKey.trim() && (isError || configured === false);
 }
 
 export function shouldShowNeighborStatus(input: {

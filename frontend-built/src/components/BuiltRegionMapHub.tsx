@@ -838,6 +838,7 @@ export default function BuiltRegionMapHub({
   const showSetupHint = isMapSetupUnavailable(
     VWORLD_KEY,
     configQ.data?.vworld_configured,
+    configQ.isError,
   );
   const upperOnly = mapLevel === "sido" || mapLevel === "sigungu";
   const canMultiAdd = mapLevel === "eupmyeondong" || mapLevel === "beopjungri";

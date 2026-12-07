@@ -816,6 +816,7 @@ export default function RegionMapHub({
   const showSetupHint = isMapSetupUnavailable(
     VWORLD_KEY,
     configQ.data?.vworld_configured,
+    configQ.isError,
   );
   const showNeighborStatus = shouldShowNeighborStatus({
     hasSelection: viewMode === "paid" && mapScope.hasSelection,

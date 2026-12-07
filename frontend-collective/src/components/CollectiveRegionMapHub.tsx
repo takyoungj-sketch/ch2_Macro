@@ -1427,7 +1427,11 @@ export default function CollectiveRegionMapHub({
 
   const showSetupHint =
     !combinedMap &&
-    isMapSetupUnavailable(VWORLD_KEY, configQ.data?.vworld_configured);
+    isMapSetupUnavailable(
+      VWORLD_KEY,
+      configQ.data?.vworld_configured,
+      configQ.isError,
+    );
   const upperOnly = mapLevel === "sido" || mapLevel === "sigungu";
   const canMultiAdd = mapLevel === "eupmyeondong" || mapLevel === "beopjungri";
   const showNeighborStatus = shouldShowNeighborStatus({
