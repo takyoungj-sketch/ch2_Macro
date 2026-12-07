@@ -21,7 +21,7 @@ from . import log
 from .evidence import with_built_labels
 from .prompt import build_messages
 from .provider import MODEL, call
-from .rows import fetch_built_rows_with_lookup
+from .rows import fetch_built_rows_with_lookup, model_row_lookup
 from .schemas import (
     Ai2AskResponse,
     Ai2ContextEnvelope,
@@ -115,7 +115,7 @@ async def ask(
     result = call(api_key=settings.openai_api_key.strip(), messages=messages, max_output_tokens=_MAX_OUTPUT_TOKENS)
     cost = usage_cost_krw(result.usage)
     answer = result.text or ""
-    verification, matched_rows = verify_answer(answer, evidence_context, rows=row_lookup)
+    verification, matched_rows = verify_answer(answer, evidence_context, rows=model_row_lookup(rows))
     answer_row_lookup = {
         str(row_no): Ai2RowLookup.model_validate(row_lookup[row_no]) for row_no in sorted(matched_rows)
     }

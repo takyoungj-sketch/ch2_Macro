@@ -16,11 +16,12 @@ import clsx from "clsx";
 import AnalysisHelpPanel from "./AnalysisHelpPanel";
 import { publishedBuiltPredictionContext } from "../api/aiContext";
 import { PublishAiContext } from "@ch2/ai-assistant/ActiveAiView";
+import { buildAi2PredictionEvidence, type Ai2PredictionEvidence } from "@ch2/ai2-screen/builtEvidence";
 import { predictRegression } from "../api/client";
 import { conflictDetail, RERUN_REGRESSION_HINT } from "../utils/regressionConflict";
 import { isOnlyDetached } from "../utils/assetTypes";
 import { BUILT_PREDICTION_HELP } from "../utils/builtAnalysisHelp";
-import { DEFAULT_INTERVAL_LEVEL, INTERVAL_LEVEL_CHOICES, INTERVAL_LEVEL_SCOPE_NOTE, withIntervalLevel, type IntervalLevelChoice } from "../utils/intervalLevel";
+import { DEFAULT_INTERVAL_LEVEL, INTERVAL_LEVEL_CHOICES, INTERVAL_LEVEL_SCOPE_NOTE, linearIntervalWarning, withIntervalLevel, type IntervalLevelChoice } from "../utils/intervalLevel";
 import {
   assessmentForName,
   basicExtrapolationBadge,
@@ -152,6 +153,7 @@ type Props = {
   autoPredict?: boolean;
   /** 복합 기본회귀에서만 사용하는 결과 표시. 계산·입력은 기존 경로를 유지한다. */
   basicPresentation?: boolean;
+  onAi2Prediction?: (prediction: Ai2PredictionEvidence | null) => void;
 };
 
 export default function PredictPanel({
@@ -167,6 +169,7 @@ export default function PredictPanel({
   lockAdminLevel = null,
   autoPredict = false,
   basicPresentation = false,
+  onAi2Prediction,
 }: Props) {
   const draftCtx = useContext(PredictDraftContext);
   const levels = useMemo(() => {
@@ -245,6 +248,24 @@ export default function PredictPanel({
       adjR2: selected?.adj_r_squared,
     },
   ), [predictM.data, requestSignature, selected, regionLabel, assetType]);
+
+  useEffect(() => {
+    if (!onAi2Prediction) return;
+    if (!currentPrediction) {
+      onAi2Prediction(null);
+      return;
+    }
+    const level = currentPrediction.extrapolation_level ?? 0;
+    const hidden = Boolean(currentPrediction.y_hat_suppressed || shouldHidePrediction(level, currentPrediction.response_scale));
+    const linearWarning = basicPresentation ? linearIntervalWarning(currentPrediction.response_scale) : null;
+    const warnings = [
+      ...(linearWarning ? [linearWarning] : []),
+      ...buildExtrapolationGuidance(currentPrediction.continuous_assessments, level),
+      ...currentPrediction.warnings.filter((warning) => !isTechnicalExtrapolationWarning(warning) && !isSignWarning(warning)),
+    ].flatMap((warning) => warning.split(/(?<=\.)\s+/).filter((sentence) => !/(?:하세요|마세요|십시오|바랍니다)[.!]?$/.test(sentence)));
+    onAi2Prediction(buildAi2PredictionEvidence(selected, currentPrediction, requestSignature, hidden, warnings));
+    return () => onAi2Prediction(null);
+  }, [onAi2Prediction, selected, currentPrediction, requestSignature, basicPresentation]);
 
   const runPredict = useCallback(() => {
     if (!selected?.predict_options) return;

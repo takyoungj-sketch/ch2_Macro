@@ -14,7 +14,41 @@ from .schemas import Ai2NumberSpan, Ai2Verification, Ai2VerificationItem
 _ADJ_R2 = re.compile(rf"(?:조정\s*결정계수|조정\s*R\s*²|조정\s*R2|adjusted\s*R2)\D{{0,20}}?({SIGNED_NUMBER})", re.I)
 _R2 = re.compile(rf"(?:결정계수|R\s*²|R2)\D{{0,20}}?({SIGNED_NUMBER})", re.I)
 _ADJ_PREFIX = re.compile(r"조정\s{0,2}$", re.I)
-_MATH_NUMBER_MARKUP = re.compile(r"\{,\}|\\[,;!]|(?<!\w)R\^(?:\{2\}|2(?!\d))")
+_MATH_NUMBER_MARKUP = re.compile(r"\{,\}|\\[,;!]|(?<!\w)R\^(?:\{2\}|2(?!\d))|[-−–][ \t]+(?=\d)")
+_SPACED_MINUS = re.compile(r"[-−–][ \t]+")
+_MATH_BLOCK = re.compile(r"\\\[.*?\\\]|\\\(.*?\\\)|\$\$.*?\$\$|(?<![\\$])\$(?![$\s])[^$\r\n]+\$", re.S)
+_UNARY_PREFIX = re.compile(r"(?:[=(+]|\\[\[(]|\$\$?)[ \t&{}]*$")
+_COEFFICIENT_TAIL = re.compile(rf"{SIGNED_NUMBER}[ \t]*(?:[×*(]|\\(?:cdot|times|,)|[ID](?:\(|_))")
+_BINARY_PREFIX = re.compile(r"(?:\d(?:[ \t]*(?:억|만원|원|㎡|%))?|[)\]])[ \t]*$")
+
+
+def _unary_minus(answer: str, start: int, end: int, math_blocks: list[re.Match]) -> bool:
+    line_before = answer[answer.rfind("\n", 0, start) + 1:start]
+    if _UNARY_PREFIX.search(line_before):
+        return True
+    if line_before.strip(" \t&"):
+        return False
+    return (any(block.start() < start < block.end() for block in math_blocks)
+            or _COEFFICIENT_TAIL.match(answer, end) is not None)
+
+
+def _without_category_labels(answer: str, labels: object) -> str:
+    if not isinstance(labels, dict):
+        return answer
+    patterns = set()
+    for options in labels.values():
+        if not isinstance(options, list):
+            continue
+        for label in options:
+            if not isinstance(label, str) or not re.search(r"\d", label) or not any(c.isalpha() for c in label):
+                continue
+            parts = re.split(r"[ \t]+|(?<=[mM])(?=[가-힣])|(?<=\d)(?=[mM](?:[ \t]|[가-힣]))", label.strip())
+            patterns.add(r"[ \t]*".join(map(re.escape, parts)))
+    if not patterns:
+        return answer
+    ending = r"(?:(?!\w)|(?=(?:은|는|이|가|을|를|과|와|도|의|에|에서|으로|로|보다|이며|이고|인)(?!\w)))"
+    pattern = re.compile(r"(?<![\w.,])(?:" + "|".join(sorted(patterns, key=lambda item: (-len(item), item))) + ")" + ending)
+    return pattern.sub(lambda match: " " * len(match[0]), answer)
 
 
 def _normalize_math_numbers(answer: str) -> tuple[str, list[int] | None]:
@@ -24,11 +58,20 @@ def _normalize_math_numbers(answer: str) -> tuple[str, list[int] | None]:
     parts: list[str] = []
     source: list[int] = []
     cursor = 0
+    math_blocks = list(_MATH_BLOCK.finditer(answer))
     for match in _MATH_NUMBER_MARKUP.finditer(answer):
         start, end = match.span()
         parts.append(answer[cursor:start])
         source.extend(range(cursor, start))
-        if match[0] == "{,}":
+        if _SPACED_MINUS.fullmatch(match[0]):
+            if _unary_minus(answer, start, end, math_blocks):
+                parts.append(match[0][0])
+                source.append(start)
+            else:
+                before = answer[answer.rfind("\n", 0, start) + 1:start]
+                parts.append(" " * len(match[0]) if _BINARY_PREFIX.search(before) else match[0])
+                source.extend(range(start, end))
+        elif match[0] == "{,}":
             parts.append(",")
             source.append(start + 1)
         elif match[0].startswith("R"):
@@ -65,15 +108,19 @@ def verify_answer(
     *,
     rows: dict[int, dict] | None = None,
 ) -> tuple[Ai2Verification, set[int]]:
-    facts = context.get("facts", {})
-    values = _numbers(facts)
-    model_facts = sanitize_context_for_model(context).get("facts")
-    model_primary = model_facts.get("primary") if isinstance(model_facts, dict) else None
-    warning = model_primary.get("warning") if isinstance(model_primary, dict) else None
+    model_context = sanitize_context_for_model(context)
+    facts = model_context.get("facts") or {}
+    values = _numbers({key: value for key, value in facts.items() if key != "regression_category_labels"})
+    primary = facts.get("primary") or {}
+    warning = primary.get("warning")
     warning_claims = claims_in(warning) if isinstance(warning, str) else []
-    scope = context.get("scope") or {}
+    scope = model_context.get("scope") or {}
     period = scope.get("period") or {}
     year_bounds = _numbers([period.get("contract_year_from"), period.get("contract_year_to")])
+    year_bounds.extend(
+        row["contract_year"] for row in (facts.get("screen_residuals") or {}).get("influential", [])
+        if isinstance(row.get("contract_year"), int)
+    )
     as_of = period.get("as_of_month") or scope.get("as_of_month")
     if isinstance(as_of, str) and re.match(r"20\d{2}-", as_of):
         year_bounds.append(int(as_of[:4]))
@@ -89,6 +136,7 @@ def verify_answer(
         offsets.append(offsets[-1] + (2 if ord(character) > 0xffff else 1))
 
     normalized, source = _normalize_math_numbers(answer)
+    normalized = _without_category_labels(normalized, facts.get('regression_category_labels'))
     for group in answer_groups(normalized):
         linked = linked_rows(group, lookup)
         anchored = any(claim.kind in ("date", "row") for claim in group)
@@ -147,7 +195,6 @@ def verify_answer(
                 start=offsets[start], end=offsets[end], kind=kind, detail=detail,
             ))
 
-    primary = facts.get("primary") if isinstance(facts, dict) else {}
     if isinstance(primary, dict):
         r_squared = primary.get("r_squared")
         adj_r_squared = primary.get("adj_r_squared")

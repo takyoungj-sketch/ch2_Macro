@@ -7,6 +7,8 @@ import json
 import re
 from typing import Any
 
+from .screen_facts import project_screen_facts
+
 
 _MODEL_CONTEXT_KEYS = ("app", "panel", "purpose", "scope", "facts", "explain")
 _MODEL_SCOPE_KEYS = (
@@ -33,6 +35,11 @@ _MODEL_FACT_KEYS = (
     "correlations",
     "scatter_axis",
     "comparisons",
+    "screen_residuals",
+    "screen_predictions",
+    "screen_upper_refits",
+    "screen_regression_stale",
+    "regression_category_labels",
 )
 _MODEL_EXPLAIN_KEYS = (
     "spec_id",
@@ -52,7 +59,7 @@ _MODEL_EXPLAIN_KEYS = (
 _FORBIDDEN_CONTEXT_KEY = re.compile(
     r"(?i)(?:address|주소|지번|소재지|addr[1-5]|display_address|lot|parcel|road|"
     r"(^|_)id$|(^|_)hash$|transaction_id|transaction_hash|building_key|"
-    r"buyer|seller|^recovered_)"
+    r"buyer|seller|^recovered_|^points$|^latitude$|^longitude$)"
 )
 _PARCEL_VALUE = re.compile(
     r"(?<!\d)(?:산\s*\d+(?:-\d+)?|\d{1,5}(?:-\d{1,5})?\s*번지)(?!\d)"
@@ -93,7 +100,7 @@ def sanitize_context_for_model(context: dict[str, Any]) -> dict[str, Any]:
         if key == "scope" and isinstance(value, dict):
             value = {child_key: value[child_key] for child_key in _MODEL_SCOPE_KEYS if child_key in value}
         elif key == "facts" and isinstance(value, dict):
-            value = {child_key: value[child_key] for child_key in _MODEL_FACT_KEYS if child_key in value}
+            value = project_screen_facts({child_key: value[child_key] for child_key in _MODEL_FACT_KEYS if child_key in value})
         elif key == "explain" and isinstance(value, dict):
             value = {child_key: value[child_key] for child_key in _MODEL_EXPLAIN_KEYS if child_key in value}
         sanitized = _sanitize_model_value(value, key)
@@ -161,21 +168,48 @@ def build_text_parts(
     rows: list[dict[str, Any]],
     total_rows: int,
 ) -> tuple[str, str]:
-    facts = context.get("facts")
-    reference_line = ""
-    if isinstance(facts, dict) and (references := facts.get("regression_reference_categories")):
-        facts = dict(facts)
-        facts.pop("regression_reference_categories")
-        context = {**context, "facts": facts}
-        reference_line = "\n회귀 범주형 기준 범주: " + json.dumps(references, ensure_ascii=False)
-    screen = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+    facts = dict(context.get("facts") or {})
+    scope = context.get("scope") or {}
+    primary = facts.get("primary") or {}
+    base = f"기본 회귀 결과({scope.get('region_label') or '지역 정보 미제공'}, 적합 {primary.get('n', '미제공')}건)"
+    included = [base]
+    if facts.get("screen_residuals"):
+        included.append("잔차 진단(기본 회귀와 같은 지역·적합 표본)")
+    predictions = facts.get("screen_predictions") or {}
+    included.append(f"조건별 추정(기본: {'있음' if 'basic' in predictions else '없음'}, "
+                    f"상위지역: {'있음' if 'upper' in predictions else '없음'})")
+    upper = facts.get("screen_upper_refits") or []
+    if upper:
+        included.append(f"상위지역 재적합({len(upper)}개 단위)")
+    if rows:
+        included.append(f"같은 조회 조건의 거래 행({len(rows)}/{total_rows}건)")
+    if facts.get("correlations") or facts.get("partial_regressions"):
+        included.append("산점도 요약")
+    scope_line = "근거에 포함된 화면 자료: " + ", ".join(included)
+    scope_line += ". 포함되지 않음: 모형 탐색, 쌍둥이, 거래목록 집계·배분·유사물건."
+    stale_line = ("\n화면 회귀 상태: 왼쪽 조회 조건이 바뀌었으며 기본 회귀 자료는 마지막 통계분석 조건 기준."
+                  if facts.pop("screen_regression_stale", False) is True else "")
+    separate = {
+        "regression_reference_categories": "회귀 범주형 기준 범주",
+        "regression_category_labels": "회귀 범주형 라벨",
+        "screen_residuals": "잔차 진단(기본 회귀 표본)",
+        "screen_predictions": "조건별 추정(금액 단위 만원, 구간 수준 %)",
+        "screen_upper_refits": "상위지역 재적합",
+    }
+    extra_lines = ""
+    for key, label in separate.items():
+        if value := facts.pop(key, None):
+            kwargs = {} if key == "regression_reference_categories" else {"separators": (",", ":")}
+            extra_lines += "\n" + label + ": " + json.dumps(value, ensure_ascii=False, **kwargs)
+    screen = json.dumps({**context, "facts": facts} if "facts" in context else context,
+                        ensure_ascii=False, separators=(",", ":"))
     evidence = (
         "현재 화면의 통계·회귀 결과:\n"
         + screen
-        + "\n\n근거에 포함된 화면 자료: 기본 회귀 결과(계수·적합도·산점도 요약 등), "
-        + "같은 조회 조건의 거래 행. 모형 탐색 결과는 포함되지 않음."
+        + "\n\n" + scope_line
+        + stale_line
         + "\nAI2 실행 조건: 계산·코드 실행 도구 없음(회귀 재실행 불가). 근거의 회귀 수치는 서버가 계산한 값."
-        + reference_line
+        + extra_lines
         + "\n\n같은 조회 조건의 거래 목록 "
         + f"(전체 {total_rows}건 중 {len(rows)}건):\n"
         + _csv_rows(rows)

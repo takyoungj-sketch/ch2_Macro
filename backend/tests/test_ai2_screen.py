@@ -120,8 +120,9 @@ def test_prompt_order_is_screen_rows_images_question():
     content = messages[1]["content"]
     assert content[0]["text"].startswith("현재 화면의 통계·회귀 결과")
     assert (
-        "근거에 포함된 화면 자료: 기본 회귀 결과(계수·적합도·산점도 요약 등), "
-        "같은 조회 조건의 거래 행. 모형 탐색 결과는 포함되지 않음."
+        "근거에 포함된 화면 자료: 기본 회귀 결과(지역 정보 미제공, 적합 1건), "
+        "조건별 추정(기본: 없음, 상위지역: 없음), 같은 조회 조건의 거래 행(1/1건). "
+        "포함되지 않음: 모형 탐색, 쌍둥이, 거래목록 집계·배분·유사물건."
     ) in content[0]["text"].splitlines()
     assert content[1]["type"] == "image_url"
     assert content[2]["text"] == "사용자 질문:\n질문"
@@ -265,7 +266,7 @@ def test_today_four_wrong_prices_in_original_answer():
 def test_explicit_row_takes_precedence_and_spans_use_utf16():
     answer = "📊 40번 거래 3억 5,636만원, 998.47㎡"
     rows = {40: {"price": 356364, "gross_area": 100}, 41: {"price": 35636}}
-    verification, matched = verify_answer(answer, {"facts": {"n": 35636}}, rows=rows)
+    verification, matched = verify_answer(answer, {"facts": {"primary": {"n": 35636}}}, rows=rows)
     assert matched == {40}
     assert len(verification.number_spans) == 2
     assert verification.number_spans[0].start == answer.index("3억") + 1
@@ -385,7 +386,7 @@ def test_missing_or_unfitted_model_does_not_invent_transforms():
 
 def test_list_markers_are_ignored_and_original_answer_offsets_are_retained():
     answer = "📊 분석\n1. 금액 356,364만원\n2) 3.5 확인\n**3. 근거 없는 값** 991"
-    verification, _ = verify_answer(answer, {"facts": {"coefficient": 3.5}}, rows={40: {"price": 356364}})
+    verification, _ = verify_answer(answer, {"facts": {"primary": {"coefficients": [{"estimate": 3.5}]}}}, rows={40: {"price": 356364}})
     assert verification.unsupported_numbers == ["991"]
     assert len(verification.number_spans) == 3
     assert verification.number_spans[0].start == answer.index("356,364") + 1
@@ -524,3 +525,111 @@ def test_numeric_row_match_without_date_or_row_number_is_not_a_comparison_row():
     verification, rows = verify_answer("금액은 356,364만원입니다.", {}, rows={40: {"price": 356364}})
     assert verification.transaction_matches == 1
     assert rows == set()
+
+
+def test_screen_sections_are_projected_and_numeric_verification_uses_filtered_facts():
+    context = {"scope": {"region_label": "조사동"}, "facts": {
+        "primary": {"n": 41, "residuals": {"bias_pct": 873144.78}},
+        "screen_regression_stale": True,
+        "screen_residuals": {
+            "n": 41, "bias_pct": 0.1234, "mean_bias_pct": 0.9832,
+            "points": [{"x": 724531.19, "y": 456.12}],
+            "scale_bins": [{"label": "1분위", "n": 8, "fitted_median": 32.8717}],
+            "groups": [{"key": "region", "label": "REGION-AXIS", "groups": [{"label": "PRIVATE-VILLAGE", "n": 16}]}],
+            "influential": [{"rank": 999, "transaction_id": 112233, "label": "PRIVATE-STREET", "price": 114.23,
+                             "cooks_d": 0.3481, "gross_area": 153, "land_area": 99.1}],
+        },
+        "screen_upper_refits": [{"scope_label": "조사구", "n": 191, "r_squared": 0.90231,
+                                  "top_errors": [{"price": 998877.66}], "coefficients": [{"estimate": -0.41}]}],
+        "screen_predictions": {
+            "basic": {"model_signature": "VERIFY-ONE", "verified_model_signature": "VERIFY-ONE",
+                      "scope_label": "조사동", "n": 41, "y_hat": 13487, "ci_lower": 8442, "interval_percent": 80},
+            "upper": {"model_signature": "VERIFY-TWO", "verified_model_signature": "WRONG",
+                      "scope_label": "조사구", "n": 191, "y_hat": 78231},
+        },
+    }}
+    model = sanitize_context_for_model(context)["facts"]
+    assert model["screen_residuals"]["influential"] == [
+        {"rank": 1, "price": 114.23, "cooks_d": 0.3481, "gross_area": 153, "land_area": 99.1},
+    ]
+    assert model["screen_residuals"]["groups"] == [
+        {"key": "region", "label": "지역별 오차(비식별)", "groups": [{"label": "집단 1", "n": 16}]},
+    ]
+    assert "points" not in model["screen_residuals"]
+    assert "residuals" not in model["primary"]
+    assert model["screen_upper_refits"][0]["r_squared"] == 0.90231
+    assert "top_errors" not in model["screen_upper_refits"][0]
+    assert list(model["screen_predictions"]) == ["basic"]
+    assert "model_signature" not in model["screen_predictions"]["basic"]
+    messages = build_messages(context=context, rows=[], total_rows=0, question="질문", images=[])
+    text = messages[1]["content"][0]["text"]
+    assert "조건별 추정(기본: 있음, 상위지역: 없음), 상위지역 재적합(1개 단위)" in text
+    assert "화면 회귀 상태: 왼쪽 조회 조건이 바뀌었으며" in text
+    for hidden in ("PRIVATE", "VERIFY-", "112233", "873144.78", "724531.19", "998877.66", "78231"):
+        assert hidden not in text
+    result, _ = verify_answer(
+        "중앙값 0.1234, 상위 R² 0.90231, 추정 13,487만원, 80%. 724531.19, 998877.66, 78231.", context,
+    )
+    assert result.unsupported_numbers == ["724531.19", "998877.66", "78231"]
+
+
+def test_closed_upper_and_hidden_prediction_do_not_publish_hidden_numbers():
+    context = {"facts": {"screen_predictions": {
+        "basic": {"model_signature": "x", "verified_model_signature": "x", "hidden": True, "y_hat": 13547,
+                  "pi_lower": 7500, "unit_estimates": {"values": [{"value": 44}]}},
+        "upper": {"model_signature": "y", "verified_model_signature": "y", "y_hat": 81732},
+    }}}
+    safe = sanitize_context_for_model(context)["facts"]["screen_predictions"]
+    assert safe == {"basic": {"hidden": True}}
+    result, _ = verify_answer("13547와 81732.", context)
+    assert result.unsupported_numbers == ["13547", "81732"]
+
+
+@pytest.mark.parametrize("formula", [
+    "- 88.5438 × I(조건)",
+    r"\[ - 88.5438 \]",
+    "$$\n- 88.5438\n$$",
+    r"\(Y = - 88.5438\)",
+    r"\[Y ={}& - 88.5438\]",
+])
+def test_spaced_minus_in_formula_counts_as_negative_with_original_span(formula):
+    context = {"facts": {"primary": {"coefficients": [{"estimate": -88.5438}]}}}
+    answer = "📊\n" + formula
+    v, _ = verify_answer(answer, context)
+    (span,) = v.number_spans
+    assert span.kind == "evidence_match"
+    assert answer.encode("utf-16-le")[2*span.start:2*span.end].decode("utf-16-le") == "- 88.5438"
+
+
+@pytest.mark.parametrize("minus", ["-", "−", "–"])
+def test_list_and_subtraction_operands_stay_positive(minus):
+    context = {"facts": {"primary": {"coefficients": [
+        {"estimate": 88.5}, {"estimate": 7000}, {"estimate": 5000},
+    ]}}}
+    v, _ = verify_answer(f"- 연면적 88.5㎡\n계산: 7,000 {minus} 5,000", context)
+    assert v.status == "pass"
+    assert v.checked_numbers == 3
+
+
+def test_spaced_negative_keeps_opposite_sign_and_tenth_magnitude_unsupported():
+    context = {"facts": {"primary": {"coefficients": [{"estimate": -72898.12}]}}}
+    v, _ = verify_answer("Y = 72,898만원 및 X = - 7,290만원", context)
+    assert v.unsupported_numbers == ["72,898만원", "- 7,290만원"]
+
+
+def test_only_full_known_category_labels_skip_numeric_verification():
+    context = {"facts": {"regression_category_labels": {"도로조건": ["12m미만", "8m미만", "25m이상", "7"]}}}
+    answer = r"\(I(\text{도로조건=12m미만})\), 8m 미만은, 25m 이상이며, 99m미만, 112m미만, 일반 숫자 7."
+    v, _ = verify_answer(answer, context)
+    assert v.unsupported_numbers == ["99", "112", "7"]
+
+
+def test_model_lookup_uses_csv_numbers_and_excludes_admin_lookup_fields():
+    from app.ai2_screen.rows import model_row_lookup
+    rows = [{"row_no": 1, "period": "2023-01-01", "price": 80, "area_sqm": 20,
+             "features": {"building_age": 17}, "unit_price": 4, "lot_number": 129}]
+    lookup = model_row_lookup(rows)
+    assert lookup[1]["unit_price_gross"] == 4
+    assert lookup[1]["gross_area"] == 20
+    assert lookup[1]["building_age"] == 17
+    assert "lot_number" not in lookup[1]

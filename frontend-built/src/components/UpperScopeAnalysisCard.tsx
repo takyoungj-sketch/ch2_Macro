@@ -14,6 +14,7 @@ import {
   levelCardTitle,
 } from "../utils/regressionFormat";
 import PredictPanel from "./PredictPanel";
+import type { Ai2PredictionEvidence } from "@ch2/ai2-screen/builtEvidence";
 import RegressionEquation from "./RegressionEquation";
 import ZoneCaution from "./ZoneCaution";
 import RegressionEffectsTable from "./RegressionEffectsTable";
@@ -35,6 +36,7 @@ type Props = {
   focusLabel?: string | null;
   opened: boolean;
   onOpen: () => void;
+  onAi2Prediction: (prediction: Ai2PredictionEvidence | null) => void;
 };
 
 function ComparisonLevelCard({
@@ -142,6 +144,7 @@ export default function UpperScopeAnalysisCard({
   focusLabel,
   opened,
   onOpen,
+  onAi2Prediction,
 }: Props) {
   const comparisons = regData.comparisons ?? [];
   const immediate = comparisons[0];
@@ -233,6 +236,7 @@ export default function UpperScopeAnalysisCard({
           {comparisons.length > 0 && (
             <div className="border-t border-slate-200 dark:border-slate-700 pt-3">
               <PredictPanel
+                onAi2Prediction={onAi2Prediction}
                 embedded
                 regData={regData}
                 regBody={regBody}

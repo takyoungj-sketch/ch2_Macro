@@ -174,6 +174,23 @@ def _row_lookup(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def model_row_lookup(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Verification reads the same transaction values and precision as the model CSV."""
+    return {
+        row["row_no"]: {
+            "contract_date": row.get("period"),
+            "price": row.get("price"),
+            "gross_area": row.get("area_sqm"),
+            "land_area": row.get("land_area"),
+            "unit_price_gross": row.get("unit_price"),
+            "unit_price_land": row.get("unit_price_land"),
+            "assessed_land_price": row.get("assessed_land_price"),
+            "building_age": (row.get("features") or {}).get("building_age"),
+        }
+        for row in rows
+    }
+
+
 def fetch_built_rows_with_lookup(
     db: Session,
     *,

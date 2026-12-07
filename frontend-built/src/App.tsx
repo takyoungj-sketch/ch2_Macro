@@ -62,6 +62,7 @@ import {
 import AiAssistantPanel from "./components/AiAssistantPanel";
 import { Ai2HeaderSlot, singleScreenRegion } from "@ch2/ai2-entry/Ai2Entry";
 import Ai2ScreenButton from "@ch2/ai2-screen/Ai2ScreenButton";
+import { collectAi2BuiltEvidence, type Ai2PredictionEvidence } from "@ch2/ai2-screen/builtEvidence";
 import RegressionScatterSection from "./components/RegressionScatterSection";
 import ResidualDiagnosticsCard from "./components/ResidualDiagnosticsCard";
 import { buildBuiltRegressionContext } from "./api/aiClient";
@@ -81,6 +82,7 @@ import type {
   RegionOption,
   RegressionLevelResult,
   RegressionRunRequest,
+  RegressionRunResponse,
   RegressionSelectionRequest,
   RegressionVariableSpec,
   ResponseScale,
@@ -1120,6 +1122,16 @@ export default function App() {
     });
   }, [regM.data, aiRegionLabel, assetType]);
 
+  const [ai2BasicPrediction, setAi2BasicPrediction] = useState<Ai2PredictionEvidence | null>(null);
+  const [ai2UpperPrediction, setAi2UpperPrediction] = useState<Ai2PredictionEvidence | null>(null);
+  const [upperOpenedFor, setUpperOpenedFor] = useState<{ result: RegressionRunResponse; scope: string } | null>(null);
+  const upperScopeKey = builtAnalysisScopeKey(regBody);
+  const upperOpened = upperOpenedFor != null && upperOpenedFor.result === regM.data && upperOpenedFor.scope === upperScopeKey;
+  useEffect(() => setUpperOpenedFor(null), [upperScopeKey]);
+  const ai2Context = useMemo(() => aiRegressionContext && regM.data
+    ? collectAi2BuiltEvidence(aiRegressionContext, regM.data, ai2BasicPrediction, ai2UpperPrediction, upperOpened, regressionStale)
+    : null, [aiRegressionContext, regM.data, ai2BasicPrediction, ai2UpperPrediction, upperOpened, regressionStale]);
+
   const ai2QueryScope = useMemo(() => {
     const source = regM.data?.analysis_scope;
     const time = source?.time;
@@ -1238,7 +1250,7 @@ export default function App() {
             })}
           >
             <AiAssistantPanel />
-            <Ai2ScreenButton context={aiRegressionContext} queryScope={ai2QueryScope} />
+            <Ai2ScreenButton context={ai2Context} queryScope={ai2QueryScope} />
           </Ai2HeaderSlot>
         }
       />
@@ -1941,6 +1953,7 @@ export default function App() {
             <PredictDraftProvider key={builtAnalysisScopeKey(resultRegBody)}>
               <section id="built-step-predict-basic" className="px-4 pb-4 pt-0 scroll-mt-16">
                 <PredictPanel
+                  onAi2Prediction={setAi2BasicPrediction}
                   basicPresentation
                   regData={regM.data}
                   regBody={resultRegBody}
@@ -1952,6 +1965,9 @@ export default function App() {
 
               <section className="px-4 pb-4 space-y-4">
                 <BuiltRegressionAnalysisPanel
+                  upperOpened={upperOpened}
+                  onToggleUpper={() => setUpperOpenedFor(!upperOpened && regM.data ? { result: regM.data, scope: upperScopeKey } : null)}
+                  onUpperAi2Prediction={setAi2UpperPrediction}
                   regBody={regBody}
                   regData={regM.data}
                   resultRegBody={resultRegBody}
