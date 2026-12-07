@@ -3,6 +3,7 @@ import clsx from "clsx";
 import type { AssetType, RecommendationPoolCandidate, RegressionLevelResult, RegressionRecommendResponse, RegressionVariableSpec, ResponseScale, PredictOptions } from "../types";
 import MacroLocalResults from "./MacroLocalResults";
 import MacroTwinResults from "./MacroTwinResults";
+import type { LocalEvidenceView, TwinEvidenceView } from "@ch2/ai2-screen/exploreEvidence";
 
 export type AdoptPoolPayload = {
   vars: RegressionVariableSpec;
@@ -12,6 +13,8 @@ export type AdoptPoolPayload = {
 };
 
 export type RecommendStagePanelProps = {
+  onAi2LocalView?: (view: LocalEvidenceView | null) => void;
+  onAi2TwinView?: (view: TwinEvidenceView | null) => void;
   data: RegressionRecommendResponse;
   onAdopt?: (vars: RegressionVariableSpec, scale: ResponseScale) => void;
   onAdoptPool?: (payload: AdoptPoolPayload) => void;
@@ -108,6 +111,6 @@ export default function RecommendStagePanel(props: RecommendStagePanelProps) {
     <WorkspaceTabs value={workspace} onChange={setWorkspace} />
     {workspace === "twin" ? <MacroTwinResults {...props} assetType={resolvedAssetType} onOpenLocal={() => setWorkspace("predict")} />
       : <MacroLocalResults key={workspace} mode={workspace} data={data} assetType={resolvedAssetType} busy={busy}
-          onPredict={onPredict} predictPanel={predictPanel} predictActiveLabel={predictActiveLabel} predictOptions={predictOptions} />}
+          onAi2LocalView={props.onAi2LocalView} onPredict={onPredict} predictPanel={predictPanel} predictActiveLabel={predictActiveLabel} predictOptions={predictOptions} />}
   </div>;
 }

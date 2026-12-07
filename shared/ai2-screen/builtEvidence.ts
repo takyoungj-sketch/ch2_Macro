@@ -1,6 +1,6 @@
 import type { AiContextPayload } from "../ai-assistant/aiClient";
 import type {
-  RegressionLevelResult, RegressionPredictResponse, RegressionRunResponse,
+  PredictOptions, RegressionLevelResult, RegressionPredictResponse, RegressionRunResponse,
 } from "../../frontend-built/src/types";
 
 type SignedPrediction = RegressionPredictResponse & { inputSignature?: string };
@@ -46,6 +46,21 @@ export function buildAi2PredictionEvidence(
 }
 
 export type Ai2PredictionEvidence = NonNullable<ReturnType<typeof buildAi2PredictionEvidence>>;
+
+export function regressionCategories(options: PredictOptions) {
+  return {
+    reference_categories: {
+      "도로조건": options.road_width_reference, "용도지역": options.zone_reference,
+      "건축물용도": options.building_use_reference, "구조": options.structure_reference,
+      "유형": options.asset_type_reference, "지역": options.region_reference,
+    },
+    category_labels: {
+      "도로조건": options.road_width_labels, "용도지역": options.zone_types,
+      "건축물용도": options.building_uses, "구조": options.structure_groups,
+      "유형": options.asset_types, "지역": options.region_leaves,
+    },
+  };
+}
 
 export function collectAi2BuiltEvidence(
   context: AiContextPayload,
@@ -108,15 +123,9 @@ export function collectAi2BuiltEvidence(
       identification_warning: fit.identification_warning,
       coefficients: fit.coefficients.map(({ name, estimate, p_value }) => ({ name, estimate, p_value })),
       entered_variables: fit.analysis?.variables?.filter(({ state }) => state === "included").map(({ name }) => name),
+      ...(fit.predict_options ? regressionCategories(fit.predict_options) : {}),
     })) } : {}),
     ...(Object.keys(predictions).length > 0 ? { screen_predictions: predictions } : {}),
-    ...(options ? { regression_category_labels: {
-      "도로조건": options.road_width_labels,
-      "용도지역": options.zone_types,
-      "건축물용도": options.building_uses,
-      "구조": options.structure_groups,
-      "유형": options.asset_types,
-      "지역": options.region_leaves,
-    } } : {}),
+    ...(options ? { regression_category_labels: regressionCategories(options).category_labels } : {}),
   } };
 }

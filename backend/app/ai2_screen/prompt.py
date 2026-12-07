@@ -38,6 +38,8 @@ _MODEL_FACT_KEYS = (
     "screen_residuals",
     "screen_predictions",
     "screen_upper_refits",
+    "screen_local_explore",
+    "screen_twin_explore",
     "screen_regression_stale",
     "regression_category_labels",
 )
@@ -59,7 +61,8 @@ _MODEL_EXPLAIN_KEYS = (
 _FORBIDDEN_CONTEXT_KEY = re.compile(
     r"(?i)(?:address|주소|지번|소재지|addr[1-5]|display_address|lot|parcel|road|"
     r"(^|_)id$|(^|_)hash$|transaction_id|transaction_hash|building_key|"
-    r"buyer|seller|^recovered_|^points$|^latitude$|^longitude$)"
+    r"buyer|seller|^recovered_|^points$|^latitude$|^longitude$|"
+    r"^code$|(?:^|_)region_codes?$|^region_addrs$|signature)"
 )
 _PARCEL_VALUE = re.compile(
     r"(?<!\d)(?:산\s*\d+(?:-\d+)?|\d{1,5}(?:-\d{1,5})?\s*번지)(?!\d)"
@@ -186,7 +189,33 @@ def build_text_parts(
     if facts.get("correlations") or facts.get("partial_regressions"):
         included.append("산점도 요약")
     scope_line = "근거에 포함된 화면 자료: " + ", ".join(included)
-    scope_line += ". 포함되지 않음: 모형 탐색, 쌍둥이, 거래목록 집계·배분·유사물건."
+    scope_line += ". 포함되지 않음: 거래목록 집계·배분·유사물건."
+    local = facts.get("screen_local_explore") or {}
+    twins = facts.get("screen_twin_explore") or {}
+    if local:
+        sample = local["sample"]
+        scope_line += (f" 모형 탐색: 포함(예측형 {len(local.get('predictive') or [])}·"
+                       f"설명형 {len(local.get('explanatory') or [])} 후보, "
+                       f"탐색 표본 {sample.get('region', '지역 미제공')} {sample.get('selection_n', '미제공')}건).")
+    else:
+        scope_line += " 모형 탐색: 실행 안 됨."
+    twin_parts = []
+    if twins.get("candidates"):
+        twin_parts.append(f"프로필 후보 {len(twins['candidates'])}곳")
+    for slot, title in (("twin1", "Twin1"), ("twin2", "Twin2")):
+        if pool := twins.get(slot):
+            twin_parts.append(f"{title} 포함(적합 {pool.get('n', '미제공')}건, 지역 {pool.get('region_count', '미제공')}곳)")
+        elif twins.get(f"{slot}_ran"):
+            twin_parts.append(f"{title} 실행 완료, 모형 미제공")
+        else:
+            twin_parts.append(f"{title} 실행 안 됨")
+    scope_line += " 쌍둥이: " + " · ".join(twin_parts) + "."
+    explore_predictions = [label for key, label in (("candidate", "선택 후보"), ("twin1", "Twin1"), ("twin2", "Twin2"))
+                           if key in predictions]
+    if explore_predictions:
+        scope_line += " 탐색·쌍둥이 조건별 추정: " + "·".join(explore_predictions) + "."
+    twin_line = ("\n쌍둥이 실행 상태: 현재 체크 지역과 마지막 Twin1 실행 요청의 체크 지역이 다름."
+                 if twins.get("selection_changed") is True else "")
     stale_line = ("\n화면 회귀 상태: 왼쪽 조회 조건이 바뀌었으며 기본 회귀 자료는 마지막 통계분석 조건 기준."
                   if facts.pop("screen_regression_stale", False) is True else "")
     separate = {
@@ -195,6 +224,8 @@ def build_text_parts(
         "screen_residuals": "잔차 진단(기본 회귀 표본)",
         "screen_predictions": "조건별 추정(금액 단위 만원, 구간 수준 %)",
         "screen_upper_refits": "상위지역 재적합",
+        "screen_local_explore": "모형 탐색(Local)",
+        "screen_twin_explore": "쌍둥이 확장",
     }
     extra_lines = ""
     for key, label in separate.items():
@@ -208,6 +239,7 @@ def build_text_parts(
         + screen
         + "\n\n" + scope_line
         + stale_line
+        + twin_line
         + "\nAI2 실행 조건: 계산·코드 실행 도구 없음(회귀 재실행 불가). 근거의 회귀 수치는 서버가 계산한 값."
         + extra_lines
         + "\n\n같은 조회 조건의 거래 목록 "

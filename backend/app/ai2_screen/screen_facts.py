@@ -49,14 +49,20 @@ _RESIDUAL = {
     "influential": [_fields("rank contract_year price predicted error_pct gross_area land_area cooks_d leverage")],
     "refit_shifts": [_fields("name before after shift_se shift_pct")],
 }
+_CATEGORY_KEYS = ("도로조건", "용도지역", "건축물용도", "구조", "유형", "지역")
+_CATEGORY_LABELS = {key: [None] for key in _CATEGORY_KEYS}
+_REFERENCE_CATEGORIES = dict.fromkeys(_CATEGORY_KEYS)
 _UPPER = {
     **_fields("admin_level scope_label n r_squared adj_r_squared mape cv_mape warning identification_warning"),
     "coefficients": _COEFFICIENTS,
     "entered_variables": [None],
+    "reference_categories": _REFERENCE_CATEGORIES,
+    "category_labels": _CATEGORY_LABELS,
 }
 _PREDICTION = {
     **_fields("scope_label admin_level n response_scale interval_percent hidden nonpositive_estimate negative_lower_bound "
-              "y_hat ci_lower ci_upper pi_lower pi_upper extrapolation_level"),
+              "y_hat ci_lower ci_upper pi_lower pi_upper extrapolation_level model_label"),
+    "regions": [None],
     "inputs": [_fields("name label value")],
     "warnings": [None],
     "unit_estimates": {
@@ -69,7 +75,45 @@ _COMPACT = {
     "correlations": [_fields("label variable pearson_r y_axis_label y_axis_target method")],
     "partial_regressions": [_fields("label variable beta p_value partial_r_squared")],
     "comparisons": [_fields("scope_label")],
-    "regression_category_labels": {key: [None] for key in ("도로조건", "용도지역", "건축물용도", "구조", "유형", "지역")},
+    "regression_category_labels": _CATEGORY_LABELS,
+}
+
+
+_PERIOD = _fields("as_of_month window_years contract_year_from contract_year_to")
+_CANDIDATE = {
+    **_fields("rank scale fit_n r_squared adj_r_squared train_mape search_cv_mape confirm_cv_mape aic cv_gap_pp judgment"),
+    "variables": [None],
+}
+_CANDIDATE_DETAIL = {
+    **_fields("mode rank scale reference_status"),
+    "variables": [None],
+    "coefficients": _COEFFICIENTS,
+    "refit_reference_categories": _REFERENCE_CATEGORIES,
+}
+_LOCAL = {
+    "sample": {**_fields("region query_n selection_n fit_n"), "period": _PERIOD},
+    "predictive": [_CANDIDATE],
+    "explanatory": [_CANDIDATE],
+    "predictive_best": _CANDIDATE_DETAIL,
+    "explanatory_best": _CANDIDATE_DETAIL,
+    "selected": _CANDIDATE_DETAIL,
+    **_fields("representative_confirmed ranking_basis"),
+    "notes": [None],
+}
+_TWIN_POOL = {
+    **_fields("n region_count scale adj_r_squared train_mape search_cv_mape confirm_cv_mape search_eval_n confirm_eval_n"),
+    "regions": [None], "period": _PERIOD, "variables": [None],
+}
+_TWINS = {
+    **_fields("selection_changed twin1_ran twin2_ran"),
+    "profile_period": _PERIOD,
+    "candidates": [_fields("region rank similarity")],
+    "checked_regions": [None], "executed_regions": [None],
+    "twin1": _TWIN_POOL, "twin2": _TWIN_POOL,
+    "regional_checks": [_fields("region rank role status basis raw_count effective_count min_required final_effective_count local_count")],
+    "validation": _fields("verdict label basis epsilon_pp cv_mape_delta"),
+    "comparison": [_fields("title n adj search confirm evalN status scale")],
+    "comparison_scope": {**_fields("local_region common_anchor_evaluation"), "period": _PERIOD},
 }
 
 
@@ -95,10 +139,33 @@ def project_screen_facts(facts: dict) -> dict:
         facts["screen_residuals"] = residual
     if upper := _project(facts.pop("screen_upper_refits", None), [_UPPER]):
         facts["screen_upper_refits"] = [row for row in upper if row.get("n") is not None]
+    if local := _project(facts.pop("screen_local_explore", None), _LOCAL):
+        if local.get("sample") and (local.get("predictive") or local.get("explanatory")):
+            facts["screen_local_explore"] = local
+    if twins := _project(facts.pop("screen_twin_explore", None), _TWINS):
+        if facts.get("screen_local_explore"):
+            if twins.get("twin1_ran") is not True:
+                for key in ("twin1", "twin2", "comparison", "executed_regions", "regional_checks", "validation"):
+                    twins.pop(key, None)
+                twins["selection_changed"] = False
+                twins["twin2_ran"] = False
+            if twins.get("twin2_ran") is not True:
+                twins.pop("twin2", None)
+                if "comparison" in twins:
+                    twins["comparison"] = [row for row in twins["comparison"] if row.get("title") != "Twin2"]
+            facts["screen_twin_explore"] = twins
     if isinstance(raw := facts.pop("screen_predictions", None), dict):
         predictions = {}
-        for key in ("basic", "upper"):
-            if key == "upper" and not facts.get("screen_upper_refits"):
+        visible = {
+            "basic": True,
+            "upper": bool(facts.get("screen_upper_refits")),
+            "candidate": bool((facts.get("screen_local_explore") or {}).get("selected")),
+        }
+        twins = facts.get("screen_twin_explore") or {}
+        for slot in ("twin1", "twin2"):
+            visible[slot] = bool(twins.get(slot)) and not twins.get("selection_changed")
+        for key, enabled in visible.items():
+            if not enabled:
                 continue
             entry = raw.get(key)
             if not isinstance(entry, dict):

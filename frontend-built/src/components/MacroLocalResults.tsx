@@ -4,6 +4,7 @@ import { dummyReferenceRows } from "../utils/regressionFormat";
 import AnalysisHelpPanel from "./AnalysisHelpPanel";
 import { BasicRegressionCoefficients, BasicRegressionEquation } from "./BasicRegressionDetails";
 import { formatResponseScale } from "../utils/recommendationLabels";
+import type { LocalEvidenceView } from "@ch2/ai2-screen/exploreEvidence";
 
 const LABELS: Record<string, string> = { gross_area: "연면적", land_area: "대지면적", building_age: "연식", zone_type: "용도지역", road_width: "도로조건", asset_type: "유형", structure: "구조", building_use: "건축물용도", assessed_land_price: "개별공시지가", region_leaf: "지역" };
 const variables = (c: ModelCandidate) => c.blocks.map(b => LABELS[b] ?? "추가 변수").join(" · ") || "절편만";
@@ -26,8 +27,9 @@ function Metric({ label, value }: { label: string; value: string }) {
   return <div className="rounded-lg border border-slate-200 bg-white/70 p-3 dark:border-slate-600 dark:bg-slate-900/50"><p className="text-sm text-slate-500 dark:text-slate-400">{label}</p><p className="mt-1 text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">{value}</p></div>;
 }
 
-export default function MacroLocalResults({ mode, data, assetType, onPredict, predictPanel, predictActiveLabel, predictOptions, busy }: {
+export default function MacroLocalResults({ mode, data, assetType, onPredict, predictPanel, predictActiveLabel, predictOptions, busy, onAi2LocalView }: {
   mode: "predict" | "explain"; data: RegressionRecommendResponse; assetType: AssetType; busy: boolean;
+  onAi2LocalView?: (view: LocalEvidenceView | null) => void;
   onPredict?: (vars: RegressionVariableSpec, scale: ResponseScale, label: string) => void;
   predictPanel?: ReactNode; predictActiveLabel?: string | null; predictOptions?: PredictOptions | null;
 }) {
@@ -42,8 +44,12 @@ export default function MacroLocalResults({ mode, data, assetType, onPredict, pr
   const [estimateOpen, setEstimateOpen] = useState(false);
   const selectedKey = selected ? `${mode}:${selected.rank}:${selected.response_scale}:${selected.blocks.join(",")}` : mode;
   useEffect(() => { setEstimateOpen(false); }, [selectedKey]);
+  const selectedLabel = selected ? `${predictive ? "예측형" : "설명형"} 후보 ${selected.rank} · ${formatResponseScale(selected.response_scale)} · ${variables(selected)}` : "";
+  useEffect(() => {
+    onAi2LocalView?.(recommended && selected ? { candidate: selected, mode, label: selectedLabel, estimateOpen, stage: stage1 } : null);
+    return () => onAi2LocalView?.(null);
+  }, [onAi2LocalView, recommended, selected, mode, selectedLabel, estimateOpen, stage1]);
   if (!recommended || !selected) return <p className="py-4 text-sm text-slate-500">이 분석에서 {predictive ? "예측형" : "설명형"} 추천 모형을 제공하지 않습니다.</p>;
-  const selectedLabel = `${predictive ? "예측형" : "설명형"} 후보 ${selected.rank} · ${formatResponseScale(selected.response_scale)} · ${variables(selected)}`;
   const confirmed = stage1.representative_confirmed !== false;
   const basis = stage1.ranking_basis ?? "full_cv";
   const basisLabel = stage1.ranking_basis_label || (basis === "withheld" ? "대표 추천 보류" : "탐색 CV 기준");

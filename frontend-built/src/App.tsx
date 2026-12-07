@@ -63,6 +63,7 @@ import AiAssistantPanel from "./components/AiAssistantPanel";
 import { Ai2HeaderSlot, singleScreenRegion } from "@ch2/ai2-entry/Ai2Entry";
 import Ai2ScreenButton from "@ch2/ai2-screen/Ai2ScreenButton";
 import { collectAi2BuiltEvidence, type Ai2PredictionEvidence } from "@ch2/ai2-screen/builtEvidence";
+import { ai2ExploreScopeKey, attachAi2ExploreEvidence, type Ai2ExploreEvidence } from "@ch2/ai2-screen/exploreEvidence";
 import RegressionScatterSection from "./components/RegressionScatterSection";
 import ResidualDiagnosticsCard from "./components/ResidualDiagnosticsCard";
 import { buildBuiltRegressionContext } from "./api/aiClient";
@@ -1128,9 +1129,15 @@ export default function App() {
   const upperScopeKey = builtAnalysisScopeKey(regBody);
   const upperOpened = upperOpenedFor != null && upperOpenedFor.result === regM.data && upperOpenedFor.scope === upperScopeKey;
   useEffect(() => setUpperOpenedFor(null), [upperScopeKey]);
-  const ai2Context = useMemo(() => aiRegressionContext && regM.data
-    ? collectAi2BuiltEvidence(aiRegressionContext, regM.data, ai2BasicPrediction, ai2UpperPrediction, upperOpened, regressionStale)
-    : null, [aiRegressionContext, regM.data, ai2BasicPrediction, ai2UpperPrediction, upperOpened, regressionStale]);
+  const [ai2Explore, setAi2Explore] = useState<Ai2ExploreEvidence | null>(null);
+  const exploreScopeKey = ai2ExploreScopeKey(regBody);
+  const ai2Context = useMemo(() => {
+    if (!aiRegressionContext || !regM.data) return null;
+    const context = collectAi2BuiltEvidence(
+      aiRegressionContext, regM.data, ai2BasicPrediction, ai2UpperPrediction, upperOpened, regressionStale,
+    );
+    return attachAi2ExploreEvidence(context, ai2Explore, exploreScopeKey);
+  }, [aiRegressionContext, regM.data, ai2BasicPrediction, ai2UpperPrediction, upperOpened, regressionStale, ai2Explore, exploreScopeKey]);
 
   const ai2QueryScope = useMemo(() => {
     const source = regM.data?.analysis_scope;
@@ -1968,6 +1975,7 @@ export default function App() {
                   upperOpened={upperOpened}
                   onToggleUpper={() => setUpperOpenedFor(!upperOpened && regM.data ? { result: regM.data, scope: upperScopeKey } : null)}
                   onUpperAi2Prediction={setAi2UpperPrediction}
+                  onAi2Explore={setAi2Explore}
                   regBody={regBody}
                   regData={regM.data}
                   resultRegBody={resultRegBody}
