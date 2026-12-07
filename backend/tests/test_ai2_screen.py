@@ -472,3 +472,55 @@ def test_verifies_model_visible_warning_numbers_without_adding_other_text_or_uni
     assert [span.kind for span in verification.number_spans] == [
         "evidence_match", "evidence_match", "unsupported", "unsupported",
     ]
+
+
+@pytest.mark.parametrize("separator", ["{,}", r"\,", r"\;", r"\!"])
+def test_math_number_uses_original_utf16_offsets(separator):
+    amount = f"-1{separator}055{separator}648.79"
+    answer = rf"📈 \[\widehat{{\text{{거래금액}}}} = {amount}\]"
+    context = {"facts": {"primary": {"coefficients": [{"estimate": -1055648.79}]}}}
+    verification, _ = verify_answer(answer, context)
+    assert verification.status == "pass"
+    (span,) = verification.number_spans
+    assert span.kind == "evidence_match"
+    assert answer.encode("utf-16-le")[span.start * 2:span.end * 2].decode("utf-16-le") == amount
+
+
+def test_math_numbers_reject_opposite_sign_and_tenth_magnitude():
+    context = {"facts": {"primary": {"coefficients": [{"estimate": -1055648.79}], "r_squared": .818}}}
+    verification, _ = verify_answer(
+        r"\(1{,}055{,}648.79\) 또는 \(−105{,}564.88만원\). \(R^{2}=0.818\)", context,
+    )
+    assert verification.unsupported_numbers == ["1{,}055{,}648.79", "−105{,}564.88만원"]
+    assert [span.kind for span in verification.number_spans] == ["unsupported", "unsupported", "evidence_match"]
+
+
+def test_model_evidence_reports_used_dummy_references_without_leaking_road_names():
+    context = with_built_labels(
+        {"facts": {"primary": {
+            "coefficients": [
+                {"name": "road_25m이상"}, {"name": "zone_일반상업"}, {"name": "use_업무"},
+                {"name": "struct_철골"}, {"name": "loc_미아동"},
+            ],
+            "predict_options": {
+                "road_width_reference": "8m이상", "road_name": "도로명 비공개",
+                "zone_reference": "제3종일반주거", "building_use_reference": "제1종근린생활",
+                "structure_reference": "철근콘크리트", "asset_type_reference": "commercial",
+                "region_reference": None,
+            },
+        }}}, {},
+    )
+    model_text = build_messages(context=context, rows=[], total_rows=0, question="수식?", images=[])[1]["content"][0]["text"]
+    assert (
+        '회귀 범주형 기준 범주: {"도로조건": "8m이상", "용도지역": "제3종일반주거", '
+        '"건축물용도": "제1종근린생활", "구조": "철근콘크리트"}'
+    ) in model_text.splitlines()
+    assert "도로명 비공개" not in model_text
+    assert '"유형"' not in model_text
+    assert 'AI2 실행 조건: 계산·코드 실행 도구 없음(회귀 재실행 불가). 근거의 회귀 수치는 서버가 계산한 값.' in model_text
+
+
+def test_numeric_row_match_without_date_or_row_number_is_not_a_comparison_row():
+    verification, rows = verify_answer("금액은 356,364만원입니다.", {}, rows={40: {"price": 356364}})
+    assert verification.transaction_matches == 1
+    assert rows == set()

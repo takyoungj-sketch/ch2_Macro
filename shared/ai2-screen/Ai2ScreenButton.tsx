@@ -12,7 +12,6 @@ type Ai2Response = {
   verification?: {
     status?: string;
     checked_numbers?: number;
-    transaction_matches?: number;
     unsupported_numbers?: string[];
     number_spans?: NumberSpan[];
     items?: Array<{ message?: string; status?: string }>;
@@ -115,6 +114,7 @@ export default function Ai2ScreenButton({
     }
   }
 
+  const comparisonRows = Object.entries(answer?.row_lookup ?? {});
   if (!enabled) return null;
   return (
     <>
@@ -172,8 +172,8 @@ export default function Ai2ScreenButton({
                 [근거 상태] 거래 행 {answer.evidence?.transactions?.sent ?? 0}/{answer.evidence?.transactions?.total ?? 0}건 · 화면 조회{" "}
                 {answer.evidence?.transactions?.screen_query ?? "확인 불가"}건 · 적합{" "}
                 {answer.evidence?.transactions?.fit ?? "확인 불가"}건 · 이미지{" "}
-                {answer.evidence?.images?.count ?? 0}장 · 근거 일치 {answer.verification?.checked_numbers ?? 0}개 · 거래 행 일치{" "}
-                {answer.verification?.transaction_matches ?? 0}건 · 근거 밖 {answer.verification?.unsupported_numbers?.length ?? 0}개 · 검증{" "}
+                {answer.evidence?.images?.count ?? 0}장 · 근거 일치 {answer.verification?.checked_numbers ?? 0}개 · 대조표 거래{" "}
+                {comparisonRows.length}건 · 근거 밖 {answer.verification?.unsupported_numbers?.length ?? 0}개 · 검증{" "}
                 {answer.verification?.status ?? "unknown"}
               </p>
               <p className="text-xs text-slate-400">
@@ -182,9 +182,9 @@ export default function Ai2ScreenButton({
               </p>
               <details open className="rounded border border-slate-200 p-2 dark:border-slate-600">
                 <summary className="cursor-pointer text-xs font-medium">
-                  답에 나온 거래 {Object.keys(answer.row_lookup ?? {}).length}건
+                  대조표 거래 {comparisonRows.length}건
                 </summary>
-                {Object.keys(answer.row_lookup ?? {}).length > 0 ? (
+                {comparisonRows.length > 0 ? (
                   <div className="mt-2 overflow-x-auto">
                     <table className="min-w-full text-xs">
                       <thead>
@@ -201,7 +201,7 @@ export default function Ai2ScreenButton({
                         </tr>
                       </thead>
                       <tbody>
-                        {Object.entries(answer.row_lookup ?? {}).map(([rowNo, row]) => (
+                        {comparisonRows.map(([rowNo, row]) => (
                           <tr key={rowNo} className="border-t border-slate-100 dark:border-slate-700">
                             <td className="pr-2">{rowNo}</td>
                             <td className="pr-2">{row.contract_date ?? "—"}</td>
@@ -218,7 +218,7 @@ export default function Ai2ScreenButton({
                     </table>
                   </div>
                 ) : (
-                  <p className="mt-2 text-xs text-slate-500">답변에 대조 가능한 행 번호가 없습니다.</p>
+                  <p className="mt-2 text-xs text-slate-500">대조표에 표시할 거래가 없습니다.</p>
                 )}
               </details>
               {answer.usage?.budget_warning ? (

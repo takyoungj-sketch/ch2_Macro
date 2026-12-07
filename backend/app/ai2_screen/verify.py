@@ -14,6 +14,34 @@ from .schemas import Ai2NumberSpan, Ai2Verification, Ai2VerificationItem
 _ADJ_R2 = re.compile(rf"(?:조정\s*결정계수|조정\s*R\s*²|조정\s*R2|adjusted\s*R2)\D{{0,20}}?({SIGNED_NUMBER})", re.I)
 _R2 = re.compile(rf"(?:결정계수|R\s*²|R2)\D{{0,20}}?({SIGNED_NUMBER})", re.I)
 _ADJ_PREFIX = re.compile(r"조정\s{0,2}$", re.I)
+_MATH_NUMBER_MARKUP = re.compile(r"\{,\}|\\[,;!]|(?<!\w)R\^(?:\{2\}|2(?!\d))")
+
+
+def _normalize_math_numbers(answer: str) -> tuple[str, list[int] | None]:
+    """Map each character used for verification back to its index in the answer."""
+    if not _MATH_NUMBER_MARKUP.search(answer):
+        return answer, None
+    parts: list[str] = []
+    source: list[int] = []
+    cursor = 0
+    for match in _MATH_NUMBER_MARKUP.finditer(answer):
+        start, end = match.span()
+        parts.append(answer[cursor:start])
+        source.extend(range(cursor, start))
+        if match[0] == "{,}":
+            parts.append(",")
+            source.append(start + 1)
+        elif match[0].startswith("R"):
+            parts.append("R²")
+            source.extend((start, end - 1))
+        elif not (start > 0 and end < len(answer) and answer[end].isdigit()
+                  and (answer[start - 1].isdigit() or answer[start - 1] in "-−–")):
+            parts.append(" ")
+            source.append(start)
+        cursor = end
+    parts.append(answer[cursor:])
+    source.extend(range(cursor, len(answer)))
+    return "".join(parts), source
 
 
 def _numbers(value: Any) -> list[float]:
@@ -60,13 +88,17 @@ def verify_answer(
     for character in answer:
         offsets.append(offsets[-1] + (2 if ord(character) > 0xffff else 1))
 
-    for group in answer_groups(answer):
+    normalized, source = _normalize_math_numbers(answer)
+    for group in answer_groups(normalized):
         linked = linked_rows(group, lookup)
         anchored = any(claim.kind in ("date", "row") for claim in group)
         row_numbers.update(linked)
         for claim in group:
             if claim.kind in ("date", "row"):
                 continue
+            start = source[claim.start] if source is not None else claim.start
+            end = source[claim.end - 1] + 1 if source is not None else claim.end
+            raw = answer[start:end]
             detail = None
             candidates = linked if anchored else lookup
             matches = matching_rows(claim, candidates)
@@ -100,8 +132,8 @@ def verify_answer(
                         for number, fields in expected.items()
                     )
                     items.append(Ai2VerificationItem(
-                        kind="row_mismatch", status="warning", value=claim.raw,
-                        message=f"답의 {claim.raw}와 거래 행 값이 다릅니다. {detail}.",
+                        kind="row_mismatch", status="warning", value=raw,
+                        message=f"답의 {raw}와 거래 행 값이 다릅니다. {detail}.",
                         row_numbers=[int(number) for number in expected],
                         answer_value=claim.value, row_values=expected,
                     ))
@@ -110,9 +142,9 @@ def verify_answer(
             else:
                 kind = "unsupported"
             if kind == "unsupported":
-                unsupported.append(claim.raw)
+                unsupported.append(raw)
             spans.append(Ai2NumberSpan(
-                start=offsets[claim.start], end=offsets[claim.end], kind=kind, detail=detail,
+                start=offsets[start], end=offsets[end], kind=kind, detail=detail,
             ))
 
     primary = facts.get("primary") if isinstance(facts, dict) else {}
@@ -125,8 +157,8 @@ def verify_answer(
         ):
             if expected is None:
                 continue
-            for match in pattern.finditer(answer or ""):
-                if label == "R²" and _ADJ_PREFIX.search((answer or "")[:match.start()]):
+            for match in pattern.finditer(normalized):
+                if label == "R²" and _ADJ_PREFIX.search(normalized[:match.start()]):
                     continue
                 value = parse_number(match.group(1))
                 other = r_squared if label == "조정 R²" else adj_r_squared
