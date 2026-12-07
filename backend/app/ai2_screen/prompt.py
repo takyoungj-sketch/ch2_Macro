@@ -23,6 +23,7 @@ _MODEL_SCOPE_KEYS = (
 _MODEL_FACT_KEYS = (
     "response_scale",
     "regression_transforms",
+    "regression_reference_categories",
     "scatter_tab",
     "include_partial",
     "partial_tx_count",
@@ -160,12 +161,21 @@ def build_text_parts(
     rows: list[dict[str, Any]],
     total_rows: int,
 ) -> tuple[str, str]:
+    facts = context.get("facts")
+    reference_line = ""
+    if isinstance(facts, dict) and (references := facts.get("regression_reference_categories")):
+        facts = dict(facts)
+        facts.pop("regression_reference_categories")
+        context = {**context, "facts": facts}
+        reference_line = "\n회귀 범주형 기준 범주: " + json.dumps(references, ensure_ascii=False)
     screen = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
     evidence = (
         "현재 화면의 통계·회귀 결과:\n"
         + screen
         + "\n\n근거에 포함된 화면 자료: 기본 회귀 결과(계수·적합도·산점도 요약 등), "
         + "같은 조회 조건의 거래 행. 모형 탐색 결과는 포함되지 않음."
+        + "\nAI2 실행 조건: 계산·코드 실행 도구 없음(회귀 재실행 불가). 근거의 회귀 수치는 서버가 계산한 값."
+        + reference_line
         + "\n\n같은 조회 조건의 거래 목록 "
         + f"(전체 {total_rows}건 중 {len(rows)}건):\n"
         + _csv_rows(rows)

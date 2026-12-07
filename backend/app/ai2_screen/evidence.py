@@ -3,6 +3,14 @@
 from app.built.regression import engine
 
 _PERIOD_KEYS = ("contract_year_from", "contract_year_to", "as_of_month", "window_years")
+_REFERENCE_KEYS = {
+    "road_": "road_width_reference",
+    "zone_": "zone_reference",
+    "use_": "building_use_reference",
+    "struct_": "structure_reference",
+    "atype_": "asset_type_reference",
+    "loc_": "region_reference",
+}
 
 
 _RAW_UNITS = {
@@ -39,6 +47,24 @@ def _regression_transforms(facts: dict, scale: str | None) -> dict[str, str]:
     return transforms
 
 
+def _regression_references(primary: object) -> dict[str, str]:
+    if not isinstance(primary, dict):
+        return {}
+    options = primary.get("predict_options")
+    coefficients = primary.get("coefficients")
+    if not isinstance(options, dict) or not isinstance(coefficients, list):
+        return {}
+    entered = {
+        engine._dummy_prefix(coef["name"]) for coef in coefficients
+        if isinstance(coef, dict) and isinstance(coef.get("name"), str)
+    }
+    return {
+        engine._DUMMY_KINDS[prefix]: options[key]
+        for prefix, key in _REFERENCE_KEYS.items()
+        if prefix in entered and isinstance(options.get(key), str) and options[key].strip()
+    }
+
+
 def with_built_labels(context: dict, query: dict) -> dict:
     request = query.get("regression") or query
     period = {key: request[key] for key in _PERIOD_KEYS if request.get(key) is not None}
@@ -48,6 +74,10 @@ def with_built_labels(context: dict, query: dict) -> dict:
     transforms = _regression_transforms(facts, scale)
     if transforms:
         facts["regression_transforms"] = transforms
+    references = _regression_references(facts.get("primary"))
+    facts.pop("regression_reference_categories", None)
+    if references:
+        facts["regression_reference_categories"] = references
     if facts.get("correlations"):
         facts["correlations"] = [
             {**series, "y_axis_label": "금액(만원)", "y_axis_target": "거래 총액", "method": "Pearson"}
