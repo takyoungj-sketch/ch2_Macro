@@ -119,6 +119,10 @@ def test_prompt_order_is_screen_rows_images_question():
     )
     content = messages[1]["content"]
     assert content[0]["text"].startswith("현재 화면의 통계·회귀 결과")
+    assert (
+        "근거에 포함된 화면 자료: 기본 회귀 결과(계수·적합도·산점도 요약 등), "
+        "같은 조회 조건의 거래 행. 모형 탐색 결과는 포함되지 않음."
+    ) in content[0]["text"].splitlines()
     assert content[1]["type"] == "image_url"
     assert content[2]["text"] == "사용자 질문:\n질문"
 
@@ -413,3 +417,58 @@ def test_list_marker_does_not_replace_explicit_row_anchor_in_price_mismatch():
     assert matched == {40}
     assert [span.kind for span in verification.number_spans] == ["row_mismatch"]
     assert verification.items[0].row_values == {"40": {"price": 356364}}
+
+
+@pytest.mark.parametrize("minus", ["-", "−", "–"])
+@pytest.mark.parametrize(
+    ("estimate", "display"),
+    [(-904.31, "904만원/년"), (-72898.12, "72,898만원"), (-72898.12, "7억 2,898만원"),
+     (-72898.12, "72,898.12"), (-0.28798, "0.288"), (-0.004, "0.004")],
+)
+def test_negative_coefficient_keeps_sign_units_and_display_precision(minus, estimate, display):
+    context = {"facts": {"primary": {"coefficients": [{"estimate": estimate}]}}}
+    answer = f"📊 계수는 **{minus}{display}**입니다."
+    verification, _ = verify_answer(answer, context)
+    assert verification.status == "pass"
+    (span,) = verification.number_spans
+    assert span.kind == "evidence_match"
+    raw = f"{minus}{display.removesuffix('/년')}"
+    assert answer.encode("utf-16-le")[2 * span.start:2 * span.end].decode("utf-16-le") == raw
+
+
+@pytest.mark.parametrize("minus", ["-", "−", "–"])
+def test_signed_numeric_evidence_and_opposite_sign_are_distinguished(minus):
+    context = {"facts": {"primary": {"coefficients": [{"estimate": f"{minus}0.288"}]}}}
+    verification, _ = verify_answer("계수는 − 0.288입니다. 0.288은 다른 값입니다.", context)
+    assert [span.kind for span in verification.number_spans] == ["evidence_match", "unsupported"]
+
+    # Zero is allowed only when it is within the displayed precision.
+    verification, _ = verify_answer(
+        "계수는 0.0입니다.", {"facts": {"primary": {"coefficients": [{"estimate": -0.055}]}}}
+    )
+    assert verification.unsupported_numbers == ["0.0"]
+    verification, _ = verify_answer(
+        "계수는 0.000입니다.", {"facts": {"primary": {"coefficients": [{"estimate": -0.0001}]}}}
+    )
+    assert verification.status == "pass"
+
+
+@pytest.mark.parametrize("minus", ["-", "−", "–"])
+def test_negative_coefficient_at_one_tenth_magnitude_does_not_match(minus):
+    verification, _ = verify_answer(
+        f"계수는 {minus}7,290만원입니다.", {"facts": {"primary": {"coefficients": [{"estimate": -72898.12}]}}}
+    )
+    assert verification.unsupported_numbers == [f"{minus}7,290만원"]
+
+
+def test_verifies_model_visible_warning_numbers_without_adding_other_text_or_units():
+    context = {"facts": {"primary": {
+        "warning": "분석 제공 기준(30건, 계수당 5건)에 못 미쳐 참고용",
+        "missing_treatment_label": "99건",
+    }}}
+    messages = build_messages(context=context, rows=[], total_rows=0, question="경고?", images=[])
+    assert context["facts"]["primary"]["warning"] in messages[1]["content"][0]["text"]
+    verification, _ = verify_answer("기준은 30건과 계수당 5건. 5만원과 99건.", context)
+    assert [span.kind for span in verification.number_spans] == [
+        "evidence_match", "evidence_match", "unsupported", "unsupported",
+    ]

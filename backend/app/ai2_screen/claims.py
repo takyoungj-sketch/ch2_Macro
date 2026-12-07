@@ -5,6 +5,9 @@ import math
 import re
 
 _NUM = r"\d+(?:,\d{3})*(?:\.\d+)?"
+_NEGATIVE = r"(?:-|[−–][ \t]*)"
+SIGNED_NUMBER = rf"{_NEGATIVE}?{_NUM}"
+_MINUS_TRANSLATION = str.maketrans("−–", "--")
 _MONEY = rf"(?:{_NUM}\s*억(?:\s*(?:{_NUM}\s*만\s*원|원))?|{_NUM}\s*만\s*원)"
 _MONEY_PART = re.compile(rf"({_NUM})\s*(억|만)")
 _DATE = r"20\d{2}(?:-\d{2}-\d{2}|년[ \t]*\d{1,2}월(?:[ \t]*\d{1,2}일)?)"
@@ -19,13 +22,13 @@ _TOKEN = re.compile(
     rf"(?P<date>(?<![\d-]){_DATE}(?![\d-]))"
     rf"|(?P<row>(?<![\d.])(?:{_ROW_REF}))"
     rf"|(?<![\d.,])(?:(?P<per>㎡\s*당|m²\s*당)\s*(?:약\s*)?)?"
-    rf"(?P<money>-?{_MONEY})(?P<per_suffix>\s*/\s*(?:㎡|m²|m2)|\s*(?:㎡|m²)\s*당)?"
-    rf"|(?P<assessed>(?<![\d.,]){_NUM}\s*원\s*/\s*(?:㎡|m²|m2))"
-    rf"|(?P<area>(?<![\d.,]){_NUM}\s*(?:㎡|m²|m2)(?!\s*당))"
+    rf"(?P<money>{_NEGATIVE}?{_MONEY})(?P<per_suffix>\s*/\s*(?:㎡|m²|m2)|\s*(?:㎡|m²)\s*당)?"
+    rf"|(?P<assessed>(?<![\d.,]){SIGNED_NUMBER}\s*원\s*/\s*(?:㎡|m²|m2))"
+    rf"|(?P<area>(?<![\d.,]){SIGNED_NUMBER}\s*(?:㎡|m²|m2)(?!\s*당))"
     rf"|(?P<year>(?<![\d.,])20\d{{2}}[ \t]*년)"
-    rf"|(?P<age>(?<![\d.,])\d{{1,3}}(?:\.\d+)?\s*년)"
-    rf"|(?P<count>(?<![\d.,])\d{{1,5}}\s*건)"
-    rf"|(?P<number>(?<![\w.])-?{_NUM}%?)"
+    rf"|(?P<age>(?<![\d.,]){_NEGATIVE}?\d{{1,3}}(?:\.\d+)?\s*년)"
+    rf"|(?P<count>(?<![\d.,]){_NEGATIVE}?\d{{1,5}}\s*건)"
+    rf"|(?P<number>(?:(?<![\d.]){_NEGATIVE}|(?<![\w.−–-])){_NUM}%?)"
 )
 _MONEY_LABEL = re.compile(r"(개별공시지가|공시지가|연면적|대지면적|대지|연면적 기준|대지면적 기준)\s*[:=]?\s*(?:약\s*)?$")
 _FIELDS = {
@@ -37,8 +40,11 @@ _FIELDS = {
 }
 
 
-def _number(raw: str) -> float:
-    return float(raw.replace(",", ""))
+def parse_number(raw: str) -> float:
+    normalized = raw.translate(_MINUS_TRANSLATION).replace(",", "").rstrip("%")
+    if normalized.startswith("-"):
+        normalized = "-" + normalized[1:].lstrip()
+    return float(normalized)
 
 
 def _step(raw: str) -> float:
@@ -59,6 +65,7 @@ class Claim:
         return (
             isinstance(candidate, (int, float))
             and not isinstance(candidate, bool)
+            and not (self.value < 0 < candidate or candidate < 0 < self.value)
             and abs(candidate - self.value) <= self.step / 2 + 1e-10
         )
 
@@ -72,8 +79,8 @@ def claims_in(text: str, offset: int = 0) -> list[Claim]:
             raw = match["money"]
             parts = list(_MONEY_PART.finditer(raw))
             units = [10_000 if part[2] == "억" else 1 for part in parts]
-            value = sum(_number(part[1]) * unit for part, unit in zip(parts, units))
-            if raw.startswith("-"):
+            value = sum(parse_number(part[1]) * unit for part, unit in zip(parts, units))
+            if raw[0] in "-−–":
                 value = -value
             step = _step(parts[-1][1]) * units[-1]
             kind = "unit_price" if match["per"] or match["per_suffix"] else "price"
@@ -82,8 +89,8 @@ def claims_in(text: str, offset: int = 0) -> list[Claim]:
             raw = match.group()
             value, step = None, 1
             if kind not in ("date", "row"):
-                digits = re.match(rf"-?{_NUM}", raw)[0]
-                value, step = _number(digits), _step(digits)
+                digits = re.match(SIGNED_NUMBER, raw)[0]
+                value, step = parse_number(digits), _step(digits)
         if value is not None and not math.isfinite(value):
             continue
         fields = _FIELDS.get(kind, ())
