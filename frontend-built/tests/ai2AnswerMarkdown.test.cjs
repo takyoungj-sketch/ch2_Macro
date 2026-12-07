@@ -42,3 +42,12 @@ test("preserves answer text and applies UTF-16 spans inside table cells", () => 
   assert.match(markup, /<strong><span class="[^"]*decoration-red-600[^"]*" title="40번 금액 356,364만원">3억 5,636만원<\/span><\/strong>/);
   assert.match(markup, /<span class="[^"]*decoration-orange-500[^"]*"[^>]*>99<\/span>/);
 });
+
+test("renders Markdown headings through level six and keeps inline hashes", () => {
+  const markup = renderToStaticMarkup(renderAnswerMarkdown(
+    "#### 제목 #3\n##### 두 번째\n###### 세 번째\n본문 #3",
+  ));
+  assert.equal(markup,
+    '<p class="font-semibold">제목 #3</p><p class="font-semibold">두 번째</p>' +
+    '<p class="font-semibold">세 번째</p><p>본문 #3</p>');
+});

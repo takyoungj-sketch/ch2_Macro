@@ -7,11 +7,12 @@ import math
 import re
 from typing import Any
 
-from .claims import answer_groups, linked_rows, matching_rows, row_values
+from .claims import SIGNED_NUMBER, answer_groups, claims_in, linked_rows, matching_rows, parse_number, row_values
+from .prompt import sanitize_context_for_model
 from .schemas import Ai2NumberSpan, Ai2Verification, Ai2VerificationItem
 
-_ADJ_R2 = re.compile(r"(?:조정\s*결정계수|조정\s*R\s*²|조정\s*R2|adjusted\s*R2)\D{0,20}(-?\d+(?:\.\d+)?)", re.I)
-_R2 = re.compile(r"(?:결정계수|R\s*²|R2)\D{0,20}(-?\d+(?:\.\d+)?)", re.I)
+_ADJ_R2 = re.compile(rf"(?:조정\s*결정계수|조정\s*R\s*²|조정\s*R2|adjusted\s*R2)\D{{0,20}}?({SIGNED_NUMBER})", re.I)
+_R2 = re.compile(rf"(?:결정계수|R\s*²|R2)\D{{0,20}}?({SIGNED_NUMBER})", re.I)
 _ADJ_PREFIX = re.compile(r"조정\s{0,2}$", re.I)
 
 
@@ -20,15 +21,14 @@ def _numbers(value: Any) -> list[float]:
         return []
     if isinstance(value, (int, float)) and math.isfinite(float(value)):
         return [float(value)]
+    if isinstance(value, str) and re.fullmatch(SIGNED_NUMBER, value.strip()):
+        number = parse_number(value.strip())
+        return [number] if math.isfinite(number) else []
     if isinstance(value, dict):
         return [item for child in value.values() for item in _numbers(child)]
     if isinstance(value, list):
         return [item for child in value for item in _numbers(child)]
     return []
-
-
-def _parse(raw: str) -> float:
-    return float(raw.replace(",", "").rstrip("%"))
 
 
 def verify_answer(
@@ -39,6 +39,10 @@ def verify_answer(
 ) -> tuple[Ai2Verification, set[int]]:
     facts = context.get("facts", {})
     values = _numbers(facts)
+    model_facts = sanitize_context_for_model(context).get("facts")
+    model_primary = model_facts.get("primary") if isinstance(model_facts, dict) else None
+    warning = model_primary.get("warning") if isinstance(model_primary, dict) else None
+    warning_claims = claims_in(warning) if isinstance(warning, str) else []
     scope = context.get("scope") or {}
     period = scope.get("period") or {}
     year_bounds = _numbers([period.get("contract_year_from"), period.get("contract_year_to")])
@@ -67,7 +71,10 @@ def verify_answer(
             candidates = linked if anchored else lookup
             matches = matching_rows(claim, candidates)
             evidence_values = year_bounds if claim.kind == "year" else values
-            if (not claim.fields or not anchored) and any(claim.matches(candidate) for candidate in evidence_values):
+            if (not claim.fields or not anchored) and (
+                any(claim.matches(candidate) for candidate in evidence_values)
+                or any(claim.kind == item.kind and claim.matches(item.value) for item in warning_claims)
+            ):
                 kind = "evidence_match"
                 checked += 1
             elif matches:
@@ -121,7 +128,7 @@ def verify_answer(
             for match in pattern.finditer(answer or ""):
                 if label == "R²" and _ADJ_PREFIX.search((answer or "")[:match.start()]):
                     continue
-                value = _parse(match.group(1))
+                value = parse_number(match.group(1))
                 other = r_squared if label == "조정 R²" else adj_r_squared
                 if other is not None and abs(value - float(other)) <= max(1e-6, abs(float(other)) * 1e-5):
                     if abs(value - float(expected)) > max(1e-6, abs(float(expected)) * 1e-5):

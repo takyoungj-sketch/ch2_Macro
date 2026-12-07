@@ -127,7 +127,7 @@ export function renderAnswerMarkdown(value: string, spans: NumberSpan[] = []) {
       blocks.push(<div key={line.start} className="h-2" />);
       continue;
     }
-    const heading = line.text.match(/^#{1,3}\s+(?=\S)/);
+    const heading = line.text.match(/^#{1,6}\s+(?=\S)/);
     const marker = heading?.[0].length ?? 0;
     blocks.push(
       <p key={line.start} className={heading ? "font-semibold" : undefined}>

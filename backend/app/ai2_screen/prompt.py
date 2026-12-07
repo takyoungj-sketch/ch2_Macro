@@ -164,6 +164,8 @@ def build_text_parts(
     evidence = (
         "현재 화면의 통계·회귀 결과:\n"
         + screen
+        + "\n\n근거에 포함된 화면 자료: 기본 회귀 결과(계수·적합도·산점도 요약 등), "
+        + "같은 조회 조건의 거래 행. 모형 탐색 결과는 포함되지 않음."
         + "\n\n같은 조회 조건의 거래 목록 "
         + f"(전체 {total_rows}건 중 {len(rows)}건):\n"
         + _csv_rows(rows)
