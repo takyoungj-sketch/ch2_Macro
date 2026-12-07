@@ -40,6 +40,7 @@ def _paid_execute(db: Session, sql: str, params: dict):
     return execute_expanding(db, sql, params)
 
 from app.analysis_base_cache import has_valid_analysis_base_cache
+from app.map.selectability import load_active_beopjungri_codes
 from app.feature_gates import (
     LAND_LEDGER_LINK,
     LAND_REGRESSION,
@@ -209,18 +210,7 @@ def expand_region_units(selections: list[RegionSelectionUnit], db: Session) -> l
         if u.scope_type == "beopjungri" and u.code.strip()
     ]
     if beopjungri_units:
-        rows = db.execute(
-            text(
-                """
-                SELECT btrim(cast(beopjungri_code AS text)) AS code
-                FROM region_codes
-                WHERE btrim(cast(beopjungri_code AS text)) = ANY(:codes)
-                  AND COALESCE(is_active, TRUE)
-                """
-            ),
-            {"codes": sorted(set(beopjungri_units))},
-        ).fetchall()
-        found = {str(r._mapping["code"]).strip() for r in rows}
+        found = load_active_beopjungri_codes(db, beopjungri_units)
         agg.update(found)
         unresolved_beop = [c for c in sorted(set(beopjungri_units)) if c not in found]
         if unresolved_beop:

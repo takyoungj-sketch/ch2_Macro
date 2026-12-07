@@ -42,4 +42,5 @@ export {
   sejongAdminNameMatchesQuery,
   uniqueSejongEupCodeForAdminName,
 } from "./sejongRegion";
+export { mapBoundaryAddability, type MapBoundaryKind, type MapBoundaryProperties } from "./mapBoundary";
 export type { RegionLevel, RegionNameInfo, RegionSearchResult } from "./types";

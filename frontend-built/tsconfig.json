@@ -22,6 +22,8 @@
       "@ch2/ai2-screen/*": ["../shared/ai2-screen/*"],
       "@ch2/macro-shell": ["../shared/macro-shell/index.ts"],
       "@ch2/macro-shell/*": ["../shared/macro-shell/*"],
+      "@ch2/region-picker": ["../shared/region-picker/index.ts"],
+      "@ch2/region-picker/*": ["../shared/region-picker/*"],
       "@ch2/stats-glossary": ["../shared/stats-glossary/index.ts"],
       "@ch2/stats-glossary/*": ["../shared/stats-glossary/*"],
       "@ch2/analysis-help": ["../shared/analysis-help/index.ts"],

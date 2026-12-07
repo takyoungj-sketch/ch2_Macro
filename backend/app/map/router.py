@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import get_db
+from app.map.selectability import annotate_beopjungri_features
 from app.map.neighbors import (
     canonicalize_code_for_level,
     fetch_neighbor_codes,
@@ -48,6 +49,7 @@ def _resolve_selected(request: Request, selected: list[str]) -> list[str]:
 @router.get("/boundaries")
 def map_boundaries(
     request: Request,
+    db: Session = Depends(get_db),
     level: str = Query(..., description="sido | sigungu | eupmyeondong | beopjungri"),
     selected: list[str] = Query(default=[]),
     context_sido_code: str | None = Query(None),
@@ -103,6 +105,9 @@ def map_boundaries(
             mode = "context"
     except ValueError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    if norm_level == "beopjungri":
+        fc = annotate_beopjungri_features(db, fc)
 
     return {
         "level": norm_level,

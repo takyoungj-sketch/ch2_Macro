@@ -22,6 +22,7 @@ import {
   vworldSatelliteTileUrl,
 } from "../api/mapClient";
 import { clampMapMenuPos } from "@ch2/macro-shell";
+import { mapBoundaryAddability } from "@ch2/region-picker";
 import { resolveUnitAddr2 } from "../utils/flatSidoRegion";
 import {
   analysisUnitLabel,
@@ -487,7 +488,8 @@ export default function BuiltRegionMapHub({
         ...props,
         ch2_code: code ?? null,
         ch2_selected: selected ? 1 : 0,
-        ch2_selectable: selectable ? 1 : 0,
+        ch2_selectable: props.ch2_selectable,
+        ch2_neighbor_selectable: selectable ? 1 : 0,
         ch2_label: label,
       };
       const geom = sanitizePolygonGeometry(feat.geometry);
@@ -709,6 +711,13 @@ export default function BuiltRegionMapHub({
           const c = featureAdminCode(f.properties as Record<string, unknown>, mapLevel);
           return c === code;
         }) ?? rawFeat;
+      const addability = mapBoundaryAddability(
+        polygonFeat.properties as Record<string, unknown>,
+      );
+      if (!addability.allowed) {
+        setMapError(addability.message ?? "이 지역은 분석에 쓸 수 없는 행정코드라 추가할 수 없습니다.");
+        return;
+      }
 
       const selectedFeatures = geojson.features.filter((f) => {
         const c = featureAdminCode(f.properties as Record<string, unknown>, mapLevel);
@@ -726,13 +735,13 @@ export default function BuiltRegionMapHub({
         neighborSelectableSet.has(code) || neighborSelectableSet.has(canon);
       if (neighborGraphReady) {
         if (!inNeighborGraph) {
-          setMapError("인접한 지역만 추가할 수 있습니다. (위상 이웃만 선택 가능)");
+          setMapError("맞닿은 지역만 추가할 수 있습니다.");
           return;
         }
       } else if (
         !isAdjacentToAnySelected(polygonFeat, selectedFeatures, isRiSelection ? 0.002 : 0.0012)
       ) {
-        setMapError("인접한 지역만 추가할 수 있습니다. (맞닿은 구역을 선택해 주세요)");
+        setMapError("맞닿은 지역만 추가할 수 있습니다.");
         return;
       }
 
@@ -825,6 +834,21 @@ export default function BuiltRegionMapHub({
   const showSetupHint = !VWORLD_KEY && !configQ.data?.vworld_configured;
   const upperOnly = mapLevel === "sido" || mapLevel === "sigungu";
   const canMultiAdd = mapLevel === "eupmyeondong" || mapLevel === "beopjungri";
+  const showNeighborStatus =
+    !upperOnly &&
+    analysisUnits.length > 0 &&
+    neighborGraphReady &&
+    neighborSelectableSet.size > 0;
+  useEffect(() => {
+    if (showSetupHint) {
+      console.warn("VWorld map configuration is unavailable.");
+    }
+  }, [showSetupHint]);
+  useEffect(() => {
+    if (boundariesQ.isError) {
+      console.warn("Map boundaries request failed.", boundariesQ.error);
+    }
+  }, [boundariesQ.error, boundariesQ.isError]);
 
   return (
     <div className="space-y-2">
@@ -888,11 +912,7 @@ export default function BuiltRegionMapHub({
         {showSetupHint ? (
           <div className="absolute inset-0 flex items-center justify-center p-6 text-center text-sm text-slate-600 bg-slate-100 z-10">
             <div className="space-y-2 max-w-md">
-              <p className="font-semibold">VWorld API 키가 필요합니다</p>
-              <p className="text-xs text-slate-500">
-                `frontend-built/.env` 에 <code className="text-[11px]">VITE_VWORLD_API_KEY</code> 를
-                설정하세요.
-              </p>
+              <p className="font-semibold">지도를 불러오지 못했습니다. 잠시 뒤 다시 시도해 주세요.</p>
             </div>
           </div>
         ) : (
@@ -960,7 +980,7 @@ export default function BuiltRegionMapHub({
                       "case",
                       ["==", ["get", "ch2_selected"], 1],
                       "#facc15",
-                      ["==", ["get", "ch2_selectable"], 1],
+                      ["==", ["get", "ch2_neighbor_selectable"], 1],
                       "#f97316",
                       "#ea580c",
                     ],
@@ -968,7 +988,7 @@ export default function BuiltRegionMapHub({
                       "case",
                       ["==", ["get", "ch2_selected"], 1],
                       isRiSelection ? 4.5 : 4,
-                      ["==", ["get", "ch2_selectable"], 1],
+                      ["==", ["get", "ch2_neighbor_selectable"], 1],
                       isRiSelection ? 2.4 : 2,
                       isRiSelection ? 1.8 : 1.35,
                     ],
@@ -976,7 +996,7 @@ export default function BuiltRegionMapHub({
                       "case",
                       ["==", ["get", "ch2_selected"], 1],
                       1,
-                      ["==", ["get", "ch2_selectable"], 1],
+                      ["==", ["get", "ch2_neighbor_selectable"], 1],
                       0.95,
                       0.55,
                     ],
@@ -998,13 +1018,9 @@ export default function BuiltRegionMapHub({
             경계 불러오는 중…
           </div>
         ) : null}
-        {!boundariesQ.isFetching && geojson?.features.length ? (
+        {!boundariesQ.isFetching && showNeighborStatus ? (
           <div className="absolute bottom-2 left-2 z-10 text-[11px] bg-white/90 px-2 py-1 rounded shadow text-slate-600">
-            표시 {geojson.features.length}곳
-            {geojson.features.length > selectedCodes.length ? " · 인접 포함" : ""}
-            {neighborGraphReady
-              ? ` · 선택가능 ${neighborSelectableSet.size}`
-              : " · 선택 turf폴백"}
+            추가할 수 있는 인접 지역 {neighborSelectableSet.size}곳
           </div>
         ) : null}
 
@@ -1057,7 +1073,7 @@ export default function BuiltRegionMapHub({
       ) : null}
       {mapPanelMode !== "collapsed" && boundariesQ.isError ? (
         <p className="text-xs text-red-600">
-          행정 경계를 불러오지 못했습니다. VWorld 키·도메인 등록을 확인하세요.
+          지도를 불러오지 못했습니다. 잠시 뒤 다시 시도해 주세요.
         </p>
       ) : null}
     </div>
