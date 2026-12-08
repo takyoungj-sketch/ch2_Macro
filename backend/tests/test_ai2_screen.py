@@ -785,9 +785,9 @@ def test_en_dash_range_end_is_not_matched_by_its_last_digit_group():
 @pytest.mark.parametrize("answer", [
     "18.4% 감소했습니다.", "**18.4%** 하락", "18.4% 낮습니다.", "18.4% 정도 낮은 수준", "감소율은 약 18.4%입니다.",
 ])
-def test_percent_with_decrease_word_matches_negative_evidence(answer):
+def test_percent_with_decrease_word_does_not_match_negative_evidence(answer):
     verification, _ = verify_answer(answer, {"facts": {"primary": {"coefficients": [{"estimate": -18.4}]}}})
-    assert verification.unsupported_numbers == []
+    assert verification.unsupported_numbers == ["18.4%"]
 
 
 @pytest.mark.parametrize("answer", [
@@ -880,3 +880,47 @@ def test_computed_values_stay_unsupported_with_other_dashes(dash):
     answer = f"297,863{dash}405,659, 361,431{dash}419,910. 38,910만원, 3억 8,910만원, 3.9억원, 22,770만원."
     verification, _ = verify_answer(answer, _V1_PREDICTIONS)
     assert verification.unsupported_numbers == ["38,910만원", "3억 8,910만원", "3.9억원", "22,770만원"]
+
+
+def _counts(answer, *values):
+    context = {"facts": {"primary": {"coefficients": [{"estimate": value} for value in values]}}}
+    verification, _ = verify_answer(answer, context)
+    return verification.checked_numbers, len(verification.unsupported_numbers)
+
+
+@pytest.mark.parametrize("answer,evidence,value,expected", [
+    ("차액 단위는 만원-2,390만원", -2390, -2390, (1, 0)),
+    ("차액 단위는 만원-2,390만원", 2390, -2390, (0, 1)),
+    ("공시지가 단위는 원/㎡−1,230원/㎡", -1230, -1230, (1, 0)),
+])
+def test_dash_after_a_bare_unit_word_stays_negative(answer, evidence, value, expected):
+    assert [claim.value for claim in claims_in(answer)] == [value]
+    assert _counts(answer, evidence) == expected
+
+
+@pytest.mark.parametrize("answer", [
+    "1,230원/㎡-2,000원/㎡", "3천만원-5천만원", "5억 원-7억 원", "71.4m2-95.2m2", "3%p-5%p",
+])
+def test_dash_after_a_number_with_its_unit_is_a_range(answer):
+    assert all(claim.value > 0 for claim in claims_in(answer))
+
+
+@pytest.mark.parametrize("answer", [
+    "13.7% 감소", "13.7% 하락", "13.7% 낮음", "13.7% 증가", "13.7% 높음", "13.7%p 감소", "13.7%만큼 감소",
+    "하락폭은 약 13.7%", "13.7% 감소하지 않았다", "13.7% 하락이 아니다", "13.7% 낮지 않다", "13.7% 감소율 상승",
+    "13.7% 정도 낮았다", "감소 여부: 13.7% 증가", "하락: 13.7% 증가", "미하락 13.7%",
+])
+def test_direction_words_do_not_change_the_sign(answer):
+    assert _counts(answer, -13.7) == (0, 1)
+
+
+def test_unsigned_percent_still_matches_positive_evidence():
+    assert _counts("13.7% 감소", 13.7) == (1, 0)
+
+
+@pytest.mark.parametrize("answer", [
+    "(실제 − 예측) ÷ 실제 × 100m2", "(실제 − 예측) ÷ 실제 × 100년", "(실제 − 예측) ÷ 실제 × 100개",
+    "(실제 − 예측) × 100", "실제 − 예측을 비교한 뒤, 설문지 × 100부를 준비한다",
+])
+def test_hundred_with_a_unit_or_without_division_is_checked(answer):
+    assert _counts(answer, 1) == (0, 1)
