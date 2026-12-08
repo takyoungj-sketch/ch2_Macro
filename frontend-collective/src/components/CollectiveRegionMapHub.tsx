@@ -1773,7 +1773,8 @@ export default function CollectiveRegionMapHub({
               {primaryRoad.roadName} · 지도 위치 미확인
             </p>
           )}
-        {placeRequested && placeGeocodeQ.isSuccess && !placeMarker ? (
+        {/* COL2-004: 통합 화면은 단지 위치를 못 찾으면 안내 없이 그대로 둔다. */}
+        {placeRequested && placeGeocodeQ.isSuccess && !placeMarker && !(combinedMap && !commercial) ? (
           <div className="absolute top-2 left-2 z-10 rounded bg-amber-50 px-2 py-1 text-[11px] text-amber-900 shadow">
             {commercial ? "도로 위치를 찾지 못했습니다." : "건물 위치를 찾지 못했습니다."}
           </div>

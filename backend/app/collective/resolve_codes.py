@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+from collections import OrderedDict
 from typing import Any, Literal, Optional
 
 from sqlalchemy import text
@@ -33,6 +36,23 @@ def _norm_list(values: list[str] | None) -> list[str]:
     return out
 
 
+# COL2-004: 같은 지역 선택이 반복되므로 이 함수 결과만 프로세스 메모리에 잠깐 보관한다.
+# 지역코드 정리·월 갱신이 곧 반영돼야 하므로 TTL을 둔다. 빈 결과와 오류는 담지 않는다.
+CACHE_TTL_SECONDS = 600.0
+CACHE_MAX_ENTRIES = 512
+_cache: "OrderedDict[tuple, tuple[float, dict[str, Any]]]" = OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def clear_resolve_codes_cache() -> None:
+    with _cache_lock:
+        _cache.clear()
+
+
+def _copy_result(result: dict[str, Any]) -> dict[str, Any]:
+    return {**result, "selected_codes": list(result["selected_codes"]), "labels": dict(result["labels"])}
+
+
 def resolve_collective_map_codes(
     conn: Connection,
     *,
@@ -44,6 +64,49 @@ def resolve_collective_map_codes(
     table: str = "collective_transactions",
 ) -> dict[str, Any]:
     """선택 depth → MapSelectionState 호환 dict. leaf > gu > addr2 > addr1."""
+    # gu·leaf 순서는 결과에 영향이 없다(SQL IN/DISTINCT/ORDER BY) → 정렬해 키를 만든다.
+    key = (
+        table,
+        asset_type,
+        (addr1 or "").strip(),
+        (addr2 or "").strip(),
+        tuple(sorted(_norm_list(gu_list))),
+        tuple(sorted(_norm_list(leaf_list))),
+    )
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and time.monotonic() < hit[0]:
+            return _copy_result(hit[1])
+        _cache.pop(key, None)
+
+    result = _query_collective_map_codes(
+        conn,
+        asset_type=asset_type,
+        addr1=addr1,
+        addr2=addr2,
+        gu_list=gu_list,
+        leaf_list=leaf_list,
+        table=table,
+    )
+    if result["selected_codes"]:
+        with _cache_lock:
+            _cache.pop(key, None)
+            _cache[key] = (time.monotonic() + CACHE_TTL_SECONDS, _copy_result(result))
+            while len(_cache) > CACHE_MAX_ENTRIES:
+                _cache.popitem(last=False)
+    return result
+
+
+def _query_collective_map_codes(
+    conn: Connection,
+    *,
+    asset_type: Optional[str],
+    addr1: Optional[str],
+    addr2: Optional[str],
+    gu_list: list[str] | None,
+    leaf_list: list[str] | None,
+    table: str,
+) -> dict[str, Any]:
     if table not in ("collective_transactions", "collective_commercial_transactions"):
         raise ValueError(f"unsupported table: {table}")
 
@@ -130,13 +193,18 @@ def resolve_collective_map_codes(
         code_sql = f"btrim(t.{col}::text)"
         filter_sql = f"t.{col} IS NOT NULL AND btrim(t.{col}::text) <> ''"
 
+    # COL2-004: code_sql·filter_sql 은 네 코드 열에만 의존한다. 거래 행마다 이력
+    # 서브쿼리를 돌리지 않고, 서로 다른 코드 조합에만 적용한다(결과 동일).
     rows = conn.execute(
         text(
             f"""
             SELECT DISTINCT {code_sql} AS code
-            FROM {table} t
-            WHERE {where}
-              AND {filter_sql}
+            FROM (
+                SELECT DISTINCT beopjungri_code, eupmyeondong_code, sigungu_code, sido_code
+                FROM {table} t
+                WHERE {where}
+            ) t
+            WHERE {filter_sql}
             ORDER BY 1
             """
         ),
