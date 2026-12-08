@@ -8,6 +8,8 @@ from typing import Iterable
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
+from app.map.selectability import annotate_beopjungri_features
+
 _LOG = logging.getLogger(__name__)
 
 _VALID_LEVELS = frozenset({"eupmyeondong", "beopjungri"})
@@ -97,6 +99,60 @@ def selection_graph_usable(by_code: dict[str, list[str]]) -> bool:
         if not any(str(nb).startswith(prefix) for nb in nbs):
             return False
     return True
+
+
+def mixed_neighbor_selection(
+    db: Session,
+    codes: Iterable[str],
+) -> tuple[dict[str, list[str]], list[str], bool]:
+    """
+    토지 beopjungri(리+법정동) 이웃과 구축 범위. (by_code, 이웃 합집합, graph_ready)
+
+    선택 코드마다 (a) 그래프 노드이거나 (b) 같은 시군구 5자리에 같은 종류(리/동)
+    노드가 있으면 구축 범위이고, 모두 구축 범위면 ready. 이웃 0이어도 ready.
+    DB 오류는 삼키지 않는다 — 화면이 「조회 실패」와 「범위 밖」을 구분해야 한다.
+    쿼리는 선택 수와 무관하게 3회(이웃, 시군구 노드, 종류 판정).
+    """
+    selected = list(dict.fromkeys(str(c).strip() for c in codes if str(c).strip()))
+    if not selected:
+        return {}, [], False
+
+    by_code: dict[str, list[str]] = {c: [] for c in selected}
+    stmt = text(
+        """
+        SELECT code, neighbor_code
+        FROM region_neighbors
+        WHERE level = 'beopjungri'
+          AND code IN :codes
+        ORDER BY code, neighbor_code
+        """
+    ).bindparams(bindparam("codes", expanding=True))
+    for row in db.execute(stmt, {"codes": selected}).mappings():
+        by_code[str(row["code"])].append(str(row["neighbor_code"]))
+    union = sorted({nb for nbs in by_code.values() for nb in nbs} - set(selected))
+
+    # 10자리 코드의 시군구 범위. 같은 길이의 숫자열 비교라 index 를 그대로 쓴다.
+    sigungu = sorted({c[:5] for c in selected})
+    ranges = " OR ".join(f"(code >= :lo{i} AND code <= :hi{i})" for i in range(len(sigungu)))
+    params: dict[str, str] = {}
+    for i, sig5 in enumerate(sigungu):
+        params[f"lo{i}"] = sig5 + "00000"
+        params[f"hi{i}"] = sig5 + "99999"
+    nodes = [
+        str(row[0])
+        for row in db.execute(
+            text(f"SELECT DISTINCT code FROM region_neighbors WHERE level = 'beopjungri' AND ({ranges})"),
+            params,
+        )
+    ]
+
+    # 리/동 판정은 IMP-013 selectability 만 쓴다.
+    features = [{"properties": {"ch2_code": c}} for c in dict.fromkeys([*selected, *nodes])]
+    annotate_beopjungri_features(db, {"features": features})
+    kind = {f["properties"]["ch2_code"]: f["properties"]["ch2_kind"] for f in features}
+    built = {(c[:5], kind[c]) for c in nodes if kind[c] in ("ri", "dong")}
+    graph_ready = all(by_code[c] or (c[:5], kind[c]) in built for c in selected)
+    return by_code, union, graph_ready
 
 
 def union_neighbor_codes(

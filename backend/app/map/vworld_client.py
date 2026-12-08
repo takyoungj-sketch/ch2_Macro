@@ -548,16 +548,25 @@ def fetch_context_collection(
     selected_codes: list[str],
     context_sido_code: str | None,
     context_sigungu_code: str | None,
+    mix: bool = False,
 ) -> dict[str, Any]:
     """
     동일 행정 레벨 경계 FeatureCollection.
 
+    - mix=True 이고 level=beopjungri → 리·읍면동 두 레이어 (토지)
     - 기본: 상위 범위 내 격자 (리는 시군구 단위)
     - 보강: 선택 지역 bbox+버퍼로 상위 경계를 넘는 이웃 포함
     """
     selected = [c.strip() for c in selected_codes if c and c.strip()]
     if not selected and not context_sido_code and not context_sigungu_code:
         return {"type": "FeatureCollection", "features": []}
+    if mix and level == "beopjungri":
+        return _fetch_mixed_context(
+            api_key=api_key,
+            domain=domain,
+            selected=selected,
+            context_sigungu_code=context_sigungu_code,
+        )
 
     effective_level, attr_filter = _resolve_effective_level_and_filter(
         level, selected, context_sido_code, context_sigungu_code
@@ -601,6 +610,71 @@ def fetch_context_collection(
     return fc
 
 
+# 혼합 표시(리+법정동)에서 함께 받는 레이어. 읍·면 polygon 은 router 가 분류 뒤 뺀다.
+_MIXED_LEVELS = ("beopjungri_ri", "eupmyeondong")
+
+
+def _fetch_mixed_context(
+    *,
+    api_key: str,
+    domain: str,
+    selected: list[str],
+    context_sigungu_code: str | None,
+) -> dict[str, Any]:
+    """beopjungri context 를 두 레이어로. 첫 선택이 리든 동이든 같다."""
+    sig5 = (context_sigungu_code or (selected[0][:5] if selected else ""))[:5]
+    parts: list[dict[str, Any]] = []
+    for effective_level in _MIXED_LEVELS:
+        # 한 레이어가 없는 시군구(리 없는 구 등)가 있어 빈 결과를 허용한다.
+        part = fetch_features_soft(
+            api_key=api_key,
+            domain=domain,
+            level=effective_level,
+            attr_filter=_prefix_filter(effective_level, sig5) if sig5 else None,
+            size=1000,
+        )
+        _stamp_ch2_codes(
+            part.get("features") or [],
+            request_level="beopjungri",
+            effective_level=effective_level,
+        )
+        parts.append(part)
+    fc = merge_feature_collections(*parts)
+
+    fc = _ensure_selected_features(
+        api_key=api_key,
+        domain=domain,
+        request_level="beopjungri",
+        effective_level=_MIXED_LEVELS[0],
+        selected=selected,
+        base_fc=fc,
+    )
+    for effective_level in _MIXED_LEVELS:
+        fc = _append_neighbor_ring(
+            api_key=api_key,
+            domain=domain,
+            request_level="beopjungri",
+            effective_level=effective_level,
+            selected=selected,
+            context_sigungu_code=context_sigungu_code,
+            base_fc=fc,
+        )
+    if not selected:
+        return fc
+
+    # 거대 윤곽 제거는 읍면동 레이어에만. 작은 동을 골라도 떨어진 큰 리는 남긴다.
+    pruned = _prune_oversized_features(fc, selected=selected)
+    kept = {id(feat) for feat in pruned.get("features") or []}
+    return {
+        "type": "FeatureCollection",
+        "features": [
+            feat
+            for feat in fc.get("features") or []
+            if id(feat) in kept or (feat.get("properties") or {}).get("li_cd")
+        ],
+    }
+
+
 def parse_bbox_param(raw: str | None) -> tuple[float, float, float, float] | None:
     """'west,south,east,north' → bbox."""
     if not raw or not str(raw).strip():
@@ -625,6 +699,7 @@ def fetch_viewport_collection(
     bbox: tuple[float, float, float, float],
     selected_codes: list[str],
     pad_deg: float = 0.01,
+    mix: bool = False,
 ) -> dict[str, Any]:
     """
     Display SSOT — viewport bbox 내 동일 레벨 경계.
@@ -645,18 +720,23 @@ def fetch_viewport_collection(
 
     padded = expand_bbox(bbox, pad_deg)
     geom = box_geom_filter(padded)
-    fc = fetch_features_soft(
-        api_key=api_key,
-        domain=domain,
-        level=effective_level,
-        geom_filter=geom,
-        size=1000,
-    )
-    _stamp_ch2_codes(
-        fc.get("features") or [],
-        request_level=request_level,
-        effective_level=effective_level,
-    )
+    mixed = mix and request_level == "beopjungri"
+    parts: list[dict[str, Any]] = []
+    for layer_level in _MIXED_LEVELS if mixed else (effective_level,):
+        part = fetch_features_soft(
+            api_key=api_key,
+            domain=domain,
+            level=layer_level,
+            geom_filter=geom,
+            size=1000,
+        )
+        _stamp_ch2_codes(
+            part.get("features") or [],
+            request_level=request_level,
+            effective_level=layer_level,
+        )
+        parts.append(part)
+    fc = merge_feature_collections(*parts) if mixed else parts[0]
 
     if selected:
         fc = _ensure_selected_features(

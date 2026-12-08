@@ -29,6 +29,12 @@ import {
   featureAdminCode,
   resolveMapSelectionState,
 } from "../utils/mapRegionScope";
+import {
+  NEIGHBOR_GATE_MESSAGES,
+  canonAdminCode,
+  neighborAddDecision,
+  neighborGateState,
+} from "../utils/mapNeighborGate";
 import { boundsFromGeoJson, applySelectionFitBounds } from "../utils/mapFitBounds";
 import { paidSubSigunguSelectionsCount } from "../utils/regionTier";
 
@@ -50,16 +56,6 @@ type ContextMenuState = {
   code: string;
   label: string;
 };
-
-/** Selection 그래프 비교용 — 읍면동은 8자리. */
-function canonAdminCode(level: string | null | undefined, code: string): string {
-  const c = code.trim();
-  if (!c) return c;
-  if (level === "beopjungri" && c.length >= 10 && !c.endsWith("00")) return c;
-  if (c.length >= 10 && c.endsWith("00")) return c.slice(0, 8);
-  if (c.length >= 8) return c.slice(0, 8);
-  return c;
-}
 
 /** 동일 레벨 행정구역 — 경계 접촉·미세 겹침을 인접으로 인정 */
 function shortRegionLabel(props: Record<string, unknown> | null | undefined): string {
@@ -321,7 +317,7 @@ export default function RegionMapHub({
   const boundariesQ = useQuery({
     queryKey: [
       "map-boundaries",
-      "v5-viewport-display",
+      "v6-land-mix",
       mapScope.level,
       selectionKey,
       mapScope.contextSidoCode,
@@ -351,7 +347,7 @@ export default function RegionMapHub({
   });
 
   const neighborsQ = useQuery({
-    queryKey: ["map-neighbors", mapScope.level, selectionKey],
+    queryKey: ["map-neighbors", "v2-land-mix", mapScope.level, selectionKey],
     queryFn: () =>
       fetchMapNeighbors({
         level: mapScope.level!,
@@ -364,6 +360,7 @@ export default function RegionMapHub({
     ),
     staleTime: 30_000,
   });
+  const refetchNeighbors = neighborsQ.refetch;
 
   const neighborSelectableSet = useMemo(() => {
     const set = new Set<string>();
@@ -374,11 +371,21 @@ export default function RegionMapHub({
     return set;
   }, [neighborsQ.data?.neighbor_codes, mapScope.level]);
 
-  // 전역 edge 수가 아니라, 현재 선택 코드에 이웃 데이터가 있을 때만 그래프 강제
-  const neighborGraphReady = Boolean(
-    neighborsQ.data?.graph_ready &&
-      Object.values(neighborsQ.data?.neighbors_by_code ?? {}).some((arr) => (arr?.length ?? 0) > 0),
-  );
+  // 법정동·리: 그래프만 쓴다(서버 graph_ready). 읍면동: 선택 코드에 이웃이 있을 때만 그래프, 아니면 turf.
+  const isBeopjungriLevel = mapScope.level === "beopjungri";
+  const gateState = neighborGateState(neighborsQ);
+  const neighborGraphReady = isBeopjungriLevel
+    ? gateState === "ready"
+    : Boolean(
+        neighborsQ.data?.graph_ready &&
+          Object.values(neighborsQ.data?.neighbors_by_code ?? {}).some((arr) => (arr?.length ?? 0) > 0),
+      );
+
+  // 대기 안내는 조회가 끝나면 지운다.
+  useEffect(() => {
+    if (gateState === "loading") return;
+    setMapError((prev) => (prev === NEIGHBOR_GATE_MESSAGES.loading ? null : prev));
+  }, [gateState]);
 
   const geojson = boundariesQ.data?.feature_collection ?? null;
 
@@ -468,13 +475,6 @@ export default function RegionMapHub({
       labelGeoJson: { type: "FeatureCollection", features: labelFeatures },
     };
   }, [geojson, mapScope.level, mapScope.labels, selectedSet, selectedCanonSet, neighborGraphReady, neighborSelectableSet]);
-
-  const isRiSelection = useMemo(
-    () =>
-      mapScope.level === "beopjungri" &&
-      mapScope.selectedCodes.some((c) => c.length >= 10 && !c.endsWith("00")),
-    [mapScope.level, mapScope.selectedCodes],
-  );
 
   // 선택은 바뀔 때만 fit. viewport 경계 재조회(dataUpdatedAt)로는 카메라를 되돌리지 않음.
   const selectionFitKey = useMemo(
@@ -656,7 +656,7 @@ export default function RegionMapHub({
       }
 
       const map = mapRef.current?.getMap();
-      const hitPad = isRiSelection ? 18 : 12;
+      const hitPad = isBeopjungriLevel ? 18 : 12;
       const rawFeat =
         eventFeature ??
         (map
@@ -690,26 +690,33 @@ export default function RegionMapHub({
         return;
       }
 
-      const selectedFeatures = geojson.features.filter((f) => {
-        const c = featureAdminCode(f.properties as Record<string, unknown>, mapScope.level!);
-        if (!c) return false;
-        return selectedSet.has(c) || selectedCanonSet.has(canonAdminCode(mapScope.level, c));
-      });
-
-      // Selection SSOT: neighbor_codes 그래프 (없으면 turf 폴백)
       const canon = canonAdminCode(mapScope.level, code);
       const inNeighborGraph =
         neighborSelectableSet.has(code) || neighborSelectableSet.has(canon);
-      if (neighborGraphReady) {
-        if (!inNeighborGraph) {
-          setMapError("맞닿은 지역만 추가할 수 있습니다.");
+      if (mapScope.level === "beopjungri") {
+        const decision = neighborAddDecision(gateState, inNeighborGraph);
+        if (!decision.allowed) {
+          // 실패 상태에서 다시 누르면 다시 조회한다.
+          if (gateState === "error") void refetchNeighbors();
+          setMapError(decision.message);
           return;
         }
-      } else if (
-        !isAdjacentToAnySelected(polygonFeat, selectedFeatures, isRiSelection ? 0.002 : 0.0012)
-      ) {
-        setMapError("맞닿은 지역만 추가할 수 있습니다.");
-        return;
+      } else if (neighborGraphReady) {
+        if (!inNeighborGraph) {
+          setMapError(NEIGHBOR_GATE_MESSAGES.notNeighbor);
+          return;
+        }
+      } else {
+        // 읍면동 레벨에서 그래프가 없을 때의 turf 폴백
+        const selectedFeatures = geojson.features.filter((f) => {
+          const c = featureAdminCode(f.properties as Record<string, unknown>, mapScope.level!);
+          if (!c) return false;
+          return selectedSet.has(c) || selectedCanonSet.has(canonAdminCode(mapScope.level, c));
+        });
+        if (!isAdjacentToAnySelected(polygonFeat, selectedFeatures, 0.0012)) {
+          setMapError(NEIGHBOR_GATE_MESSAGES.notNeighbor);
+          return;
+        }
       }
 
       const props = (polygonFeat.properties ?? rawFeat.properties) as Record<string, unknown>;
@@ -727,12 +734,14 @@ export default function RegionMapHub({
       });
     },
     [
+      gateState,
       geojson,
-      isRiSelection,
+      isBeopjungriLevel,
       mapScope.labels,
       mapScope.level,
       neighborGraphReady,
       neighborSelectableSet,
+      refetchNeighbors,
       selectedCanonSet,
       selectedSet,
     ],
@@ -818,11 +827,15 @@ export default function RegionMapHub({
     configQ.data?.vworld_configured,
     configQ.isError,
   );
+  // 법정동·리는 응답의 이웃 수(리+동), 읍면동은 기존 비교 집합 크기.
+  const neighborCandidateCount = isBeopjungriLevel
+    ? (neighborsQ.data?.neighbor_codes.length ?? 0)
+    : neighborSelectableSet.size;
   const showNeighborStatus = shouldShowNeighborStatus({
     hasSelection: viewMode === "paid" && mapScope.hasSelection,
     upperOnly: mapScope.level === "sido" || mapScope.level === "sigungu",
     neighborGraphReady,
-    candidateCount: neighborSelectableSet.size,
+    candidateCount: neighborCandidateCount,
     withinSelectionLimit:
       paidSubSigunguSelectionsCount(tierSelection) < MAX_PAID_LEAF_BEOPJUNGRI_PICK,
   });
@@ -946,8 +959,8 @@ export default function RegionMapHub({
                     "fill-opacity": [
                       "case",
                       ["==", ["get", "ch2_selected"], 1],
-                      isRiSelection ? 0.06 : 0.04,
-                      isRiSelection ? 0.08 : 0.05,
+                      isBeopjungriLevel ? 0.06 : 0.04,
+                      isBeopjungriLevel ? 0.08 : 0.05,
                     ],
                     "fill-antialias": true,
                   }}
@@ -964,7 +977,7 @@ export default function RegionMapHub({
                   paint={{
                     "line-color": "#422006",
                     "line-opacity": 0.9,
-                    "line-width": isRiSelection ? 8 : 7,
+                    "line-width": isBeopjungriLevel ? 8 : 7,
                   }}
                 />
                 <Layer
@@ -983,10 +996,10 @@ export default function RegionMapHub({
                     "line-width": [
                       "case",
                       ["==", ["get", "ch2_selected"], 1],
-                      isRiSelection ? 4.5 : 4,
+                      isBeopjungriLevel ? 4.5 : 4,
                       ["==", ["get", "ch2_neighbor_selectable"], 1],
-                      isRiSelection ? 2.4 : 2,
-                      isRiSelection ? 1.8 : 1.35,
+                      isBeopjungriLevel ? 2.4 : 2,
+                      isBeopjungriLevel ? 1.8 : 1.35,
                     ],
                     "line-opacity": [
                       "case",
@@ -1046,7 +1059,7 @@ export default function RegionMapHub({
         ) : null}
         {!boundariesQ.isFetching && showNeighborStatus ? (
           <div className="absolute bottom-2 left-2 z-10 rounded bg-white px-2 py-1 text-[11px] text-slate-700 shadow">
-            추가할 수 있는 인접 지역 {neighborSelectableSet.size}곳
+            추가할 수 있는 인접 지역 {neighborCandidateCount}곳
           </div>
         ) : null}
       </div>

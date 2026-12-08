@@ -11,6 +11,7 @@ from app.map.selectability import annotate_beopjungri_features
 from app.map.neighbors import (
     canonicalize_code_for_level,
     fetch_neighbor_codes,
+    mixed_neighbor_selection,
     neighbor_edge_count,
     normalize_neighbor_level,
     selection_graph_usable,
@@ -58,6 +59,7 @@ def map_boundaries(
         None,
         description="Display: west,south,east,north (viewport). 있으면 viewport 로드.",
     ),
+    mix: bool = Query(False, description="토지: beopjungri 에서 리+법정동 혼합 표시"),
 ):
     """
     동일 행정 레벨 경계 FeatureCollection.
@@ -77,6 +79,9 @@ def map_boundaries(
         raise HTTPException(status_code=400, detail="지원하지 않는 level 입니다.")
 
     selected_codes = _resolve_selected(request, selected)
+    # 직접 호출 시 Query 기본값 객체가 오므로 True 만 인정한다.
+    mixed = mix is True and norm_level == "beopjungri"
+    mix_args = {"mix": True} if mixed else {}
 
     try:
         bbox_t = parse_bbox_param(bbox)
@@ -91,6 +96,7 @@ def map_boundaries(
                 level=norm_level,
                 bbox=bbox_t,
                 selected_codes=selected_codes,
+                **mix_args,
             )
             mode = "viewport"
         else:
@@ -101,6 +107,7 @@ def map_boundaries(
                 selected_codes=selected_codes,
                 context_sido_code=context_sido_code,
                 context_sigungu_code=context_sigungu_code,
+                **mix_args,
             )
             mode = "context"
     except ValueError as exc:
@@ -108,6 +115,15 @@ def map_boundaries(
 
     if norm_level == "beopjungri":
         fc = annotate_beopjungri_features(db, fc)
+    if mixed:
+        fc = {
+            **fc,
+            "features": [
+                feat
+                for feat in fc.get("features") or []
+                if (feat.get("properties") or {}).get("ch2_kind") != "eupmyeon"
+            ],
+        }
 
     return {
         "level": norm_level,
@@ -123,6 +139,7 @@ def map_neighbors(
     db: Session = Depends(get_db),
     level: str = Query(..., description="eupmyeondong | beopjungri"),
     codes: list[str] = Query(default=[]),
+    mix: bool = Query(False, description="토지: beopjungri 구축 범위 판정"),
 ):
     """Selection SSOT — 선택 코드들의 위상 이웃 합집합."""
     try:
@@ -137,14 +154,18 @@ def map_neighbors(
 
     canon = [canonicalize_code_for_level(lv, c) for c in raw_codes]
     canon = [c for c in canon if c]
-    by_code = fetch_neighbor_codes(db, level=lv, codes=canon)
-    union = union_neighbor_codes(db, level=lv, codes=canon)
+    if mix is True and lv == "beopjungri":
+        by_code, union, graph_ready = mixed_neighbor_selection(db, canon)
+    else:
+        by_code = fetch_neighbor_codes(db, level=lv, codes=canon)
+        union = union_neighbor_codes(db, level=lv, codes=canon)
+        graph_ready = selection_graph_usable(by_code)
     edges = neighbor_edge_count(db, level=lv)
     return {
         "level": lv,
         "codes": canon,
         "neighbors_by_code": by_code,
         "neighbor_codes": union,
-        "graph_ready": selection_graph_usable(by_code),
+        "graph_ready": graph_ready,
         "edge_count": edges,
     }

@@ -1,5 +1,6 @@
 import axios from "axios";
 
+import { mixParam } from "../utils/mapNeighborGate";
 import type { MapAdminLevel } from "../utils/mapRegionScope";
 import { attachApiScreenHeader } from "@ch2/macro-shell/apiScreen";
 
@@ -57,6 +58,8 @@ export async function fetchMapBoundaries(opts: {
   if (opts.contextSidoCode) params.set("context_sido_code", opts.contextSidoCode);
   if (opts.contextSigunguCode) params.set("context_sigungu_code", opts.contextSigunguCode);
   if (opts.bbox) params.set("bbox", opts.bbox);
+  const { mix } = mixParam(opts.level);
+  if (mix) params.set("mix", mix);
   const { data } = await api.get<MapBoundariesResponse>("/map/boundaries", { params });
   return data;
 }
@@ -67,6 +70,8 @@ export async function fetchMapNeighbors(opts: {
 }): Promise<MapNeighborsResponse> {
   const params = new URLSearchParams();
   params.set("level", opts.level === "beopjungri" ? "beopjungri" : "eupmyeondong");
+  const { mix } = mixParam(opts.level);
+  if (mix) params.set("mix", mix);
   for (const code of opts.codes) {
     const c = String(code ?? "").trim();
     if (c) params.append("codes", c);
