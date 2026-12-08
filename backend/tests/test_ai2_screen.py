@@ -804,10 +804,9 @@ def test_percent_without_matching_decrease_word_does_not_match_negative_evidence
     "(실제 − 예측) / 예측 × 100",
     r"$\frac{\text{실제}-\text{예측}}{\text{실제}} \times 100$",
 ])
-def test_residual_definition_constant_is_not_a_claim(formula):
+def test_residual_definition_constant_is_checked(formula):
     verification, _ = verify_answer(formula, {"facts": {"primary": {"n": 75}}})
-    assert verification.unsupported_numbers == []
-    assert verification.number_spans == []
+    assert verification.unsupported_numbers == ["100"]
 
 
 @pytest.mark.parametrize("answer", [
@@ -826,27 +825,27 @@ def _read(text):
     return [(claim.value, claim.kind) for claim in claims_in(text)]
 
 
-@pytest.mark.parametrize("dash", ["-", "–", "—", "−", "~"])
+@pytest.mark.parametrize("dash,sign", [("-", -1), ("−", -1), ("–", 1), ("—", 1), ("~", 1)])
 @pytest.mark.parametrize("left,right", [("297,863", "405,659"), ("390,671", "351,761"), ("1,000", "2,000")])
-def test_number_after_attached_dash_is_read_whole_and_positive(dash, left, right):
-    expected = [(float(value.replace(",", "")), "number") for value in (left, right)]
-    assert _read(f"{left}{dash}{right}") == expected
+def test_number_after_attached_dash_is_read_whole(dash, sign, left, right):
+    first, second = (float(value.replace(",", "")) for value in (left, right))
+    assert _read(f"{left}{dash}{right}") == [(first, "number"), (sign * second, "number")]
 
 
 @pytest.mark.parametrize("text,expected", [
-    ("25.7%-32.4%", [(25.7, "number"), (32.4, "number")]),
+    ("25.7%-32.4%", [(25.7, "number"), (-32.4, "number")]),
     ("25.7%–32.4%", [(25.7, "number"), (32.4, "number")]),
-    ("25.7%−32.4%", [(25.7, "number"), (32.4, "number")]),
-    ("405,659만원-476,944만원", [(405659, "price"), (476944, "price")]),
-    ("3억원-5억원", [(30000, "price"), (50000, "price")]),
-    ("100㎡-200㎡", [(100, "area"), (200, "area")]),
-    ("5건-10건", [(5, "count"), (10, "count")]),
-    ("2022-2025", [(2022, "number"), (2025, "number")]),
+    ("25.7%−32.4%", [(25.7, "number"), (-32.4, "number")]),
+    ("405,659만원-476,944만원", [(405659, "price"), (-476944, "price")]),
+    ("3억원-5억원", [(30000, "price"), (-50000, "price")]),
+    ("100㎡-200㎡", [(100, "area"), (-200, "area")]),
+    ("5건-10건", [(5, "count"), (-10, "count")]),
+    ("2022-2025", [(2022, "number")]),
     ("2022–2025", [(2022, "number"), (2025, "number")]),
-    ("2022년-2025년", [(2022, "year"), (2025, "year")]),
+    ("2022년-2025년", [(2022, "year"), (-2025, "number")]),
     ("2022-2025년", [(2022, "number"), (2025, "year")]),
-    ("1-3위", [(1, "number"), (3, "number")]),
-    ("1위-3위", [(1, "number"), (3, "number")]),
+    ("1-3위", [(1, "number")]),
+    ("1위-3위", [(1, "number"), (-3, "number")]),
     ("약405,659", [(405659, "number")]),
     ("x1,000", [(1000, "number")]),
     ("약1,234,567.8", [(1234567.8, "number")]),
@@ -870,16 +869,18 @@ def test_dash_not_attached_to_a_quantity_stays_negative(text, value):
 
 def test_cut_off_digit_group_cannot_pass_as_a_match():
     context = {"facts": {"primary": {"coefficients": [{"estimate": 304397}, {"estimate": 944}]}}}
-    for answer in ("304,397-476,944", "304,397−476,944", "약476,944"):
+    for answer, unread in (("304,397-476,944", "-476,944"), ("304,397−476,944", "−476,944"), ("약476,944", "476,944")):
         verification, _ = verify_answer(answer, context)
-        assert verification.unsupported_numbers == ["476,944"]
+        assert verification.unsupported_numbers == [unread]
 
 
 @pytest.mark.parametrize("dash", ["-", "−"])
 def test_computed_values_stay_unsupported_with_other_dashes(dash):
     answer = f"297,863{dash}405,659, 361,431{dash}419,910. 38,910만원, 3억 8,910만원, 3.9억원, 22,770만원."
     verification, _ = verify_answer(answer, _V1_PREDICTIONS)
-    assert verification.unsupported_numbers == ["38,910만원", "3억 8,910만원", "3.9억원", "22,770만원"]
+    assert verification.unsupported_numbers == [
+        f"{dash}405,659", f"{dash}419,910", "38,910만원", "3억 8,910만원", "3.9억원", "22,770만원",
+    ]
 
 
 def _counts(answer, *values):
@@ -899,7 +900,7 @@ def test_dash_after_a_bare_unit_word_stays_negative(answer, evidence, value, exp
 
 
 @pytest.mark.parametrize("answer", [
-    "1,230원/㎡-2,000원/㎡", "3천만원-5천만원", "5억 원-7억 원", "71.4m2-95.2m2", "3%p-5%p",
+    "1,230원/㎡–2,000원/㎡", "3천만원–5천만원", "5억 원–7억 원", "71.4m2-95.2m2", "3%p–5%p",
 ])
 def test_dash_after_a_number_with_its_unit_is_a_range(answer):
     assert all(claim.value > 0 for claim in claims_in(answer))
@@ -924,3 +925,26 @@ def test_unsigned_percent_still_matches_positive_evidence():
 ])
 def test_hundred_with_a_unit_or_without_division_is_checked(answer):
     assert _counts(answer, 1) == (0, 1)
+
+
+@pytest.mark.parametrize("answer,positive,negative", [
+    ("표 열: 12월-4,382만원(전월 대비 감소)", 4382, -4382),
+    ("2025년-800만원(전년 대비 감소)", 800, -800),
+    ("잔차(단가 3천원−1,280만원)", 1280, -1280),
+    ("잔차(단가 3천원-1,280만원)", 1280, -1280),
+    ("증감 7건-3건", 3, -3),
+    ("18일−7.2%", 7.2, -7.2),
+    ("297,863-405,659", 405659, -405659),
+    ("390,671−351,761", 351761, -351761),
+])
+def test_hyphen_and_minus_after_a_quantity_stay_negative(answer, positive, negative):
+    assert claims_in(answer)[-1].value == negative
+    assert not claims_in(answer)[-1].matches(positive)
+
+
+@pytest.mark.parametrize("answer", [
+    "(실제 − 예측) / 실제, 표본수 × 100으로 집계했다", "실제 − 예측 / 실제화율 × 100으로 산정했다",
+    "(실제 − 예측) / 예측 편향 × 100을 가중했다", "(실제 − 예측) ÷ 실제 × 100과 비교한다",
+])
+def test_hundred_near_a_residual_formula_is_checked(answer):
+    assert _counts(answer, 7) == (0, 1)
