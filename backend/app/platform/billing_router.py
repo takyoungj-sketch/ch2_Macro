@@ -6,11 +6,13 @@ import base64
 import json
 import logging
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -19,7 +21,7 @@ from app.platform.deps import CurrentUser, get_optional_user, require_user
 from app.platform.access import resolve_access
 from app.platform import toss_webhook as webhook
 from app.platform.entitlements import activate_subscription, create_subscription, list_entitlements, apply_staff_entitlements
-from app.platform.toss_client import TossApiError, confirm_payment, toss_configured
+from app.platform.toss_client import TossApiError, confirm_payment, log_code, toss_configured
 from app.platform.web_subscription import (
     ORDER_NAME,
     activate_with_billing_key,
@@ -96,6 +98,23 @@ class TossBillingActivateRequest(BaseModel):
 
 class SubscriptionCancelRequest(BaseModel):
     cancel_at_period_end: bool = True
+
+
+@contextmanager
+def _db_errors_hidden(db, route: str):
+    """DB 오류를 서버 기본 traceback으로 내보내지 않는다(메시지·바인드값에 빌링키가 실릴 수 있다).
+
+    예외 종류만 로그에 남기고 500 billing_internal_error. ValueError·TossApiError는 그대로 지나간다.
+    """
+    try:
+        yield
+    except SQLAlchemyError as exc:
+        try:
+            db.rollback()
+        except Exception as rollback_exc:  # noqa: BLE001
+            _log.error("billing db rollback failed route=%s type=%s", route, type(rollback_exc).__name__)
+        _log.error("billing db error route=%s type=%s", route, type(exc).__name__)
+        raise HTTPException(500, "billing_internal_error") from None
 
 
 def _period_end_for_plan(plan: dict) -> datetime:
@@ -197,7 +216,8 @@ def subscription_cancel(
     db: Session = Depends(get_platform_db),
 ):
     try:
-        ok = set_cancel_at_period_end(db, user.id, body.cancel_at_period_end)
+        with _db_errors_hidden(db, "subscription_cancel"):
+            ok = set_cancel_at_period_end(db, user.id, body.cancel_at_period_end)
     except ValueError as exc:
         code = str(exc)
         if code in {"review_pending", "billing_key_missing"}:
@@ -223,18 +243,19 @@ def toss_billing_prepare(
         raise HTTPException(503, "policy_start_missing")
     if not toss_configured():
         raise HTTPException(503, "토스 결제 키가 아직 설정되지 않았습니다.")
-    if has_blocking_subscription(db, user.id):
-        raise HTTPException(409, "already_subscribed")
-    # 확인 필요 잠금이면 준비 행도 고객키도 만들지 않는다(판정은 create_billing_pending 안, 회원 행 잠금).
-    try:
-        _, pending_id = create_billing_pending(
-            db, user_id=user.id, plan_id=plan["id"], product=plan["product"]
-        )
-    except ValueError as exc:
-        if str(exc) == "payment_in_progress":
-            raise HTTPException(409, "payment_in_progress") from exc
-        raise
-    customer_key = ensure_toss_customer_key(db, user.id)
+    with _db_errors_hidden(db, "billing_prepare"):
+        if has_blocking_subscription(db, user.id):
+            raise HTTPException(409, "already_subscribed")
+        # 확인 필요 잠금이면 준비 행도 고객키도 만들지 않는다(판정은 create_billing_pending 안, 회원 행 잠금).
+        try:
+            _, pending_id = create_billing_pending(
+                db, user_id=user.id, plan_id=plan["id"], product=plan["product"]
+            )
+        except ValueError as exc:
+            if str(exc) == "payment_in_progress":
+                raise HTTPException(409, "payment_in_progress") from exc
+            raise
+        customer_key = ensure_toss_customer_key(db, user.id)
     return {
         "clientKey": settings.toss_client_key,
         "customerKey": customer_key,
@@ -255,6 +276,11 @@ def toss_billing_activate(
         raise HTTPException(503, "billing_paused")
     if not toss_configured():
         raise HTTPException(503, "토스 결제 키가 아직 설정되지 않았습니다.")
+    with _db_errors_hidden(db, "billing_activate"):
+        return _activate(body, user, db)
+
+
+def _activate(body: TossBillingActivateRequest, user: CurrentUser, db: Session) -> dict:
     stored = ensure_toss_customer_key(db, user.id)
     if body.customer_key != stored:
         raise HTTPException(403, "customer_key_mismatch")
@@ -295,7 +321,7 @@ def toss_billing_activate(
             raise HTTPException(503, code) from exc
         raise HTTPException(400, code) from exc
     except TossApiError as exc:
-        _log.warning("billing activate failed status=%s code=%s", exc.status_code, exc.code)
+        _log.warning("billing activate failed status=%s code=%s", exc.status_code, log_code(exc.code))
         raise HTTPException(400, "toss_billing_failed") from exc
     ent = apply_staff_entitlements(user.role, list_entitlements(db, user.id))
     return {

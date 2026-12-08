@@ -315,7 +315,10 @@ def flag_approval_after_void(db: Session, order_id: str, *, at: datetime, basis:
 
 
 def _flag_approval_after_void(db: Session, order_id: str, *, at: datetime, basis: str, actor: str) -> None:
-    """void로 닫은 주문의 승인이 확인되면 사고다. 상태를 덮지 않고 확인 필요만 한 번 켠다."""
+    """void로 닫은 주문의 승인이 확인되면 사고다. 상태를 덮지 않고 확인 필요를 켜고 이력을 한 번 남긴다.
+
+    표시가 이미 켜진 행(예: cancel_signal)에도 이력이 없으면 덧붙인다.
+    """
     db.execute(
         text(
             """
@@ -327,7 +330,11 @@ def _flag_approval_after_void(db: Session, order_id: str, *, at: datetime, basis
                     'actor', CAST(:actor AS text)
                 )),
                 updated_at = now()
-            WHERE order_id = :oid AND status = 'void' AND review_needed = FALSE
+            WHERE order_id = :oid AND status = 'void'
+              AND NOT EXISTS (
+                SELECT 1 FROM jsonb_array_elements(history) AS item
+                WHERE item->>'reason' = 'approved_after_void'
+              )
             """
         ),
         {"oid": order_id, "at_text": _stamp(at), "basis": basis, "actor": actor},

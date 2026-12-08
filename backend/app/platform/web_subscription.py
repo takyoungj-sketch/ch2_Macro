@@ -23,6 +23,7 @@ from app.platform.billing_period import KST, anchor, aware, next_period_end
 from app.platform.entitlements import grant_bundle, upsert_entitlement
 from app.platform.toss_client import (
     TossApiError,
+    log_code,
     charge_billing,
     delete_billing_key,
     get_payment_by_order,
@@ -116,12 +117,22 @@ def ensure_toss_customer_key(db: Session, user_id: int) -> str:
     if row and row.get("toss_customer_key"):
         return str(row["toss_customer_key"])
     key = f"ch2.{secrets.token_urlsafe(18)}"
+    # 비어 있을 때만 쓴다. 동시 요청이면 먼저 저장된 값을 모두가 받는다.
     db.execute(
-        text("UPDATE users SET toss_customer_key = :k, updated_at = now() WHERE id = :uid"),
+        text(
+            """
+            UPDATE users SET toss_customer_key = :k, updated_at = now()
+            WHERE id = :uid AND (toss_customer_key IS NULL OR toss_customer_key = '')
+            """
+        ),
         {"k": key, "uid": user_id},
     )
     db.commit()
-    return key
+    stored = db.execute(
+        text("SELECT toss_customer_key FROM users WHERE id = :uid"),
+        {"uid": user_id},
+    ).scalar()
+    return str(stored) if stored else key
 
 
 def expire_other_web_subs(db: Session, user_id: int, keep_id: int) -> None:
@@ -265,7 +276,7 @@ def activate_with_billing_key(
         except Exception as exc:  # noqa: BLE001 - cleanup must not replace the user-facing result
             status = exc.status_code if isinstance(exc, TossApiError) else None
             code = exc.code if isinstance(exc, TossApiError) else None
-            _log.warning("orphan Toss billing key cleanup failed status=%s code=%s", status, code)
+            _log.warning("orphan Toss billing key cleanup failed status=%s code=%s", status, log_code(code))
 
     due = trial_end if now < trial_end else now
     db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR UPDATE"), {"uid": user_id})
@@ -336,9 +347,12 @@ def get_web_subscription(db: Session, user_id: int) -> dict | None:
 def set_cancel_at_period_end(db: Session, user_id: int, cancel: bool) -> bool:
     """R2·R3의 해지 예약. 행 잠금이나 토스 호출을 기다리지 않는다.
 
-    해지 신청(True)은 항상 된다. 해지 예약 취소(False)는 빌링키가 비었으면
-    ValueError("billing_key_missing"), 확인 필요 잠금이면 ValueError("review_pending").
+    해지 신청(True)은 항상 된다(어떤 잠금도 기다리지 않는다). 해지 예약 취소(False)는 회원 행을
+    잠근 채 판정·쓰기를 한다. 빌링키가 비었으면(UPDATE 시점 포함) ValueError("billing_key_missing"),
+    확인 필요 잠금이면 ValueError("review_pending").
     """
+    if not cancel:
+        db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR UPDATE"), {"uid": user_id})
     row = db.execute(
         text(
             """
@@ -364,16 +378,33 @@ def set_cancel_at_period_end(db: Session, user_id: int, cancel: bool) -> bool:
         if payment_ledger.has_open_review(db, user_id):
             db.rollback()
             raise ValueError("review_pending")
-    db.execute(
+    if cancel:
+        db.execute(
+            text(
+                """
+                UPDATE subscriptions
+                SET cancel_at_period_end = TRUE, updated_at = now()
+                WHERE id = :sid AND user_id = :uid
+                """
+            ),
+            {"sid": row[0], "uid": user_id},
+        )
+        db.commit()
+        return True
+    undone = db.execute(
         text(
             """
             UPDATE subscriptions
-            SET cancel_at_period_end = :c, updated_at = now()
+            SET cancel_at_period_end = FALSE, updated_at = now()
             WHERE id = :sid AND user_id = :uid
+              AND toss_billing_key IS NOT NULL AND toss_billing_key <> ''
             """
         ),
-        {"c": cancel, "sid": row[0], "uid": user_id},
+        {"sid": row[0], "uid": user_id},
     )
+    if undone.rowcount != 1:
+        db.rollback()
+        raise ValueError("billing_key_missing")
     db.commit()
     return True
 
@@ -460,10 +491,12 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
             _mark_expired(db, row, order_id, now)
             return "expired"
         if kind == "absent":
-            # 새 승인 호출 직전. 확인이 남은 회원에게는 새로 청구하지 않는다.
-            locked = payment_ledger.has_open_review(db, int(row["user_id"]), current_order_id=order_id)
-            db.rollback()
-            if locked:
+            # 새 승인 호출 직전. 회원 행 잠금 → 확인 필요 판정 → 시도 기록 → 커밋을 한 트랜잭션으로 한다.
+            # 웹훅의 취소 반영도 같은 회원 행을 잡으므로 둘 중 먼저 커밋한 쪽이 이긴다.
+            # 시도 커밋이 먼저면 이 주문의 승인 호출은 나가고, 신호는 다음 주문부터 막는다.
+            db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR UPDATE"), {"uid": int(row["user_id"])})
+            if payment_ledger.has_open_review(db, int(row["user_id"]), current_order_id=order_id):
+                db.rollback()
                 _log.warning("BILLING_REVIEW blocked sub_id=%s order=%s", sub_id, order_id[-6:])
                 return "blocked"
         # 원장 행은 이미 일어난 결제(승인·실패)를 확인했거나 승인 호출 직전일 때만 만든다.

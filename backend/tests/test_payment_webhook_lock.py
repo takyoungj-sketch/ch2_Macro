@@ -697,3 +697,386 @@ def test_prepare_does_not_reuse_an_old_plan_row(db, toss_ready):
     db.commit()
     result = billing.toss_billing_prepare(billing.TossBillingPrepareRequest(plan_id="ch2_monthly"), _member(user_id), db)
     assert result["pendingId"] != "old-plan-prep"
+
+
+# ================================================================ PAY-P5A FIX1
+
+import logging  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from app.platform import toss_client  # noqa: E402
+from app.platform.db import get_platform_engine  # noqa: E402
+
+MARK = "fix1-synthetic-billing-marker"
+LEAKS = (MARK, "[parameters:", "Failing row", "DETAIL")
+
+
+def _keyed_member(db, *, cancel=False):
+    """빌링키 MARK를 가진 active 구독과 그 승인 주문."""
+    user_id, sub_id = _due_sub(db, status="active", end=FIRST_END, key=MARK, cancel=cancel)
+    order_id = _order(sub_id)
+    _seed_ledger(db, user_id, sub_id, order_id, status="approved")
+    return user_id, sub_id, order_id
+
+
+def _session(platform):
+    return Session(platform["engine"])
+
+
+# ---------------------------------------------------------------- 1. 로그
+
+def test_platform_engine_hides_parameters(platform, monkeypatch):
+    monkeypatch.setattr(settings, "platform_database_url", platform["dsn"])
+    get_platform_engine.cache_clear()
+    try:
+        engine = get_platform_engine()
+        assert engine.hide_parameters is True
+        engine.dispose()
+    finally:
+        get_platform_engine.cache_clear()
+
+
+@pytest.mark.parametrize("event", ["payment", "billing"])
+def test_webhook_db_error_is_503_without_key_in_logs(db, platform, hook, monkeypatch, caplog, event):
+    _, sub_id, order_id = _keyed_member(db)
+    monkeypatch.setattr(toss_webhook, "get_payment_by_order", _canceled_lookup)
+    before = _snapshot(db)
+    db.execute(text("ALTER TABLE subscriptions ADD CONSTRAINT fix1_reject CHECK (NOT cancel_at_period_end)"))
+    db.commit()
+    try:
+        with caplog.at_level(logging.DEBUG):
+            payload = _payment_event(order_id) if event == "payment" else _billing_deleted_event(MARK)
+            response = hook(payload)
+        assert response.status_code == 503 and response.json()["detail"] == "db_error"
+        assert "type=IntegrityError" in caplog.text
+        for leak in LEAKS:
+            assert leak not in caplog.text
+        lock = ws._acquire_billing_lock(platform["engine"], sub_id)
+        assert lock is not None
+        ws._release_billing_lock(lock, sub_id)
+    finally:
+        db.rollback()
+        db.execute(text("ALTER TABLE subscriptions DROP CONSTRAINT fix1_reject"))
+        db.commit()
+    assert _snapshot(db) == before
+
+
+def test_activation_db_error_is_500_without_key_in_logs(db, toss_ready, monkeypatch, caplog):
+    user_id = _user(db)
+    db.commit()
+    _, external_id = ws.create_billing_pending(db, user_id=user_id, plan_id="ch2_monthly", product="bundle")
+    monkeypatch.setattr(ws, "issue_billing_key", lambda *a, **k: {"billingKey": MARK})
+    db.execute(text(f"ALTER TABLE subscriptions ADD CONSTRAINT fix1_reject_key CHECK (toss_billing_key IS DISTINCT FROM '{MARK}')"))
+    db.commit()
+    try:
+        with caplog.at_level(logging.DEBUG), pytest.raises(HTTPException) as exc:
+            billing.toss_billing_activate(
+                billing.TossBillingActivateRequest(auth_key="auth-key-test", customer_key="customer-key-test-value",
+                                                   pending_id=external_id),
+                _member(user_id), db,
+            )
+        assert (exc.value.status_code, exc.value.detail) == (500, "billing_internal_error")
+        assert exc.value.__cause__ is None and exc.value.__suppress_context__
+        assert "route=billing_activate type=IntegrityError" in caplog.text
+        for leak in LEAKS:
+            assert leak not in caplog.text
+    finally:
+        db.rollback()
+        db.execute(text("ALTER TABLE subscriptions DROP CONSTRAINT fix1_reject_key"))
+        db.commit()
+
+
+@pytest.mark.parametrize("code", ["member@example.invalid", "lower_case", "A" * 65, ""])
+def test_unsafe_toss_codes_are_logged_as_other(db, hook, monkeypatch, caplog, code):
+    _, _, order_id = _keyed_member(db)
+
+    def lookup(oid):
+        raise TossApiError(500, json.dumps({"code": code}))
+
+    monkeypatch.setattr(toss_webhook, "get_payment_by_order", lookup)
+    with caplog.at_level(logging.DEBUG):
+        assert hook(_payment_event(order_id)).status_code == 503
+    assert "code=OTHER" in caplog.text
+    if code:
+        assert code not in caplog.text
+
+
+def test_safe_toss_codes_are_logged_as_is():
+    assert toss_client.log_code("FAILED_INTERNAL_SYSTEM_PROCESSING") == "FAILED_INTERNAL_SYSTEM_PROCESSING"
+    assert toss_client.log_code(None) == "OTHER"
+
+
+def test_activation_toss_failure_logs_only_a_safe_code(db, toss_ready, monkeypatch, caplog):
+    user_id = _user(db)
+    db.commit()
+    _, external_id = ws.create_billing_pending(db, user_id=user_id, plan_id="ch2_monthly", product="bundle")
+
+    def issue(*a, **k):
+        raise TossApiError(400, '{"code":"member@example.invalid"}')
+
+    monkeypatch.setattr(ws, "issue_billing_key", issue)
+    with caplog.at_level(logging.DEBUG), pytest.raises(HTTPException):
+        billing.toss_billing_activate(
+            billing.TossBillingActivateRequest(auth_key="auth-key-test", customer_key="customer-key-test-value",
+                                               pending_id=external_id),
+            _member(user_id), db,
+        )
+    assert "code=OTHER" in caplog.text and "member@example.invalid" not in caplog.text
+
+
+def test_httpx_request_log_hides_billing_key_only(monkeypatch, caplog):
+    real = httpx.Client
+
+    def local(request):
+        return httpx.Response(400, json={"code": "SYNTHETIC_DECLINE"})
+
+    monkeypatch.setattr(toss_client.httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(local), **kw))
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        with pytest.raises(TossApiError):
+            toss_client.charge_billing(MARK, customer_key="c", amount=10000, order_id="fix1-order-visible",
+                                       order_name="n")
+        with pytest.raises(TossApiError):
+            toss_client.get_payment_by_order("fix1-order-visible")
+    assert MARK not in caplog.text
+    assert "/v1/billing/***" in caplog.text
+    assert "/v1/payments/orders/fix1-order-visible" in caplog.text
+
+
+# ---------------------------------------------------------------- 2. 회원 단위 경계
+
+def _old_and_current(db):
+    """이전(만료) 구독의 승인 주문과, 같은 회원의 지금 갱신할 active 구독."""
+    user_id, old = _due_sub(db, status="expired", key=None)
+    old_order = _order(old)
+    _seed_ledger(db, user_id, old, old_order, status="approved")
+    current = _sub(db, user_id, status="active", key="current-key", ext="current-sub", end=END, due=END)
+    db.commit()
+    return user_id, old_order, current
+
+
+def _webhook_in(platform, order_id):
+    with _session(platform) as other:
+        return toss_webhook.process_event(other, _payment_event(order_id), now=NOW)
+
+
+def test_signal_committed_first_blocks_the_other_subscription_charge(db, platform, monkeypatch):
+    user_id, old_order, current = _old_and_current(db)
+    monkeypatch.setattr(toss_webhook, "get_payment_by_order", _canceled_lookup)
+    applied = []
+
+    def lookup(order_id):
+        if not applied:
+            applied.append(_webhook_in(platform, old_order))
+        return _not_found(order_id)
+
+    _patch(monkeypatch, lookup, _no_charge)
+    assert ws._process_due(db, current, NOW) == "blocked"
+    assert applied == [(200, "cancel_signal")]
+    assert [row["order_id"] for row in _ledger(db)] == [old_order]
+
+
+def test_signal_waits_for_the_attempt_commit_and_blocks_the_next_order(db, platform, monkeypatch):
+    user_id, old_order, current = _old_and_current(db)
+    monkeypatch.setattr(toss_webhook, "get_payment_by_order", _canceled_lookup)
+    normal = pl.has_open_review
+    worker = {}
+
+    def interleave(session, uid, **kwargs):
+        result = normal(session, uid, **kwargs)
+        if "thread" not in worker:
+            thread = threading.Thread(target=lambda: worker.setdefault("result", _webhook_in(platform, old_order)))
+            worker["thread"] = thread
+            thread.start()
+            time.sleep(0.5)
+            worker["waited"] = thread.is_alive()
+        return result
+
+    approvals = []
+    monkeypatch.setattr(pl, "has_open_review", interleave)
+    _patch(monkeypatch, _not_found, lambda key, **k: approvals.append(k["order_id"]) or _approved(key, **k))
+    assert ws._process_due(db, current, NOW) == "approved"
+    worker["thread"].join(10)
+    # 웹훅은 회원 행에서 기다렸다. 시도 커밋이 먼저였으므로 이 주문의 승인은 나갔다(받아들인 순서).
+    assert worker["waited"] is True and worker["result"] == (200, "cancel_signal")
+    assert approvals == [_order(current)]
+    monkeypatch.setattr(pl, "has_open_review", normal)
+    _patch(monkeypatch, _not_found, _no_charge)
+    later = _row(db, current)["next_billing_at"]
+    db.rollback()
+    db.execute(text("UPDATE subscriptions SET cancel_at_period_end = FALSE WHERE id = :s"), {"s": current})
+    db.commit()
+    assert ws._process_due(db, current, later) == "blocked"
+
+
+def test_undo_and_cancel_signal_race_never_charges(db, platform, monkeypatch):
+    user_id, old_order, current = _old_and_current(db)
+    db.execute(text("UPDATE subscriptions SET cancel_at_period_end = TRUE WHERE id = :s"), {"s": current})
+    db.commit()
+    monkeypatch.setattr(toss_webhook, "get_payment_by_order", _canceled_lookup)
+    normal = pl.has_open_review
+    worker = {}
+
+    def interleave(session, uid, **kwargs):
+        result = normal(session, uid, **kwargs)
+        if "thread" not in worker:
+            thread = threading.Thread(target=lambda: worker.setdefault("result", _webhook_in(platform, old_order)))
+            worker["thread"] = thread
+            thread.start()
+            time.sleep(0.5)
+            worker["waited"] = thread.is_alive()
+        return result
+
+    monkeypatch.setattr(pl, "has_open_review", interleave)
+    assert ws.set_cancel_at_period_end(db, user_id, False)
+    worker["thread"].join(10)
+    assert worker["waited"] is True and worker["result"] == (200, "cancel_signal")
+    monkeypatch.setattr(pl, "has_open_review", normal)
+    _patch(monkeypatch, _not_found, _no_charge)
+    assert ws._process_due(db, current, NOW) == "blocked"
+    assert [row["order_id"] for row in _ledger(db)] == [old_order]
+
+
+def test_cancel_request_does_not_wait_for_a_locked_member_row(db, platform, monkeypatch):
+    user_id, sub_id, _ = _approved_member(db, monkeypatch)
+    with _session(platform) as holder:
+        holder.execute(text("SELECT 1 FROM users WHERE id = :u FOR UPDATE"), {"u": user_id})
+        started = time.perf_counter()
+        assert ws.set_cancel_at_period_end(db, user_id, True)
+        assert time.perf_counter() - started < 0.5
+        holder.rollback()
+    assert _row(db, sub_id)["cancel_at_period_end"] is True
+
+
+# ---------------------------------------------------------------- 3. 조회 응답 검증
+
+def _raise_json(oid):
+    raise json.JSONDecodeError("synthetic", "x", 0)
+
+
+@pytest.mark.parametrize("lookup", [
+    lambda oid: None,
+    lambda oid: [],
+    lambda oid: {},
+    lambda oid: {"status": "CANCELED", "totalAmount": 10000},
+    lambda oid: {"orderId": "ch2-other", "status": "CANCELED", "totalAmount": 10000},
+    _raise_json,
+    lambda oid: {"orderId": oid, "status": "CANCELED"},
+    lambda oid: {"orderId": oid, "status": "CANCELED", "totalAmount": 9000},
+    lambda oid: {"orderId": oid, "status": "PARTIAL_CANCELED", "totalAmount": "10000"},
+    lambda oid: {"orderId": oid, "status": "CANCELED", "totalAmount": True},
+    lambda oid: {"orderId": oid, "status": "UNRECOGNIZED", "totalAmount": 10000},
+    lambda oid: {"orderId": oid, "status": "", "totalAmount": 10000},
+    lambda oid: {"orderId": oid, "totalAmount": 10000},
+], ids=["none", "list", "empty", "no_order", "other_order", "json_error", "no_amount", "wrong_amount",
+        "string_amount", "bool_amount", "unknown_status", "blank_status", "no_status"])
+def test_unconfirmed_lookup_is_503_and_changes_nothing(db, hook, monkeypatch, lookup):
+    _, _, order_id = _keyed_member(db)
+    monkeypatch.setattr(toss_webhook, "get_payment_by_order", lookup)
+    before = _snapshot(db)
+    assert hook(_payment_event(order_id)).status_code == 503
+    assert _snapshot(db) == before
+
+
+@pytest.mark.parametrize("status", ["READY", "IN_PROGRESS", "WAITING_FOR_DEPOSIT", "DONE", "ABORTED", "EXPIRED"])
+def test_known_non_cancel_status_is_200_and_changes_nothing(db, hook, monkeypatch, status):
+    _, _, order_id = _keyed_member(db)
+    monkeypatch.setattr(toss_webhook, "get_payment_by_order",
+                        lambda oid: {"orderId": oid, "status": status, "totalAmount": 10000})
+    before = _snapshot(db)
+    response = hook(_payment_event(order_id))
+    assert response.status_code == 200 and response.json()["result"] == "no_change"
+    assert _snapshot(db) == before
+
+
+def test_not_found_payment_is_still_200(db, hook, monkeypatch):
+    _, _, order_id = _keyed_member(db)
+    monkeypatch.setattr(toss_webhook, "get_payment_by_order", _not_found)
+    before = _snapshot(db)
+    response = hook(_payment_event(order_id))
+    assert response.status_code == 200 and response.json()["result"] == "no_payment"
+    assert _snapshot(db) == before
+
+
+# ---------------------------------------------------------------- 4. 예약 취소 UPDATE의 키 확인
+
+def test_undo_racing_billing_key_delete_is_409_and_leaves_no_keyless_open_row(db, platform, hook, monkeypatch):
+    user_id, sub_id, _ = _keyed_member(db, cancel=True)
+    normal = pl.has_open_review
+    deliveries = []
+
+    def interleave(session, uid, **kwargs):
+        result = normal(session, uid, **kwargs)
+        if not deliveries:
+            with _session(platform) as other:
+                deliveries.append(toss_webhook.process_event(other, _billing_deleted_event(MARK), now=NOW))
+        return result
+
+    monkeypatch.setattr(pl, "has_open_review", interleave)
+    with pytest.raises(HTTPException) as undo:
+        billing.subscription_cancel(billing.SubscriptionCancelRequest(cancel_at_period_end=False), _member(user_id), db)
+    assert (undo.value.status_code, undo.value.detail) == (409, "billing_key_missing")
+    assert deliveries == [(200, "billing_key_deleted")]
+    row = db.execute(text("SELECT status, toss_billing_key, cancel_at_period_end FROM subscriptions WHERE id = :s"),
+                     {"s": sub_id}).one()
+    assert tuple(row) == ("active", None, True)
+
+
+# ---------------------------------------------------------------- 5. void 주문의 늦은 승인 이력
+
+def test_void_order_with_cancel_signal_records_late_approval_once(db, hook, monkeypatch):
+    user_id, sub_id, _, void, next_run = _void_after_renewal(db, monkeypatch)
+    monkeypatch.setattr(toss_webhook, "get_payment_by_order", _canceled_lookup)
+    assert hook(_payment_event(void["order_id"])).status_code == 200
+    db.execute(text("UPDATE subscriptions SET status = 'active', cancel_at_period_end = FALSE WHERE id = :s"),
+               {"s": sub_id})
+    db.commit()
+    _patch(monkeypatch, _approved_lookup, _no_charge)
+    for _ in range(2):
+        assert ws._process_due(db, sub_id, next_run) == "blocked"
+    row = _ledger(db)[1]
+    reasons = [item["reason"] for item in row["history"]]
+    assert (row["status"], row["review_needed"]) == ("void", True)
+    assert reasons.count("cancel_signal") == 1 and reasons.count("approved_after_void") == 1
+
+
+# ---------------------------------------------------------------- 6. 고객키 경합
+
+def test_concurrent_customer_key_creation_returns_one_value(db, platform, monkeypatch):
+    user_id = _user(db)
+    db.execute(text("UPDATE users SET toss_customer_key = NULL WHERE id = :u"), {"u": user_id})
+    db.commit()
+    gate = threading.Barrier(2)
+    token = ws.secrets.token_urlsafe
+
+    def both_generate(n):
+        gate.wait(timeout=5)
+        return token(n)
+
+    monkeypatch.setattr(ws.secrets, "token_urlsafe", both_generate)
+    results = []
+
+    def run():
+        with _session(platform) as other:
+            results.append(ws.ensure_toss_customer_key(other, user_id))
+
+    workers = [threading.Thread(target=run) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(10)
+    stored = db.execute(text("SELECT toss_customer_key FROM users WHERE id = :u"), {"u": user_id}).scalar()
+    assert len(results) == 2 and results[0] == results[1] == stored
+
+
+# ---------------------------------------------------------------- 7. 전송 시각 해석
+
+@pytest.mark.parametrize("stamp", ["١٧٦٥٢٣٨٤٠٠", "²", "", "   ", "9" * 400, "1" * 64, "2026-13-45T99:99", "\x00", "+-"])
+def test_bad_transmission_time_is_401_without_exception(hook, stamp):
+    assert toss_webhook.parse_transmission_time(stamp) is None or stamp == "1" * 64
+    assert toss_webhook.signature_ok(b"{}", "v1:AAAA", stamp, SECRET, now=datetime.now(timezone.utc)) is False
+    body = json.dumps({"eventType": "BILLING_DELETED", "data": {"billingKey": "x"}}).encode()
+    headers = {"tosspayments-webhook-signature": "v1:AAAA", "content-type": "application/json"}
+    if stamp.isascii() and stamp.isprintable():
+        headers["tosspayments-webhook-transmission-time"] = stamp
+    assert hook(json.loads(body), headers=headers).status_code == 401

@@ -23,7 +23,8 @@ def get_platform_engine() -> Engine | None:
     url = (settings.platform_database_url or "").strip()
     if not url:
         return None
-    return create_engine(_normalize_url(url), pool_pre_ping=True)
+    # 오류 메시지에 바인드값(빌링키 등)이 실리지 않게 한다(PAY-P5A FIX1).
+    return create_engine(_normalize_url(url), pool_pre_ping=True, hide_parameters=True)
 
 
 def get_platform_session_factory() -> sessionmaker | None:

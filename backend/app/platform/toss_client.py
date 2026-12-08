@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+import re
 from typing import Any
 from urllib.parse import quote
 
@@ -17,6 +19,33 @@ TOSS_ORDER_URL = "https://api.tosspayments.com/v1/payments/orders/{order_id}"
 TOSS_DELETE_BILLING_URL = "https://api.tosspayments.com/v1/billing/{billing_key}"
 _READ_TIMEOUT = 30.0
 _CHARGE_TIMEOUT = 60.0
+_LOG_CODE = re.compile(r"^[A-Z0-9_]{1,64}$")
+_BILLING_PATH = re.compile(r"(api\.tosspayments\.com/v1/billing/)[^\s\"']+")
+
+
+def log_code(code: object) -> str:
+    """로그에 찍을 토스 오류 코드. 형식에 맞지 않으면 OTHER. 원장에 넣는 값에는 쓰지 않는다."""
+    value = str(code) if code is not None else ""
+    return value if _LOG_CODE.match(value) else "OTHER"
+
+
+class _BillingUrlFilter(logging.Filter):
+    """httpx 요청 로그에서 토스 /v1/billing/ 주소의 경로(빌링키)만 가린다. 다른 주소는 그대로."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001 - 로그 형식 오류는 원래 처리에 맡긴다
+            return True
+        if "api.tosspayments.com/v1/billing/" in message:
+            record.msg = _BILLING_PATH.sub(lambda match: match.group(1) + "***", message)
+            record.args = ()
+        return True
+
+
+_httpx_logger = logging.getLogger("httpx")
+if not any(isinstance(item, _BillingUrlFilter) for item in _httpx_logger.filters):
+    _httpx_logger.addFilter(_BillingUrlFilter())
 
 
 def _basic_auth() -> str:

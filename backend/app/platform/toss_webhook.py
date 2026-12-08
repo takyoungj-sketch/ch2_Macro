@@ -19,11 +19,12 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.platform import payment_ledger
 from app.platform.billing_period import KST
-from app.platform.toss_client import TossApiError, get_payment_by_order
+from app.platform.toss_client import TossApiError, get_payment_by_order, log_code
 from app.platform.web_subscription import _acquire_billing_lock, _engine_of, _release_billing_lock
 
 _log = logging.getLogger(__name__)
@@ -34,6 +35,8 @@ MAX_SKEW = timedelta(minutes=5)
 PAYMENT_STATUS_CHANGED = "PAYMENT_STATUS_CHANGED"
 BILLING_DELETED = "BILLING_DELETED"
 _CANCEL_STATUSES = frozenset({"CANCELED", "PARTIAL_CANCELED"})
+# 조회가 이 상태면 취소가 아니라고 확인된 것이다(200, 변화 없음). 그 밖의 상태·빈 값은 불명(503).
+_NO_CHANGE_STATUSES = frozenset({"READY", "IN_PROGRESS", "WAITING_FOR_DEPOSIT", "DONE", "ABORTED", "EXPIRED"})
 ACTOR = "webhook"
 BASIS = "webhook_lookup"
 
@@ -43,22 +46,22 @@ def _tail(order_id: str) -> str:
 
 
 def parse_transmission_time(value: str | None) -> datetime | None:
-    """문서가 형식을 밝히지 않는다. 숫자면 epoch(초 또는 밀리초), 아니면 ISO 8601(오프셋 없으면 KST)."""
-    raw = (value or "").strip()
-    if not raw:
-        return None
-    if raw.isdigit():
-        number = int(raw)
-        seconds = number / 1000 if number > 10**11 else number
-        try:
-            return datetime.fromtimestamp(seconds, tz=timezone.utc)
-        except (OverflowError, OSError, ValueError):
-            return None
+    """문서가 형식을 밝히지 않는다. ASCII 숫자만 epoch(초 또는 밀리초), 아니면 ISO 8601(오프셋 없으면 KST).
+
+    어떤 입력에도 예외를 내지 않는다. 읽지 못하면 None(→ 401).
+    """
     try:
+        raw = (value or "").strip()
+        if not raw or len(raw) > 64:
+            return None
+        if raw.isascii() and raw.isdigit():
+            number = int(raw)
+            seconds = number / 1000 if number > 10**11 else number
+            return datetime.fromtimestamp(seconds, tz=timezone.utc)
         parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=KST)
+    except Exception:  # noqa: BLE001 - 형식 오류는 모두 서명 실패로 본다
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=KST)
 
 
 def signature_ok(
@@ -89,7 +92,11 @@ def signature_ok(
 
 
 def process_event(db: Session, payload: dict, *, now: datetime) -> tuple[int, str]:
-    """(HTTP 상태, 결과 표식). 200이 아니면 아무것도 바꾸지 않았다."""
+    """(HTTP 상태, 결과 표식).
+
+    결제 상태 변경의 200 이외 응답은 아무것도 바꾸지 않았다. 빌링키 삭제는 같은 키의 구독이 여럿이면
+    앞 구독만 바뀐 채 503일 수 있다(재전송이 나머지를 처리하고, 이미 처리된 구독은 다시 바뀌지 않는다).
+    """
     event = str(payload.get("eventType") or "")
     data = payload.get("data")
     if not isinstance(data, dict):
@@ -101,14 +108,41 @@ def process_event(db: Session, payload: dict, *, now: datetime) -> tuple[int, st
     return 200, "ignored_event"
 
 
+def _rollback_quietly(db: Session, where: str) -> None:
+    try:
+        db.rollback()
+    except Exception as rollback_exc:  # noqa: BLE001
+        _log.error("toss webhook rollback failed where=%s type=%s", where, type(rollback_exc).__name__)
+
+
+def _db_failed(db: Session, exc: BaseException, where: str, *, rolled_back: bool = False) -> tuple[int, str]:
+    """DB 오류는 메시지·traceback 없이 종류만 남긴다(바인드값·실패 행에 빌링키가 실릴 수 있다)."""
+    if not rolled_back:
+        _rollback_quietly(db, where)
+    _log.error("toss webhook db error where=%s type=%s", where, type(exc).__name__)
+    return 503, "db_error"
+
+
+def _is_amount(value, expected: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == int(expected)
+
+
 def _payment_status_changed(db: Session, order_id, *, now: datetime) -> tuple[int, str]:
     if not isinstance(order_id, str) or not order_id:
         return 200, "ignored_no_order"
-    row = db.execute(
-        text("SELECT order_id, subscription_id FROM payment_ledger WHERE order_id = :oid"),
-        {"oid": order_id},
-    ).mappings().first()
-    db.rollback()
+    try:
+        row = db.execute(
+            text(
+                """
+                SELECT order_id, user_id, subscription_id, amount_krw
+                FROM payment_ledger WHERE order_id = :oid
+                """
+            ),
+            {"oid": order_id},
+        ).mappings().first()
+        db.rollback()
+    except SQLAlchemyError as exc:
+        return _db_failed(db, exc, "ledger_read")
     if row is None:
         _log.info("toss webhook order not in ledger order=%s", _tail(order_id))
         return 200, "unknown_order"
@@ -117,69 +151,89 @@ def _payment_status_changed(db: Session, order_id, *, now: datetime) -> tuple[in
     except TossApiError as exc:
         if exc.code == "NOT_FOUND_PAYMENT":
             return 200, "no_payment"
-        _log.warning("toss webhook lookup failed status=%s code=%s", exc.status_code, exc.code)
+        _log.warning("toss webhook lookup failed status=%s code=%s", exc.status_code, log_code(exc.code))
         return 503, "lookup_unavailable"
-    except httpx.TransportError:
-        _log.warning("toss webhook lookup failed transport")
+    except Exception as exc:  # noqa: BLE001 - 전송 오류·JSON 해석 실패 등 조회 중 예외는 모두 불명
+        _log.warning("toss webhook lookup failed type=%s", type(exc).__name__)
         return 503, "lookup_unavailable"
-    if not isinstance(payment, dict):
+    if not isinstance(payment, dict) or str(payment.get("orderId") or "") != order_id:
         return 503, "lookup_unavailable"
-    echoed = payment.get("orderId")
-    if echoed not in (None, "") and str(echoed) != order_id:
-        return 503, "lookup_unavailable"
-    if str(payment.get("status") or "") not in _CANCEL_STATUSES:
+    status = str(payment.get("status") or "")
+    if status in _NO_CHANGE_STATUSES:
         return 200, "no_change"
+    if status not in _CANCEL_STATUSES:
+        return 503, "lookup_unconfirmed"
+    if not _is_amount(payment.get("totalAmount"), row["amount_krw"]):
+        return 503, "lookup_unconfirmed"
 
-    sub_id = row["subscription_id"]
-    lock = None
-    if sub_id is not None:
-        lock = _acquire_billing_lock(_engine_of(db), int(sub_id))
-        if lock is None:
-            return 503, "busy"
+    sub_id = int(row["subscription_id"])
     try:
+        lock = _acquire_billing_lock(_engine_of(db), sub_id)
+    except SQLAlchemyError as exc:
+        return _db_failed(db, exc, "lock")
+    if lock is None:
+        return 503, "busy"
+    failure: SQLAlchemyError | None = None
+    try:
+        # 잠금 순서: 구독 advisory lock → 회원 행. 갱신의 새 승인 직전 판정과 같은 회원 행을 잡는다.
+        db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR UPDATE"), {"uid": int(row["user_id"])})
         payment_ledger.flag_cancel_signal(db, order_id, at=now, basis=BASIS, actor=ACTOR)
-        if sub_id is not None:
-            db.execute(
-                text(
-                    """
-                    UPDATE subscriptions
-                    SET cancel_at_period_end = TRUE, updated_at = now()
-                    WHERE id = :sid AND status IN ('pending', 'active') AND cancel_at_period_end = FALSE
-                    """
-                ),
-                {"sid": int(sub_id)},
-            )
+        db.execute(
+            text(
+                """
+                UPDATE subscriptions
+                SET cancel_at_period_end = TRUE, updated_at = now()
+                WHERE id = :sid AND status IN ('pending', 'active') AND cancel_at_period_end = FALSE
+                """
+            ),
+            {"sid": sub_id},
+        )
         db.commit()
-    except Exception:
-        db.rollback()
-        raise
+    except SQLAlchemyError as exc:
+        failure = exc
+        _rollback_quietly(db, "cancel_signal")
     finally:
-        if lock is not None:
-            _release_billing_lock(lock, int(sub_id))
+        _release_quietly(lock, sub_id)
+    if failure is not None:
+        return _db_failed(db, failure, "cancel_signal", rolled_back=True)
     _log.warning("BILLING_REVIEW cancel_signal order=%s", _tail(order_id))
     return 200, "cancel_signal"
+
+
+def _release_quietly(lock, sub_id: int) -> None:
+    try:
+        _release_billing_lock(lock, sub_id)
+    except Exception as exc:  # noqa: BLE001 - 연결을 닫으면 잠금도 풀린다
+        _log.error("toss webhook lock release failed sub_id=%s type=%s", sub_id, type(exc).__name__)
 
 
 def _billing_deleted(db: Session, billing_key) -> tuple[int, str]:
     if not isinstance(billing_key, str) or not billing_key:
         return 200, "ignored_no_key"
-    ids = db.execute(
-        text(
-            """
-            SELECT id FROM subscriptions
-            WHERE source = 'web_toss' AND toss_billing_key = :bk
-            ORDER BY id
-            """
-        ),
-        {"bk": billing_key},
-    ).scalars().all()
-    db.rollback()
+    try:
+        ids = db.execute(
+            text(
+                """
+                SELECT id FROM subscriptions
+                WHERE source = 'web_toss' AND toss_billing_key = :bk
+                ORDER BY id
+                """
+            ),
+            {"bk": billing_key},
+        ).scalars().all()
+        db.rollback()
+    except SQLAlchemyError as exc:
+        return _db_failed(db, exc, "billing_key_read")
     if not ids:
         return 200, "unknown_key"
     for sub_id in ids:
-        lock = _acquire_billing_lock(_engine_of(db), int(sub_id))
+        try:
+            lock = _acquire_billing_lock(_engine_of(db), int(sub_id))
+        except SQLAlchemyError as exc:
+            return _db_failed(db, exc, "lock")
         if lock is None:
             return 503, "busy"
+        failure: SQLAlchemyError | None = None
         try:
             db.execute(
                 text(
@@ -192,10 +246,12 @@ def _billing_deleted(db: Session, billing_key) -> tuple[int, str]:
                 {"sid": int(sub_id), "bk": billing_key},
             )
             db.commit()
-        except Exception:
-            db.rollback()
-            raise
+        except SQLAlchemyError as exc:
+            failure = exc
+            _rollback_quietly(db, "billing_key_delete")
         finally:
-            _release_billing_lock(lock, int(sub_id))
+            _release_quietly(lock, int(sub_id))
+        if failure is not None:
+            return _db_failed(db, failure, "billing_key_delete", rolled_back=True)
         _log.warning("BILLING_REVIEW billing_key_deleted sub_id=%s", sub_id)
     return 200, "billing_key_deleted"
