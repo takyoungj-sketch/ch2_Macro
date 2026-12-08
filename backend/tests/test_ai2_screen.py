@@ -820,3 +820,63 @@ def test_residual_definition_constant_is_not_a_claim(formula):
 def test_other_hundreds_are_still_checked(answer):
     verification, _ = verify_answer(answer, {"facts": {"primary": {"n": 75}}})
     assert len(verification.unsupported_numbers) == 1
+
+
+def _read(text):
+    return [(claim.value, claim.kind) for claim in claims_in(text)]
+
+
+@pytest.mark.parametrize("dash", ["-", "–", "—", "−", "~"])
+@pytest.mark.parametrize("left,right", [("297,863", "405,659"), ("390,671", "351,761"), ("1,000", "2,000")])
+def test_number_after_attached_dash_is_read_whole_and_positive(dash, left, right):
+    expected = [(float(value.replace(",", "")), "number") for value in (left, right)]
+    assert _read(f"{left}{dash}{right}") == expected
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("25.7%-32.4%", [(25.7, "number"), (32.4, "number")]),
+    ("25.7%–32.4%", [(25.7, "number"), (32.4, "number")]),
+    ("25.7%−32.4%", [(25.7, "number"), (32.4, "number")]),
+    ("405,659만원-476,944만원", [(405659, "price"), (476944, "price")]),
+    ("3억원-5억원", [(30000, "price"), (50000, "price")]),
+    ("100㎡-200㎡", [(100, "area"), (200, "area")]),
+    ("5건-10건", [(5, "count"), (10, "count")]),
+    ("2022-2025", [(2022, "number"), (2025, "number")]),
+    ("2022–2025", [(2022, "number"), (2025, "number")]),
+    ("2022년-2025년", [(2022, "year"), (2025, "year")]),
+    ("2022-2025년", [(2022, "number"), (2025, "year")]),
+    ("1-3위", [(1, "number"), (3, "number")]),
+    ("1위-3위", [(1, "number"), (3, "number")]),
+    ("약405,659", [(405659, "number")]),
+    ("x1,000", [(1000, "number")]),
+    ("약1,234,567.8", [(1234567.8, "number")]),
+    ("No.405,659", []),
+    ("1,2,3", [(1, "number"), (2, "number"), (3, "number")]),
+    ("2023-05", [(2023, "number")]),
+    ("2023-11", [(2023, "number")]),
+    ("12-3번지", [(12, "number")]),
+])
+def test_range_and_letter_adjacent_numbers(text, expected):
+    assert _read(text) == expected
+
+
+@pytest.mark.parametrize("text,value", [
+    ("-18.4%", -18.4), ("값 −18.4%", -18.4), ("(–18.4%)", -18.4), ("계수: -2,390", -2390), ("값은-5입니다", -5),
+    ("x=-3", -3), ("약 −7억 2,898만원", -72898), ("차이(−1,200만원)", -1200), ("증감 -5건", -5), ("-12.5㎡", -12.5),
+])
+def test_dash_not_attached_to_a_quantity_stays_negative(text, value):
+    assert [claim.value for claim in claims_in(text)] == [value]
+
+
+def test_cut_off_digit_group_cannot_pass_as_a_match():
+    context = {"facts": {"primary": {"coefficients": [{"estimate": 304397}, {"estimate": 944}]}}}
+    for answer in ("304,397-476,944", "304,397−476,944", "약476,944"):
+        verification, _ = verify_answer(answer, context)
+        assert verification.unsupported_numbers == ["476,944"]
+
+
+@pytest.mark.parametrize("dash", ["-", "−"])
+def test_computed_values_stay_unsupported_with_other_dashes(dash):
+    answer = f"297,863{dash}405,659, 361,431{dash}419,910. 38,910만원, 3억 8,910만원, 3.9억원, 22,770만원."
+    verification, _ = verify_answer(answer, _V1_PREDICTIONS)
+    assert verification.unsupported_numbers == ["38,910만원", "3억 8,910만원", "3.9억원", "22,770만원"]

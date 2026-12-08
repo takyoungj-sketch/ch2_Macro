@@ -8,6 +8,17 @@ _NUM = r"\d+(?:,\d{3})*(?:\.\d+)?"
 _NEGATIVE = r"(?:-|[−–][ \t]*)"
 SIGNED_NUMBER = rf"{_NEGATIVE}?{_NUM}"
 _MINUS_TRANSLATION = str.maketrans("−–", "--")
+# 숫자(+단위·%)에 바로 붙은 대시는 마이너스가 아니라 범위·빼기 표시다.
+_QUANTITY_ENDS = (
+    r"[\d%㎡]", r"%p", r"m²", r"\d[억만원년건위층개세곳명배점월일호m]",
+    r"억원", r"만원", r"억 원", r"만 원",
+)
+_SIGN = "".join(f"(?<!{end})" for end in _QUANTITY_ENDS) + _NEGATIVE
+# 그 대시 뒤의 숫자. 날짜 조각(2023-05)과 지번(12-3번지)은 읽지 않는다.
+_AFTER_RANGE_DASH = (
+    "(?:" + "|".join(f"(?<={end}[-−–])" for end in _QUANTITY_ENDS) + ")"
+    r"(?!0\d)(?!(?<=20\d\d-)1[0-2](?![\d,]))(?!\d+[ \t]*번지)"
+)
 _MONEY = rf"(?:{_NUM}\s*억(?:\s*(?:{_NUM}\s*만\s*원|원))?|{_NUM}\s*만\s*원)"
 _MONEY_PART = re.compile(rf"({_NUM})\s*(억|만)")
 _MONEY_SHORT = rf"(?:{_NUM}[ \t]*억[ \t]*)?{_NUM}[ \t]*만"
@@ -24,17 +35,18 @@ _SPLIT = re.compile(r"\r?\n|[.!?](?=\s|$)")
 _TOKEN = re.compile(
     rf"(?P<date>(?<![\d-]){_DATE}(?![\d-]))"
     rf"|(?P<row>(?<![\d.])(?:{_ROW_REF}))"
-    rf"|(?<![\d.,])(?P<short_from>{_NEGATIVE}?{_MONEY_SHORT}){_MONEY_RANGE_JOIN}"
-    rf"(?P<short_to>{_NEGATIVE}?{_MONEY})(?P<short_per>{_MONEY_PER_SUFFIX})?"
+    rf"|(?<![\d.,])(?P<short_from>(?:{_SIGN})?{_MONEY_SHORT}){_MONEY_RANGE_JOIN}"
+    rf"(?P<short_to>(?:{_SIGN})?{_MONEY})(?P<short_per>{_MONEY_PER_SUFFIX})?"
     rf"|(?<![\d.,])(?:(?P<per>㎡\s*당|m²\s*당)\s*(?:약\s*)?)?"
-    rf"(?P<money>{_NEGATIVE}?{_MONEY})(?P<per_suffix>{_MONEY_PER_SUFFIX})?"
-    rf"|(?P<assessed>(?<![\d.,]){SIGNED_NUMBER}\s*원\s*/\s*(?:㎡|m²|m2))"
-    rf"|(?P<area>(?<![\d.,]){SIGNED_NUMBER}\s*(?:㎡|m²|m2)(?!\s*당))"
+    rf"(?P<money>(?:{_SIGN})?{_MONEY})(?P<per_suffix>{_MONEY_PER_SUFFIX})?"
+    rf"|(?P<assessed>(?<![\d.,])(?:{_SIGN})?{_NUM}\s*원\s*/\s*(?:㎡|m²|m2))"
+    rf"|(?P<area>(?<![\d.,])(?:{_SIGN})?{_NUM}\s*(?:㎡|m²|m2)(?!\s*당))"
     rf"|(?P<year>(?<![\d.,])20\d{{2}}[ \t]*년)"
-    rf"|(?P<age>(?<![\d.,]){_NEGATIVE}?\d{{1,3}}(?:\.\d+)?\s*년)"
-    rf"|(?P<count>(?<![\d.,]){_NEGATIVE}?\d{{1,5}}\s*건)"
-    # 숫자에 바로 붙은 en dash는 범위 구분자다. 뒤 숫자를 처음부터 읽는다.
-    rf"|(?P<number>(?:(?<![\d.]){_NEGATIVE}|(?<![\w.−–-])|(?<=\d–)){_NUM}%?)"
+    rf"|(?P<age>(?<![\d.,])(?:{_SIGN})?\d{{1,3}}(?:\.\d+)?\s*년)"
+    rf"|(?P<count>(?<![\d.,])(?:{_SIGN})?\d{{1,5}}\s*건)"
+    # 쉼표 숫자는 천 단위 쉼표 뒤에서 읽기 시작하지 않고, 글자 뒤에서도 처음부터 읽는다.
+    rf"|(?P<number>(?:(?<![\d.]){_SIGN}|(?<![\w.−–-])(?!(?<=\d,)\d{{3}}(?!\d))|{_AFTER_RANGE_DASH}"
+    rf"|(?<![\d.,−–-])(?=\d{{1,3}}(?:,\d{{3}})+(?!\d))){_NUM}%?)"
 )
 _DECREASE_WORD = r"(?:감소|하락)"
 _DECREASE_AFTER = re.compile(rf"[ \t*]*(?:(?:가량|정도)[ \t]*)?(?:{_DECREASE_WORD}|낮)")
