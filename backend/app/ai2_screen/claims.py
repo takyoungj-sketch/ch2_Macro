@@ -8,11 +8,13 @@ _NUM = r"\d+(?:,\d{3})*(?:\.\d+)?"
 _NEGATIVE = r"(?:-|[−–][ \t]*)"
 SIGNED_NUMBER = rf"{_NEGATIVE}?{_NUM}"
 _MINUS_TRANSLATION = str.maketrans("−–", "--")
-# 숫자(+단위·%)에 바로 붙은 대시는 마이너스가 아니라 범위·빼기 표시다.
-_QUANTITY_ENDS = (
-    r"[\d%㎡]", r"%p", r"m²", r"\d[억만원년건위층개세곳명배점월일호m]",
-    r"억원", r"만원", r"억 원", r"만 원",
-)
+# 숫자(+숫자에 직접 붙은 단위·%)에 바로 붙은 대시는 마이너스가 아니라 범위·빼기 표시다.
+# 앞에 숫자가 없는 단위 글자("단위는 만원-…") 뒤의 대시는 마이너스로 둔다.
+_QUANTITY_ENDS = (r"\d", *(rf"\d{unit}" for unit in (
+    "%", "%p", "㎡", "m²", "m", "[억만원년건위층개세곳명배점월일호]",
+    "억원", "만원", "억 원", "만 원", "천원", "천만원", "백만원",
+    "원/㎡", "만원/㎡", "만 원/㎡", "원/m²", "만원/m²",
+)))
 _SIGN = "".join(f"(?<!{end})" for end in _QUANTITY_ENDS) + _NEGATIVE
 # 그 대시 뒤의 숫자. 날짜 조각(2023-05)과 지번(12-3번지)은 읽지 않는다.
 _AFTER_RANGE_DASH = (
@@ -48,9 +50,6 @@ _TOKEN = re.compile(
     rf"|(?P<number>(?:(?<![\d.]){_SIGN}|(?<![\w.−–-])(?!(?<=\d,)\d{{3}}(?!\d))|{_AFTER_RANGE_DASH}"
     rf"|(?<![\d.,−–-])(?=\d{{1,3}}(?:,\d{{3}})+(?!\d))){_NUM}%?)"
 )
-_DECREASE_WORD = r"(?:감소|하락)"
-_DECREASE_AFTER = re.compile(rf"[ \t*]*(?:(?:가량|정도)[ \t]*)?(?:{_DECREASE_WORD}|낮)")
-_DECREASE_BEFORE = re.compile(rf"{_DECREASE_WORD}(?:(?:폭|율)[은는이가]?)?[ \t*:]*(?:약[ \t]*)?$")
 _MONEY_LABEL = re.compile(r"(개별공시지가|공시지가|연면적|대지면적|대지|연면적 기준|대지면적 기준)\s*[:=]?\s*(?:약\s*)?$")
 _FIELDS = {
     "price": ("price",),
@@ -81,15 +80,13 @@ class Claim:
     value: float | None = None
     step: float = 1
     fields: tuple[str, ...] = ()
-    decrease: bool = False  # 부호 없는 %에 감소 방향 말이 붙은 경우
 
     def matches(self, candidate: object) -> bool:
-        if not isinstance(candidate, (int, float)) or isinstance(candidate, bool):
-            return False
-        value = -self.value if self.decrease and candidate < 0 else self.value
         return (
-            not (value < 0 < candidate or candidate < 0 < value)
-            and abs(candidate - value) <= self.step / 2 + 1e-10
+            isinstance(candidate, (int, float))
+            and not isinstance(candidate, bool)
+            and not (self.value < 0 < candidate or candidate < 0 < self.value)
+            and abs(candidate - self.value) <= self.step / 2 + 1e-10
         )
 
 
@@ -147,12 +144,7 @@ def claims_in(text: str, offset: int = 0) -> list[Claim]:
                 fields = (fields[int(land)],)
         if kind == "unit_price" and label in ("개별공시지가", "공시지가"):
             kind, value, step, fields = "assessed", value * 10_000, step * 10_000, _FIELDS["assessed"]
-        decrease = (
-            kind == "number" and raw.endswith("%") and raw[0].isdigit()
-            and bool(_DECREASE_AFTER.match(text, match.end()) or _DECREASE_BEFORE.search(text[:start]))
-        )
-        claims.append(Claim(start + offset, match.end() + offset, text[start:match.end()], kind, value, step, fields,
-                            decrease))
+        claims.append(Claim(start + offset, match.end() + offset, text[start:match.end()], kind, value, step, fields))
     for index, (left, right) in enumerate(zip(claims, claims[1:])):
         connector = text[left.end - offset:right.start - offset]
         if left.kind == "number" and _RANGE_JOIN.fullmatch(connector):
