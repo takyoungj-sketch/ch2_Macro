@@ -8,7 +8,7 @@ import logging
 import time
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -17,6 +17,7 @@ from app.config import settings
 from app.platform.db import get_platform_db
 from app.platform.deps import CurrentUser, get_optional_user, require_user
 from app.platform.access import resolve_access
+from app.platform import toss_webhook as webhook
 from app.platform.entitlements import activate_subscription, create_subscription, list_entitlements, apply_staff_entitlements
 from app.platform.toss_client import TossApiError, confirm_payment, toss_configured
 from app.platform.web_subscription import (
@@ -71,15 +72,6 @@ class PlayVerifyRequest(BaseModel):
     purchase_token: str = Field(min_length=10)
     product_id: str = Field(min_length=3)
     package_name: str = Field(default="com.ch2data.fieldnote")
-
-
-class TossWebhookPayload(BaseModel):
-    eventType: str | None = None
-    data: dict | None = None
-    orderId: str | None = None
-    product: str | None = None
-    user_id: int | None = None
-    amount: int | None = None
 
 
 class TossPrepareRequest(BaseModel):
@@ -204,7 +196,13 @@ def subscription_cancel(
     user: CurrentUser = Depends(require_user),
     db: Session = Depends(get_platform_db),
 ):
-    ok = set_cancel_at_period_end(db, user.id, body.cancel_at_period_end)
+    try:
+        ok = set_cancel_at_period_end(db, user.id, body.cancel_at_period_end)
+    except ValueError as exc:
+        code = str(exc)
+        if code in {"review_pending", "billing_key_missing"}:
+            raise HTTPException(409, code) from exc
+        raise
     if not ok:
         raise HTTPException(404, "active_subscription_not_found")
     return {"ok": True, "cancel_at_period_end": bool(body.cancel_at_period_end)}
@@ -227,10 +225,16 @@ def toss_billing_prepare(
         raise HTTPException(503, "토스 결제 키가 아직 설정되지 않았습니다.")
     if has_blocking_subscription(db, user.id):
         raise HTTPException(409, "already_subscribed")
+    # 확인 필요 잠금이면 준비 행도 고객키도 만들지 않는다(판정은 create_billing_pending 안, 회원 행 잠금).
+    try:
+        _, pending_id = create_billing_pending(
+            db, user_id=user.id, plan_id=plan["id"], product=plan["product"]
+        )
+    except ValueError as exc:
+        if str(exc) == "payment_in_progress":
+            raise HTTPException(409, "payment_in_progress") from exc
+        raise
     customer_key = ensure_toss_customer_key(db, user.id)
-    _, pending_id = create_billing_pending(
-        db, user_id=user.id, plan_id=plan["id"], product=plan["product"]
-    )
     return {
         "clientKey": settings.toss_client_key,
         "customerKey": customer_key,
@@ -285,7 +289,7 @@ def toss_billing_activate(
             raise HTTPException(404, code) from exc
         if code == "forbidden":
             raise HTTPException(403, code) from exc
-        if code == "already_subscribed":
+        if code in {"already_subscribed", "payment_in_progress"}:
             raise HTTPException(409, code) from exc
         if code == "policy_start_missing":
             raise HTTPException(503, code) from exc
@@ -374,27 +378,39 @@ def toss_confirm(
     return {"ok": True, "subscription_id": sub_id, "entitlements": ent}
 
 
+async def _raw_body(request: Request) -> bytes:
+    return await request.body()
+
+
 @router.post("/toss/webhook")
 def toss_webhook(
     request: Request,
-    body: TossWebhookPayload,
+    raw_body: bytes = Depends(_raw_body),
     db: Session = Depends(get_platform_db),
-    x_webhook_secret: str | None = Header(default=None, alias="X-Toss-Webhook-Secret"),
 ):
-    """토스 웹훅. 시크릿이 없거나 불일치하면 권한을 부여하지 않는다."""
-    expected = (settings.toss_webhook_secret or "").strip()
-    if not expected:
+    """토스 웹훅. 이용권을 주지 않는다. 판정은 toss_webhook.py. 일시정지 중에도 처리한다."""
+    secret = (settings.toss_webhook_secret or "").strip()
+    if not secret:
         raise HTTPException(503, "toss_webhook_not_configured")
-    sent = (x_webhook_secret or request.headers.get("tosspayments-webhook-signature") or "").strip()
-    if sent != expected:
-        raise HTTPException(401, "invalid_webhook_secret")
-    order_id = body.orderId or (body.data or {}).get("orderId")
-    if not order_id:
-        raise HTTPException(400, "orderId required")
-    sub_id = activate_subscription(db, external_id=str(order_id), source="web_toss")
-    if not sub_id:
-        raise HTTPException(404, "order_not_found")
-    return {"ok": True, "subscription_id": sub_id}
+    now = datetime.now(timezone.utc)
+    if not webhook.signature_ok(
+        raw_body,
+        request.headers.get(webhook.SIGNATURE_HEADER),
+        request.headers.get(webhook.TRANSMISSION_TIME_HEADER),
+        secret,
+        now=now,
+    ):
+        raise HTTPException(401, "invalid_webhook_signature")
+    try:
+        payload = json.loads(raw_body)
+    except ValueError as exc:
+        raise HTTPException(400, "invalid_payload") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "invalid_payload")
+    status, result = webhook.process_event(db, payload, now=now)
+    if status != 200:
+        raise HTTPException(status, result)
+    return {"ok": True, "result": result}
 
 
 @router.get("/plans")

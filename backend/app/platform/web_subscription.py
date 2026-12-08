@@ -167,6 +167,33 @@ def create_billing_pending(
     plan_id: str,
     product: str,
 ) -> tuple[int, str]:
+    """준비 행. 1시간 안에 만든 빌링키 없는 같은 상품 준비 행이 있으면 그 행을 돌려준다.
+
+    회원 행을 잠그고 판정해 동시 요청에도 행이 하나만 생긴다. 확인 필요 잠금이면
+    아무것도 만들지 않고 ValueError("payment_in_progress"). 이미 있는 중복 행은 정리하지 않는다.
+    """
+    db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR UPDATE"), {"uid": user_id})
+    if payment_ledger.has_open_review(db, user_id):
+        db.rollback()
+        raise ValueError("payment_in_progress")
+    reusable = db.execute(
+        text(
+            """
+            SELECT id, external_id FROM subscriptions
+            WHERE user_id = :uid AND source = 'web_toss' AND status = 'pending'
+              AND plan_id = :plan
+              AND (toss_billing_key IS NULL OR toss_billing_key = '')
+              AND external_id IS NOT NULL
+              AND created_at >= now() - INTERVAL '1 hour'
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+            """
+        ),
+        {"uid": user_id, "plan": plan_id},
+    ).mappings().first()
+    if reusable:
+        db.commit()
+        return int(reusable["id"]), str(reusable["external_id"])
     external_id = f"ch2-bill-prep-{user_id}-{int(time.time())}-{secrets.token_hex(4)}"
     row = db.execute(
         text(
@@ -221,6 +248,11 @@ def activate_with_billing_key(
     trial_end = trial_end_for(row["created_at"])
     if trial_end is None:
         raise ValueError("policy_start_missing")
+    # 빌링키 발급 호출 전에 막는다. 회원 행 잠금 안에서 한 번 더 본다.
+    locked = payment_ledger.has_open_review(db, user_id)
+    db.rollback()
+    if locked:
+        raise ValueError("payment_in_progress")
 
     issued = issue_billing_key(auth_key, customer_key)
     billing_key = str(issued.get("billingKey") or "")
@@ -255,6 +287,10 @@ def activate_with_billing_key(
         db.rollback()
         discard_issued_key()
         raise ValueError("already_subscribed")
+    if payment_ledger.has_open_review(db, user_id):
+        db.rollback()
+        discard_issued_key()
+        raise ValueError("payment_in_progress")
     saved = db.execute(
         text(
             """
@@ -298,11 +334,15 @@ def get_web_subscription(db: Session, user_id: int) -> dict | None:
 
 
 def set_cancel_at_period_end(db: Session, user_id: int, cancel: bool) -> bool:
-    """R2·R3의 해지 예약. 행 잠금이나 토스 호출을 기다리지 않는다."""
+    """R2·R3의 해지 예약. 행 잠금이나 토스 호출을 기다리지 않는다.
+
+    해지 신청(True)은 항상 된다. 해지 예약 취소(False)는 빌링키가 비었으면
+    ValueError("billing_key_missing"), 확인 필요 잠금이면 ValueError("review_pending").
+    """
     row = db.execute(
         text(
             """
-            SELECT id FROM subscriptions
+            SELECT id, toss_billing_key FROM subscriptions
             WHERE user_id = :uid AND source = 'web_toss' AND status IN ('pending', 'active')
               AND (
                 status = 'active'
@@ -317,6 +357,13 @@ def set_cancel_at_period_end(db: Session, user_id: int, cancel: bool) -> bool:
     if not row:
         db.rollback()
         return False
+    if not cancel:
+        if not str(row[1] or ""):
+            db.rollback()
+            raise ValueError("billing_key_missing")
+        if payment_ledger.has_open_review(db, user_id):
+            db.rollback()
+            raise ValueError("review_pending")
     db.execute(
         text(
             """
@@ -332,7 +379,12 @@ def set_cancel_at_period_end(db: Session, user_id: int, cancel: bool) -> bool:
 
 
 def renew_due_subscriptions(db: Session, *, now: datetime | None = None) -> int:
-    """next_billing_at이 지난 R2/R3를 조회 먼저로 처리한다. 반영 건수를 반환한다."""
+    """next_billing_at이 지난 R2/R3를 조회 먼저로 처리한다. 반영 건수를 반환한다.
+
+    구독 하나에서 예외가 나도 다음 구독을 처리한다. 하나라도 예외가 있었으면 모두 처리한 뒤
+    첫 예외를 다시 올린다(기존 호출부의 동작). 그 예외에는 renewal_granted(반영 건수)와
+    renewal_errors(오류 건수)를 붙인다.
+    """
     now = aware(now or datetime.now(timezone.utc))
     ids = db.execute(
         text(
@@ -349,9 +401,23 @@ def renew_due_subscriptions(db: Session, *, now: datetime | None = None) -> int:
     ).scalars().all()
     db.rollback()
     granted = 0
+    failures: list[Exception] = []
     for sub_id in ids:
-        if _process_due(db, int(sub_id), now) == "approved":
-            granted += 1
+        try:
+            if _process_due(db, int(sub_id), now) == "approved":
+                granted += 1
+        except Exception as exc:  # noqa: BLE001 - one subscription must not stop the others
+            failures.append(exc)
+            _log.error("renew error sub_id=%s type=%s", sub_id, type(exc).__name__)
+            try:
+                db.rollback()
+            except Exception as rollback_exc:  # noqa: BLE001
+                _log.error("renew rollback failed sub_id=%s type=%s", sub_id, type(rollback_exc).__name__)
+    if failures:
+        first = failures[0]
+        first.renewal_granted = granted  # type: ignore[attr-defined]
+        first.renewal_errors = len(failures)  # type: ignore[attr-defined]
+        raise first
     return granted
 
 
@@ -379,11 +445,27 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
             return "skipped"
         due = aware(row["next_billing_at"])
         order_id = order_id_for(sub_id, due, row["created_at"])
+        ledger_status = payment_ledger.status_of(db, order_id)
+        db.rollback()
         kind, payment = _lookup(order_id)
+        if ledger_status == "void":
+            # 종결한 주문으로는 승인 호출도 반영도 하지 않는다. 승인이 보이면 표시만 남긴다.
+            if kind == "approved":
+                payment_ledger.flag_approval_after_void(db, order_id, at=now, basis="lookup")
+                db.commit()
+            _log.warning("BILLING_REVIEW void_order sub_id=%s order=%s", sub_id, order_id[-6:])
+            return "blocked"
         cancel = bool(row["cancel_at_period_end"])
         if kind == "absent" and cancel:
             _mark_expired(db, row, order_id, now)
             return "expired"
+        if kind == "absent":
+            # 새 승인 호출 직전. 확인이 남은 회원에게는 새로 청구하지 않는다.
+            locked = payment_ledger.has_open_review(db, int(row["user_id"]), current_order_id=order_id)
+            db.rollback()
+            if locked:
+                _log.warning("BILLING_REVIEW blocked sub_id=%s order=%s", sub_id, order_id[-6:])
+                return "blocked"
         # 원장 행은 이미 일어난 결제(승인·실패)를 확인했거나 승인 호출 직전일 때만 만든다.
         # 원장은 승인 호출보다 먼저 커밋한다. 조회가 불명이면 있는 행만 갱신한다.
         if kind != "unknown":

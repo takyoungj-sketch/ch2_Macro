@@ -21,6 +21,10 @@ _ALLOWED_FROM = {
     "void": ("attempted", "unknown"),
 }
 
+# 반영 복구가 지우지 않는 확인 사유. 새 확인 사유를 만들면 여기에 더한다.
+_STICKY_REVIEW_REASONS = ("cancel_signal", "approved_after_void")
+_STICKY_SQL = ", ".join(f"'{reason}'" for reason in _STICKY_REVIEW_REASONS)
+
 
 def record_attempt(
     db: Session,
@@ -202,14 +206,24 @@ def _recover_grant(
     period_start: datetime,
     period_end: datetime,
 ) -> None:
-    """approved + 이용기간 없음 → 이용기간 있음. 이용기간이 있는 행은 바꾸지 않는다."""
+    """approved + 이용기간 없음 → 이용기간 있음. 이용기간이 있는 행은 바꾸지 않는다.
+
+    확인 필요 표시는 반영 실패(grant_failed_*) 때문에만 켜져 있을 때 끈다.
+    이력에 다른 확인 사유(_STICKY_REVIEW_REASONS)가 있으면 이용기간만 채우고 표시는 둔다.
+    """
     db.execute(
         text(
-            """
+            f"""
             UPDATE payment_ledger
             SET period_start = :period_start,
                 period_end = :period_end,
-                review_needed = FALSE,
+                review_needed = CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(history) AS item
+                        WHERE item->>'reason' IN ({_STICKY_SQL})
+                    ) THEN review_needed
+                    ELSE FALSE
+                END,
                 history = history || jsonb_build_array(jsonb_build_object(
                     'at', CAST(:at_text AS text), 'from', status, 'to', status,
                     'reason', 'grant_recovered', 'basis', CAST(:basis AS text),
@@ -224,6 +238,80 @@ def _recover_grant(
             "at_text": _stamp(at), "basis": basis, "actor": actor,
         },
     )
+
+
+def has_open_review(db: Session, user_id: int, *, current_order_id: str | None = None) -> bool:
+    """확인 필요 잠금(설계 §3.2). 잠금이면 그 회원에게 새로 청구하지 않는다.
+
+    review_needed 행이나 attempted·unknown 행이 하나라도 있으면 잠금이다. void·declined·정상
+    approved는 세지 않는다. current_order_id의 attempted·unknown은 세지 않지만 그 행의
+    review_needed는 센다. 회원 행을 기준으로 읽는다(회원이 없으면 청구할 대상도 없다).
+    """
+    row = db.execute(
+        text(
+            """
+            SELECT u.id FROM users u
+            WHERE u.id = :uid AND EXISTS (
+                SELECT 1 FROM payment_ledger l
+                WHERE l.user_id = u.id
+                  AND (
+                    l.review_needed
+                    OR (
+                      l.status IN ('attempted', 'unknown')
+                      AND l.order_id IS DISTINCT FROM CAST(:current AS text)
+                    )
+                  )
+            )
+            """
+        ),
+        {"uid": int(user_id), "current": current_order_id},
+    ).first()
+    return row is not None
+
+
+def status_of(db: Session, order_id: str) -> str | None:
+    value = db.execute(
+        text("SELECT status FROM payment_ledger WHERE order_id = :oid"), {"oid": order_id}
+    ).first()
+    return str(value[0]) if value else None
+
+
+def flag_cancel_signal(db: Session, order_id: str, *, at: datetime, basis: str, actor: str) -> bool:
+    """토스 조회로 취소가 확인된 주문. 상태는 그대로 두고 확인 필요를 켠다. 이력은 한 번만."""
+    result = db.execute(
+        text(
+            """
+            UPDATE payment_ledger
+            SET review_needed = TRUE,
+                history = CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(history) AS item
+                        WHERE item->>'reason' = 'cancel_signal'
+                    ) THEN history
+                    ELSE history || jsonb_build_array(jsonb_build_object(
+                        'at', CAST(:at_text AS text), 'from', status, 'to', status,
+                        'reason', 'cancel_signal', 'basis', CAST(:basis AS text),
+                        'actor', CAST(:actor AS text)
+                    ))
+                END,
+                updated_at = now()
+            WHERE order_id = :oid
+              AND NOT (
+                review_needed AND EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(history) AS item
+                    WHERE item->>'reason' = 'cancel_signal'
+                )
+              )
+            """
+        ),
+        {"oid": order_id, "at_text": _stamp(at), "basis": basis, "actor": actor},
+    )
+    return result.rowcount == 1
+
+
+def flag_approval_after_void(db: Session, order_id: str, *, at: datetime, basis: str, actor: str = "system") -> None:
+    """void 주문의 승인 확인. 상태·이용기간은 바꾸지 않는다."""
+    _flag_approval_after_void(db, order_id, at=at, basis=basis, actor=actor)
 
 
 def _flag_approval_after_void(db: Session, order_id: str, *, at: datetime, basis: str, actor: str) -> None:
