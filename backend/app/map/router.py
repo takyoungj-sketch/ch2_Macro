@@ -14,6 +14,7 @@ from app.map.neighbors import (
     mixed_neighbor_selection,
     neighbor_edge_count,
     normalize_neighbor_level,
+    ri_only_neighbor_selection,
     selection_graph_usable,
     union_neighbor_codes,
 )
@@ -156,6 +157,8 @@ def map_neighbors(
     canon = [c for c in canon if c]
     if mix is True and lv == "beopjungri":
         by_code, union, graph_ready = mixed_neighbor_selection(db, canon)
+    elif lv == "beopjungri":
+        by_code, union, graph_ready = ri_only_neighbor_selection(db, canon)
     else:
         by_code = fetch_neighbor_codes(db, level=lv, codes=canon)
         union = union_neighbor_codes(db, level=lv, codes=canon)

@@ -233,6 +233,48 @@ def test_without_mix_keeps_old_rule_and_bytes(vworld):
     assert plain.json()["graph_ready"] is False
 
 
+@pytest.mark.parametrize("mix", [None, "0"])
+def test_without_mix_drops_every_non_ri_neighbor(vworld, mix):
+    unknown = "4311399900"
+    client, _ = _client([(RI, OTHER_RI), (RI, DONG), (RI, MYEON), (RI, unknown)])
+    data = _neighbors(client, [RI], mix=mix)
+    assert data["neighbors_by_code"] == {RI: [OTHER_RI]}
+    assert data["neighbor_codes"] == [OTHER_RI]
+    assert data["graph_ready"] is True
+    assert _neighbors(client, [RI])["neighbor_codes"] == sorted([OTHER_RI, DONG, MYEON, unknown])
+
+
+def test_without_mix_ready_is_decided_from_ri_neighbors_only(vworld):
+    # 같은 시군구 이웃이 동뿐이면, 빼고 남은 타 시군구 리로는 ready 가 아니다.
+    client, _ = _client([(RI, DONG), (RI, "4413131021")])
+    data = _neighbors(client, [RI], mix=None)
+    assert data["neighbor_codes"] == ["4413131021"]
+    assert data["graph_ready"] is False
+    assert _neighbors(client, [RI])["graph_ready"] is True
+
+
+def test_without_mix_dong_only_neighbors_leave_an_empty_not_ready_answer(vworld):
+    client, _ = _client([(RI, DONG)])
+    data = _neighbors(client, [RI], mix=None)
+    assert data["neighbors_by_code"] == {RI: []}
+    assert data["neighbor_codes"] == []
+    assert data["graph_ready"] is False
+
+
+def test_without_mix_union_excludes_selected_and_dong(vworld):
+    client, _ = _client([(RI, OTHER_RI), (RI, DONG), (OTHER_RI, "4311331032"), (OTHER_RI, OTHER_DONG)])
+    data = _neighbors(client, [RI, OTHER_RI], mix=None)
+    assert data["neighbor_codes"] == ["4311331032"]
+    assert data["neighbors_by_code"] == {RI: [OTHER_RI], OTHER_RI: ["4311331032", RI]}
+
+
+def test_without_mix_db_failure_stays_an_empty_answer(vworld):
+    client, _ = _client(table=False)
+    data = _neighbors(client, [RI], mix=None)
+    assert data["neighbor_codes"] == []
+    assert data["graph_ready"] is False
+
+
 def test_mix_is_ignored_for_eupmyeondong_neighbors(vworld):
     client, _ = _client([("43113122", "43113123")], level="eupmyeondong")
     plain = _neighbors(client, ["43113122"], mix=None, level="eupmyeondong")

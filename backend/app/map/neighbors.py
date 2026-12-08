@@ -101,6 +101,28 @@ def selection_graph_usable(by_code: dict[str, list[str]]) -> bool:
     return True
 
 
+def ri_only_neighbor_selection(
+    db: Session,
+    codes: Iterable[str],
+) -> tuple[dict[str, list[str]], list[str], bool]:
+    """
+    `mix` 없는 beopjungri 이웃. (by_code, 이웃 합집합, graph_ready)
+
+    그래프가 리+법정동 혼합이어도 이 경로를 쓰는 허브는 리만 받는다.
+    selectability 가 `ri` 로 판정한 이웃만 남긴 뒤 기존 규칙을 그대로 적용한다.
+    """
+    selected = list(codes)
+    by_code = fetch_neighbor_codes(db, level="beopjungri", codes=selected)
+    found = sorted({nb for nbs in by_code.values() for nb in nbs})
+    features = [{"properties": {"ch2_code": c}} for c in found]
+    if features:
+        annotate_beopjungri_features(db, {"features": features})
+    ri = {f["properties"]["ch2_code"] for f in features if f["properties"]["ch2_kind"] == "ri"}
+    by_code = {code: [nb for nb in nbs if nb in ri] for code, nbs in by_code.items()}
+    union = sorted({nb for nbs in by_code.values() for nb in nbs} - set(selected))
+    return by_code, union, selection_graph_usable(by_code)
+
+
 def mixed_neighbor_selection(
     db: Session,
     codes: Iterable[str],
