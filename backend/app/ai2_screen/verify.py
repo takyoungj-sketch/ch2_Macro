@@ -20,6 +20,11 @@ _MATH_BLOCK = re.compile(r"\\\[.*?\\\]|\\\(.*?\\\)|\$\$.*?\$\$|(?<![\\$])\$(?![$
 _UNARY_PREFIX = re.compile(r"(?:[=(+]|\\[\[(]|\$\$?)[ \t&{}]*$")
 _COEFFICIENT_TAIL = re.compile(rf"{SIGNED_NUMBER}[ \t]*(?:[×*(]|\\(?:cdot|times|,)|[ID](?:\(|_))")
 _BINARY_PREFIX = re.compile(r"(?:\d(?:[ \t]*(?:억|만원|원|㎡|%))?|[)\]])[ \t]*$")
+# 잔차 정의식 "(실제 − 예측) ÷ 실제 × 100"의 백분율 상수. 등호 뒤 값은 건드리지 않는다.
+_RESIDUAL_PERCENT = re.compile(
+    r"(실제[^\n=]{0,20}?[-−–][^\n=]{0,12}?예측[^\n=]{0,30}?(?:×|\*|\\times|\\cdot)[ \t]*)"
+    r"100(?![\d.]|,\d|[ \t]*(?:%|㎡|m²|만|억|원|건))"
+)
 
 
 def _unary_minus(answer: str, start: int, end: int, math_blocks: list[re.Match]) -> bool:
@@ -137,6 +142,7 @@ def verify_answer(
         offsets.append(offsets[-1] + (2 if ord(character) > 0xffff else 1))
 
     normalized, source = _normalize_math_numbers(answer)
+    normalized = _RESIDUAL_PERCENT.sub(lambda match: match[1] + "   ", normalized)
     normalized = _without_category_labels(normalized, facts.get("regression_category_labels"))
     for upper in facts.get("screen_upper_refits") or []:
         normalized = _without_category_labels(normalized, upper.get("category_labels"))
