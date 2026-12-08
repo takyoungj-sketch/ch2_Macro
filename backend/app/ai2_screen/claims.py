@@ -33,8 +33,12 @@ _TOKEN = re.compile(
     rf"|(?P<year>(?<![\d.,])20\d{{2}}[ \t]*년)"
     rf"|(?P<age>(?<![\d.,]){_NEGATIVE}?\d{{1,3}}(?:\.\d+)?\s*년)"
     rf"|(?P<count>(?<![\d.,]){_NEGATIVE}?\d{{1,5}}\s*건)"
-    rf"|(?P<number>(?:(?<![\d.]){_NEGATIVE}|(?<![\w.−–-])){_NUM}%?)"
+    # 숫자에 바로 붙은 en dash는 범위 구분자다. 뒤 숫자를 처음부터 읽는다.
+    rf"|(?P<number>(?:(?<![\d.]){_NEGATIVE}|(?<![\w.−–-])|(?<=\d–)){_NUM}%?)"
 )
+_DECREASE_WORD = r"(?:감소|하락)"
+_DECREASE_AFTER = re.compile(rf"[ \t*]*(?:(?:가량|정도)[ \t]*)?(?:{_DECREASE_WORD}|낮)")
+_DECREASE_BEFORE = re.compile(rf"{_DECREASE_WORD}(?:(?:폭|율)[은는이가]?)?[ \t*:]*(?:약[ \t]*)?$")
 _MONEY_LABEL = re.compile(r"(개별공시지가|공시지가|연면적|대지면적|대지|연면적 기준|대지면적 기준)\s*[:=]?\s*(?:약\s*)?$")
 _FIELDS = {
     "price": ("price",),
@@ -65,13 +69,15 @@ class Claim:
     value: float | None = None
     step: float = 1
     fields: tuple[str, ...] = ()
+    decrease: bool = False  # 부호 없는 %에 감소 방향 말이 붙은 경우
 
     def matches(self, candidate: object) -> bool:
+        if not isinstance(candidate, (int, float)) or isinstance(candidate, bool):
+            return False
+        value = -self.value if self.decrease and candidate < 0 else self.value
         return (
-            isinstance(candidate, (int, float))
-            and not isinstance(candidate, bool)
-            and not (self.value < 0 < candidate or candidate < 0 < self.value)
-            and abs(candidate - self.value) <= self.step / 2 + 1e-10
+            not (value < 0 < candidate or candidate < 0 < value)
+            and abs(candidate - value) <= self.step / 2 + 1e-10
         )
 
 
@@ -129,7 +135,12 @@ def claims_in(text: str, offset: int = 0) -> list[Claim]:
                 fields = (fields[int(land)],)
         if kind == "unit_price" and label in ("개별공시지가", "공시지가"):
             kind, value, step, fields = "assessed", value * 10_000, step * 10_000, _FIELDS["assessed"]
-        claims.append(Claim(start + offset, match.end() + offset, text[start:match.end()], kind, value, step, fields))
+        decrease = (
+            kind == "number" and raw.endswith("%") and raw[0].isdigit()
+            and bool(_DECREASE_AFTER.match(text, match.end()) or _DECREASE_BEFORE.search(text[:start]))
+        )
+        claims.append(Claim(start + offset, match.end() + offset, text[start:match.end()], kind, value, step, fields,
+                            decrease))
     for index, (left, right) in enumerate(zip(claims, claims[1:])):
         connector = text[left.end - offset:right.start - offset]
         if left.kind == "number" and _RANGE_JOIN.fullmatch(connector):

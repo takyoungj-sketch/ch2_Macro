@@ -737,3 +737,86 @@ def test_twin_comparison_basis_and_basic_regression_relation_survive_projection(
     assert twins["basic_regression_validation"] == facts["screen_local_explore"]["basic_regression_validation"] == safe_relation
     verification, _ = verify_answer("공통 확인 평가 거래 8건, 확인 CV 22.75%, 888888.", context)
     assert verification.unsupported_numbers == ["888888"]
+
+
+def _v1_entry(signature, y_hat, ci_lower, ci_upper, pi_lower, pi_upper):
+    return {"model_signature": signature, "verified_model_signature": signature, "y_hat": y_hat,
+            "ci_lower": ci_lower, "ci_upper": ci_upper, "pi_lower": pi_lower, "pi_upper": pi_upper, "interval_percent": 80}
+
+
+_V1_PREDICTIONS = {"facts": {
+    "regression_category_labels": {"도로조건": ["25m이상"]},
+    "screen_upper_refits": [{"scope_label": "강북구", "n": 163,
+                             "coefficients": [{"name": "road_25m이상", "estimate": 22769.208778581604}]}],
+    "screen_predictions": {
+        "basic": _v1_entry("a", 351761, 297863, 405659, 247233, 456289),
+        "upper": _v1_entry("b", 390671, 361431, 419910, 304397, 476944),
+    },
+}}
+
+
+def _marked(answer, verification, kind):
+    raw = answer.encode("utf-16-le")
+    return [raw[s.start * 2:s.end * 2].decode("utf-16-le") for s in verification.number_spans if s.kind == kind]
+
+
+def test_en_dash_range_end_is_read_whole_and_computed_values_stay_unsupported():
+    answer = (
+        "| 구분 | 미아동 읍면동 | 강북구 시군구 |\n|---|---:|---:|\n"
+        "| 80% 신뢰구간 | 297,863–405,659 | 361,431–419,910 |\n"
+        "| 80% 예측구간 | 247,233–456,289 | 304,397–476,944 |\n"
+        "강북구 추정치가 **38,910만원(약 3.9억원) 높습니다**.\n"
+        "| 도로조건: 25m 이상 | 기준 대비 +22,770만원 |"
+    )
+    verification, _ = verify_answer(answer, _V1_PREDICTIONS)
+    assert verification.unsupported_numbers == ["38,910만원", "3.9억원", "22,770만원"]
+    matched = _marked(answer, verification, "evidence_match")
+    for value in ("405,659", "456,289", "419,910", "476,944"):
+        assert value in matched
+
+
+def test_en_dash_range_end_is_not_matched_by_its_last_digit_group():
+    verification, _ = verify_answer("304,397–476,944", {"facts": {"primary": {"coefficients": [
+        {"estimate": 304397}, {"estimate": 944},
+    ]}}})
+    assert verification.unsupported_numbers == ["476,944"]
+
+
+@pytest.mark.parametrize("answer", [
+    "18.4% 감소했습니다.", "**18.4%** 하락", "18.4% 낮습니다.", "18.4% 정도 낮은 수준", "감소율은 약 18.4%입니다.",
+])
+def test_percent_with_decrease_word_matches_negative_evidence(answer):
+    verification, _ = verify_answer(answer, {"facts": {"primary": {"coefficients": [{"estimate": -18.4}]}}})
+    assert verification.unsupported_numbers == []
+
+
+@pytest.mark.parametrize("answer", [
+    "18.4% 증가했습니다.", "18.4% 높습니다.", "18.4%입니다.", "18.4%p 낮습니다.",
+    "감소했지만 18.4%입니다.", "18.9% 감소했습니다.",
+])
+def test_percent_without_matching_decrease_word_does_not_match_negative_evidence(answer):
+    verification, _ = verify_answer(answer, {"facts": {"primary": {"coefficients": [{"estimate": -18.4}]}}})
+    assert len(verification.unsupported_numbers) == 1
+
+
+@pytest.mark.parametrize("formula", [
+    "오차% = (실제 − 예측) ÷ 실제 × 100",
+    "(실제 − 예측) / 예측 × 100",
+    r"$\frac{\text{실제}-\text{예측}}{\text{실제}} \times 100$",
+])
+def test_residual_definition_constant_is_not_a_claim(formula):
+    verification, _ = verify_answer(formula, {"facts": {"primary": {"n": 75}}})
+    assert verification.unsupported_numbers == []
+    assert verification.number_spans == []
+
+
+@pytest.mark.parametrize("answer", [
+    "실제와 예측의 차이는 100입니다.",
+    "(실제 − 예측) × 100만원",
+    "(실제 − 예측) ÷ 실제 × 1,000",
+    "(실제 − 예측) ÷ 실제 = 100",
+    "면적 × 100",
+])
+def test_other_hundreds_are_still_checked(answer):
+    verification, _ = verify_answer(answer, {"facts": {"primary": {"n": 75}}})
+    assert len(verification.unsupported_numbers) == 1
