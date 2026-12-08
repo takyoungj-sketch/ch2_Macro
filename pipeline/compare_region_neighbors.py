@@ -238,10 +238,16 @@ def representative_cases(
     return out
 
 
+def _excluded_line(excluded: dict) -> str:
+    items = ", ".join(f"{sig}(대장 코드 {v['catalog_codes']})" for sig, v in sorted(excluded.items()))
+    return f"알려진 폐지 시군구 제외(excluded_known): {items or '없음'}"
+
+
 def to_markdown(report: dict) -> str:
     ri = report["ri_ri"]
     lines = [
         f"비교 범위: {report['scope']}",
+        _excluded_line(report.get("excluded_known") or {}),
         "",
         "| 리–리 (무방향) | 값 |",
         "|---|---:|",
@@ -328,6 +334,7 @@ def main() -> None:
     report["old_source"] = "csv" if args.old_csv else "database"
     report["new_coverage_status"] = coverage["status"]
     report["new_coverage_scope"] = coverage["scope"]
+    report["excluded_known"] = coverage.get("excluded_known", {})
     report["cases"] = representative_cases(
         new_nodes=new_nodes,
         new_rows=new_rows,

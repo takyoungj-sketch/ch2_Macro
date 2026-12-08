@@ -11,7 +11,10 @@
   python pipeline/build_region_neighbors.py --sigungu 43111,43113 --output <폴더>
   python pipeline/build_region_neighbors.py --all --output <폴더> [--max-calls N]
   시군구별 원자료를 <폴더>/raw 에 두고, 다시 실행하면 저장된 시군구는 건너뛴다.
-  coverage.json 이 complete 가 아니면 종료 코드 2 — 그 결과로 DB를 교체하지 않는다.
+  coverage.json status: complete / complete_with_exclusions 는 종료 코드 0(교체 가능),
+  incomplete 는 2 — 그 결과로 DB를 교체하지 않는다.
+  알려진 폐지 시군구(KNOWN_RETIRED_SIGUNGU, --retired-sigungu 코드=사유)는 VWorld 리·동이
+  모두 0건일 때만 excluded_known 이고, 1건이라도 오면 incomplete 다.
 
 필요: VWORLD_API_KEY, DATABASE_URL (backend/.env), shapely
 """
@@ -531,6 +534,11 @@ _FILE_LAYERS = {
 _MAX_RETRIES = 3
 _OVERLAP_MIN_M2 = 1000.0
 _RAW_VERSION = 1
+# 폐지됐지만 대장에 활성 코드가 남은 시군구. 대장이 정리되면 항목을 지운다.
+KNOWN_RETIRED_SIGUNGU = {
+    "41590": "화성 일반구 분리(2026), 대장 정리 대기 — DECISION_화성대장_v3",
+}
+_OK_STATUSES = ("complete", "complete_with_exclusions")
 
 
 class CallLimitReached(Exception):
@@ -671,6 +679,7 @@ def collect_sigungu(
     counter: CallCounter,
     fetch_page=fetch_layer_page,
     sleep=time.sleep,
+    save: bool = True,
 ) -> tuple[dict, bool]:
     """(원자료, 재개 여부). 모자란 수집은 저장하지 않아 다시 실행하면 새로 받는다."""
     raw_path = raw_dir / f"{sig5}.json"
@@ -696,9 +705,39 @@ def collect_sigungu(
             record["errors"].append(f"page_short:{kind}")
         elif expected.get(kind, 0) > 0 and not got["features"]:
             record["errors"].append(f"empty:{kind}")
-    if not record["errors"]:
+    if save and not record["errors"]:
         _write_json(raw_path, record)
     return record, False
+
+
+def _returned_nothing(record: dict) -> bool:
+    """리·동 두 레이어 모두 정상 응답이 0건. total 이 없으면 0건으로 보지 않는다."""
+    return all(
+        got["total"] == 0 and not got["raw_count"] and not got["features"]
+        for got in (record["layers"][kind] for kind in _FILE_LAYERS)
+    )
+
+
+def _has_any_result(record: dict) -> bool:
+    return any(
+        got["total"] or got["raw_count"] or got["features"]
+        for got in (record["layers"][kind] for kind in _FILE_LAYERS)
+    )
+
+
+def _excluded_row(record: dict, expected: dict[str, int], reason: str) -> dict:
+    layers = record["layers"]
+    return {
+        "status": "excluded_known",
+        "reasons": [reason],
+        "catalog_ri": expected["ri"],
+        "catalog_dong": expected["dong"],
+        "catalog_codes": expected["ri"] + expected["dong"],
+        "collected_ri": 0,
+        "collected_dong": 0,
+        "pages": {k: layers[k]["pages"] for k in _FILE_LAYERS},
+        "retries": {k: layers[k]["retries"] for k in _FILE_LAYERS},
+    }
 
 
 def sigungu_nodes(conn, record: dict, catalog: dict[str, str]) -> tuple[dict, dict]:
@@ -899,8 +938,13 @@ def build_to_files(
     sleep_between: float = 0.0,
     fetch_page=fetch_layer_page,
     sleep=time.sleep,
+    retired: dict[str, str] | None = None,
 ) -> dict:
-    """수집 → 노드 → edge → 파일. targets/sido 가 모두 없으면 전국."""
+    """수집 → 노드 → edge → 파일. targets/sido 가 모두 없으면 전국.
+
+    retired 는 KNOWN_RETIRED_SIGUNGU 에 더할 항목.
+    """
+    retired = {**KNOWN_RETIRED_SIGUNGU, **(retired or {})}
     started = datetime.now().astimezone().isoformat(timespec="seconds")
     t0 = time.time()
     raw_dir = out_dir / "raw"
@@ -948,8 +992,16 @@ def build_to_files(
                 counter=counter,
                 fetch_page=fetch_page,
                 sleep=sleep,
+                save=sig5 not in retired,
             )
-            sig_nodes, row = sigungu_nodes(conn, record, catalog)
+            if sig5 in retired and _returned_nothing(record):
+                sig_nodes, row = {}, _excluded_row(record, expected, retired[sig5])
+            else:
+                sig_nodes, row = sigungu_nodes(conn, record, catalog)
+                if sig5 in retired and _has_any_result(record):
+                    # 예외 조건이 깨졌다 — 목록을 다시 봐야 한다
+                    row["status"] = "incomplete"
+                    row["reasons"].append("known_retired_has_data")
         except CallLimitReached as exc:
             _LOG.warning("%s", exc)
             stopped = "call_limit"
@@ -981,8 +1033,16 @@ def build_to_files(
     overlaps = find_overlaps(geometries, edges)
     t_edges = time.time()
 
-    incomplete = sorted(s for s, r in rows.items() if r["status"] != "complete")
-    status = "complete" if rows and not incomplete and not edge_errors else "incomplete"
+    excluded = {
+        s: {"reason": r["reasons"][0], "catalog_codes": r["catalog_codes"]}
+        for s, r in sorted(rows.items())
+        if r["status"] == "excluded_known"
+    }
+    incomplete = sorted(s for s, r in rows.items() if r["status"] not in ("complete", "excluded_known"))
+    if not rows or incomplete or edge_errors:
+        status = "incomplete"
+    else:
+        status = "complete_with_exclusions" if excluded else "complete"
 
     _write_csv(
         out_dir / "nodes.csv",
@@ -998,6 +1058,7 @@ def build_to_files(
             "status": status,
             "scope": scope,
             "incomplete_sigungu": incomplete,
+            "excluded_known": excluded,
             "edge_errors": edge_errors,
             "catalog_only_total": sum(len(r.get("catalog_only", [])) for r in rows.values()),
             "vworld_only_total": sum(len(r.get("vworld_only", [])) for r in rows.values()),
@@ -1009,6 +1070,7 @@ def build_to_files(
             "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "status": "finished",
             "coverage_status": status,
+            "excluded_known": excluded,
             "vworld": {
                 "calls": counter.calls,
                 "by_layer": counter.by_layer,
@@ -1049,6 +1111,13 @@ def run_file_mode(args) -> int:
             raise SystemExit("--sigungu 는 5자리 코드(쉼표로 여러 개)")
     elif args.sido:
         sido = args.sido.strip()[:2]
+    retired = {}
+    for item in args.retired_sigungu or []:
+        code, _, reason = item.partition("=")
+        code, reason = code.strip(), reason.strip()
+        if len(code) != 5 or not code.isdigit() or not reason:
+            raise SystemExit("--retired-sigungu 는 5자리코드=사유")
+        retired[code] = reason
     api_key, domain = _vworld_creds()
     engine = create_engine(_database_url())
     with engine.connect().execution_options(postgresql_readonly=True) as conn:
@@ -1061,8 +1130,9 @@ def run_file_mode(args) -> int:
             domain=domain,
             max_calls=args.max_calls,
             sleep_between=args.sleep,
+            retired=retired,
         )
-    return 0 if run["coverage_status"] == "complete" else 2
+    return 0 if run["coverage_status"] in _OK_STATUSES else 2
 
 
 def main() -> None:
@@ -1097,6 +1167,12 @@ def main() -> None:
         type=int,
         help="--output 전용: VWorld 호출 상한(재시도 포함)",
     )
+    parser.add_argument(
+        "--retired-sigungu",
+        action="append",
+        metavar="코드=사유",
+        help="--output 전용: 알려진 폐지 시군구를 더한다(여러 번 가능)",
+    )
     args = parser.parse_args()
 
     if args.output is not None:
@@ -1105,6 +1181,8 @@ def main() -> None:
         raise SystemExit(run_file_mode(args))
     if args.max_calls is not None:
         parser.error("--max-calls 는 --output 과 함께 쓴다")
+    if args.retired_sigungu:
+        parser.error("--retired-sigungu 는 --output 과 함께 쓴다")
     args.level = args.level or "eupmyeondong"
 
     api_key, domain = _vworld_creds()

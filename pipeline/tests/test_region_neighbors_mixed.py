@@ -193,6 +193,97 @@ def test_empty_result_is_not_success(tmp_path):
     assert not (tmp_path / "raw" / "43111.json").exists()
 
 
+RETIRED = "41590"
+RETIRED_DONG = "4159011700"
+
+
+def _build_retired(tmp_path, fake, *, targets=("36110", RETIRED), **kwargs):
+    return builder.build_to_files(
+        FakeCatalog(ACTIVE | {RETIRED_DONG}),
+        out_dir=tmp_path,
+        targets=list(targets),
+        sido=None,
+        api_key="k",
+        domain="d",
+        fetch_page=fake,
+        sleep=lambda _s: None,
+        **kwargs,
+    )
+
+
+def test_known_retired_with_no_features_is_excluded(tmp_path):
+    assert RETIRED in builder.KNOWN_RETIRED_SIGUNGU
+    run = _build_retired(tmp_path, FakeVWorld())
+    assert run["coverage_status"] == "complete_with_exclusions"
+    coverage = _coverage(tmp_path)
+    expected = {RETIRED: {"reason": builder.KNOWN_RETIRED_SIGUNGU[RETIRED], "catalog_codes": 1}}
+    assert coverage["excluded_known"] == expected and run["excluded_known"] == expected
+    assert coverage["sigungu"][RETIRED]["status"] == "excluded_known"
+    assert coverage["incomplete_sigungu"] == [] and coverage["catalog_only_total"] == 0
+    assert not (tmp_path / "raw" / f"{RETIRED}.json").exists()
+    assert (tmp_path / "raw" / "36110.json").exists()
+    assert "41590(대장 코드 1)" in compare._excluded_line(coverage["excluded_known"])
+
+
+@pytest.mark.parametrize("layer, field", [("LT_C_ADEMD_INFO", "emd_cd"), ("LT_C_ADRI_INFO", "li_cd")])
+def test_known_retired_with_any_feature_is_incomplete(tmp_path, layer, field):
+    layers = _layers()
+    code = RETIRED_DONG[:8] if field == "emd_cd" else "4159025021"
+    layers[(layer, RETIRED)] = [_feature(field, code, "이름", 80)]
+    run = _build_retired(tmp_path, FakeVWorld(layers))
+    assert run["coverage_status"] == "incomplete" and run["excluded_known"] == {}
+    row = _coverage(tmp_path)["sigungu"][RETIRED]
+    assert row["status"] == "incomplete" and "known_retired_has_data" in row["reasons"]
+    assert not (tmp_path / "raw" / f"{RETIRED}.json").exists()
+
+
+def test_known_retired_without_total_is_not_excluded(tmp_path):
+    def no_total(**kwargs):
+        return {**FakeVWorld()(**kwargs), "total": None}
+
+    run = _build_retired(tmp_path, no_total, targets=[RETIRED])
+    assert run["coverage_status"] == "incomplete" and run["excluded_known"] == {}
+
+
+def test_unlisted_empty_stays_incomplete_unless_added(tmp_path):
+    layers = _layers()
+    layers[("LT_C_ADEMD_INFO", "36110")] = []
+    run = _build_retired(tmp_path / "a", FakeVWorld(layers), targets=["36110"])
+    assert run["coverage_status"] == "incomplete" and run["excluded_known"] == {}
+    assert "empty:dong" in _coverage(tmp_path / "a")["sigungu"]["36110"]["reasons"]
+
+    run = _build_retired(tmp_path / "b", FakeVWorld(layers), targets=["36110"], retired={"36110": "시험"})
+    assert run["coverage_status"] == "complete_with_exclusions"
+    assert run["excluded_known"] == {"36110": {"reason": "시험", "catalog_codes": 1}}
+
+
+@pytest.mark.parametrize(
+    "status, code", [("complete", 0), ("complete_with_exclusions", 0), ("incomplete", 2)]
+)
+def test_exit_code_by_coverage_status(monkeypatch, tmp_path, status, code):
+    class Conn:
+        def execution_options(self, **kwargs):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    seen = {}
+    argv = ["x", "--sigungu", RETIRED, "--output", str(tmp_path), "--retired-sigungu", "99999=시험"]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(builder, "_vworld_creds", lambda: ("k", "d"))
+    monkeypatch.setattr(builder, "create_engine", lambda url: SimpleNamespace(connect=Conn))
+    monkeypatch.setattr(
+        builder, "build_to_files", lambda conn, **kw: seen.update(kw) or {"coverage_status": status}
+    )
+    with pytest.raises(SystemExit) as stop:
+        builder.main()
+    assert stop.value.code == code and seen["retired"] == {"99999": "시험"}
+
+
 def test_resume_skips_saved_sigungu(tmp_path):
     first = FakeVWorld()
     _build(tmp_path, first)
