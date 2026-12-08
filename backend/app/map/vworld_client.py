@@ -668,3 +668,56 @@ def fetch_viewport_collection(
             base_fc=fc,
         )
     return fc
+
+
+def fetch_layer_page(
+    *,
+    api_key: str,
+    domain: str,
+    data: str,
+    attr_filter: str,
+    size: int = 1000,
+    page: int = 1,
+) -> dict[str, Any]:
+    """GetFeature 한 페이지 + 전체 건수. 수집 완전성 검사용(인접 그래프 빌더).
+
+    `NOT_FOUND` 만 빈 결과다. 그 밖의 비정상 status는 ValueError.
+    반환: features(geometry 정규화), raw_count(응답 항목 수), total, page_total.
+    오류 메시지에는 요청 URL·키를 넣지 않는다.
+    """
+    params = {
+        "service": "data",
+        "request": "GetFeature",
+        "data": data,
+        "key": api_key,
+        "domain": domain,
+        "format": "json",
+        "size": str(min(max(size, 1), 1000)),
+        "page": str(max(page, 1)),
+        "crs": "EPSG:4326",
+        "geometry": "true",
+        "attrFilter": attr_filter,
+    }
+    url = f"{VWORLD_DATA_URL}?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(url, headers={"User-Agent": "ch2-macro-map/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"VWorld HTTP {exc.code}") from None
+    except urllib.error.URLError as exc:
+        raise ValueError(f"VWorld network error: {type(exc.reason).__name__}") from None
+
+    response = raw.get("response") or {}
+    if response.get("status") == "NOT_FOUND":
+        return {"features": [], "raw_count": 0, "total": 0, "page_total": 0}
+    features = _normalize_features(raw)["features"]
+    collection = (response.get("result") or {}).get("featureCollection") or {}
+    total = (response.get("record") or {}).get("total")
+    page_total = (response.get("page") or {}).get("total")
+    return {
+        "features": features,
+        "raw_count": len(collection.get("features") or []),
+        "total": None if total is None else int(total),
+        "page_total": None if page_total is None else int(page_total),
+    }
