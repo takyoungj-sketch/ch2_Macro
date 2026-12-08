@@ -945,7 +945,7 @@ export default function App({ combinedPreview = false }: { combinedPreview?: boo
               }}
               commercial={mapUsesCommercial}
               selectedBuildings={
-                selected && scope && !combinedPreview
+                selected && scope
                   ? [
                       {
                         buildingKey: selected.building_key,

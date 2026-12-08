@@ -92,6 +92,31 @@ export async function fetchMapBoundaries(opts: {
   return data;
 }
 
+// COL2-004: 주거 화면은 같은 인자를 App·지도·분석단위 훅이 각각 요청한다. 한 번만 보내고
+// 결과를 함께 쓴다. 보관 시간은 호출처 react-query staleTime(30초)과 같고, 실패는 남기지 않는다.
+// 비주거(commercial) 요청은 그대로 둔다.
+const RESOLVE_REUSE_MS = 30_000;
+const resolveShared = new Map<string, { until: number; request: Promise<CollectiveMapResolveCodesResponse> }>();
+
+function shareResolveRequest(
+  key: string,
+  send: () => Promise<CollectiveMapResolveCodesResponse>,
+): Promise<CollectiveMapResolveCodesResponse> {
+  const now = Date.now();
+  for (const [k, v] of resolveShared) {
+    if (v.until <= now) resolveShared.delete(k);
+  }
+  const hit = resolveShared.get(key);
+  if (hit) return hit.request;
+  const entry = { until: Number.POSITIVE_INFINITY, request: send() };
+  resolveShared.set(key, entry);
+  entry.request.then(
+    () => { entry.until = Date.now() + RESOLVE_REUSE_MS; },
+    () => { resolveShared.delete(key); },
+  );
+  return entry.request;
+}
+
 export async function fetchCollectiveMapResolveCodes(opts: {
   assetType?: string;
   addr1?: string;
@@ -116,10 +141,9 @@ export async function fetchCollectiveMapResolveCodes(opts: {
     if (r.trim()) params.append("ri_pick", r.trim());
   }
   const api = opts.commercial ? commercialApi : collectiveApi;
-  const { data } = await api.get<CollectiveMapResolveCodesResponse>(
-    `/regions/resolve-codes?${params.toString()}`,
-  );
-  return data;
+  const url = `/regions/resolve-codes?${params.toString()}`;
+  const send = async () => (await api.get<CollectiveMapResolveCodesResponse>(url)).data;
+  return opts.commercial ? send() : shareResolveRequest(url, send);
 }
 
 export async function lookupCollectiveRegionCode(opts: {
