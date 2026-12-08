@@ -16,8 +16,9 @@ if str(_PIPELINE) not in sys.path:
     sys.path.insert(0, str(_PIPELINE))
 
 import build_region_neighbors as builder  # noqa: E402
+import check_region_neighbors_ready as ready  # noqa: E402
 import compare_region_neighbors as compare  # noqa: E402
-from app.map import vworld_client  # noqa: E402
+from app.map import selectability, vworld_client  # noqa: E402
 
 DONG = "4311110100"  # 일반 동
 GA = "4311110200"  # 북문로1가
@@ -134,8 +135,18 @@ def test_dong_judgement_uses_catalog_not_names():
         RI_A: "ri",
         "4311110900": "unknown",
     }
-    # 면에 활성 …00 행이 있어도 리 자식이 있으면 동이 아니다
-    assert builder.classify_legal_codes(FakeCatalog(ACTIVE | {EUP}), [EUP]) == {EUP: "eupmyeon"}
+
+
+def test_classification_matches_selectability_when_parent_and_ri_are_both_active():
+    catalog = FakeCatalog(ACTIVE | {EUP})
+    codes = [EUP, RI_A, DONG, "4311131099"]
+    collection = {"features": [{"properties": {"ch2_code": c}} for c in codes]}
+    selectability.annotate_beopjungri_features(catalog, collection)
+    shown = {c: f["properties"]["ch2_kind"] for c, f in zip(codes, collection["features"])}
+    kinds = builder.classify_legal_codes(catalog, codes)
+    assert {c: kinds[c] for c in (EUP, RI_A, DONG)} == {c: shown[c] for c in (EUP, RI_A, DONG)}
+    assert kinds[EUP] == "dong"
+    assert kinds["4311131099"] == "unknown"  # 대장에 없는 리는 노드가 아니다
 
 
 def test_file_output_mixes_ri_and_dong_without_eupmyeon(tmp_path):
@@ -467,3 +478,199 @@ def test_compare_reads_csv_with_or_without_header(tmp_path):
         path = tmp_path / name
         path.write_text(body, encoding="utf-8")
         assert compare.read_edges_csv(path) == [("1", "2")]
+
+
+# --- fix2: Codex 검수 재현 시나리오 ---
+
+
+def _two_ri_pages(second):
+    """리 2건을 한 쪽에 1건씩. second 가 2쪽 응답을 만든다."""
+
+    def fetch(*, data, attr_filter, page, **kwargs):
+        base = FakeVWorld(page_size=1)(data=data, attr_filter=attr_filter, page=page, **kwargs)
+        if data == "LT_C_ADRI_INFO" and page == 2:
+            return second(base)
+        return base
+
+    return fetch
+
+
+def _not_found(_base):
+    return {"features": [], "raw_count": 0, "total": 0, "page_total": 0}
+
+
+def _first_page_again(_base):
+    return FakeVWorld(page_size=1)(
+        api_key="k", domain="d", data="LT_C_ADRI_INFO", attr_filter="li_cd:like:43111%", page=1
+    )
+
+
+@pytest.mark.parametrize(
+    "second, reason",
+    [
+        (_not_found, "page_short:ri"),
+        (_first_page_again, "page_repeat:ri"),
+        (lambda base: {**base, "total": base["total"] + 1}, "total_changed:ri"),
+    ],
+)
+def test_bad_later_page_is_incomplete_and_not_saved(tmp_path, second, reason):
+    run = _build(tmp_path, _two_ri_pages(second), targets=["43111"])
+    assert run["coverage_status"] == "incomplete"
+    assert reason in _coverage(tmp_path)["sigungu"]["43111"]["reasons"]
+    assert not (tmp_path / "raw" / "43111.json").exists()
+
+
+def test_same_code_polygons_on_different_pages_are_kept(tmp_path):
+    layers = _layers()
+    layers[("LT_C_ADRI_INFO", "43111")].append(_feature("li_cd", RI_A, "에이리", 7))
+    run = _build(tmp_path, FakeVWorld(layers, page_size=1), targets=["43111"])
+    assert run["coverage_status"] == "complete"
+    saved = json.loads((tmp_path / "raw" / "43111.json").read_text(encoding="utf-8"))
+    assert len(saved["layers"]["ri"]["features"]) == 3
+    assert _coverage(tmp_path)["sigungu"]["43111"]["duplicate_features"] == 1
+
+
+def _save_raw(tmp_path):
+    _build(tmp_path, FakeVWorld(), targets=["43111"])
+    path = tmp_path / "raw" / "43111.json"
+    return path, json.loads(path.read_text(encoding="utf-8"))
+
+
+def _short_layer(record):
+    ri = record["layers"]["ri"]
+    ri.update(total=2, raw_count=1, complete=False, features=ri["features"][:1])
+    return json.dumps(record)
+
+
+def _duplicated_layer(record):
+    ri = record["layers"]["ri"]
+    ri["features"] = ri["features"][:1] * 2
+    return json.dumps(record)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        _short_layer,
+        _duplicated_layer,
+        lambda record: "{",
+        lambda record: "[]",
+        lambda record: json.dumps({**record, "layers": {"ri": record["layers"]["ri"]}}),
+    ],
+    ids=["valid_incomplete", "duplicated", "broken", "not_object", "one_layer"],
+)
+def test_damaged_raw_is_refetched(tmp_path, damage):
+    path, record = _save_raw(tmp_path)
+    path.write_text(damage(record), encoding="utf-8")
+    fake = FakeVWorld()
+    run = _build(tmp_path, fake, targets=["43111"])
+    assert len(fake.calls) == 2 and run["coverage_status"] == "complete" and run["resumed_sigungu"] == 0
+    row = _coverage(tmp_path)["sigungu"]["43111"]
+    assert row["resume_invalid"]["resolved"] is True
+    assert _coverage(tmp_path)["resume_invalid_unresolved"] == []
+
+
+def test_damaged_raw_with_no_calls_left_is_incomplete(tmp_path):
+    _build(tmp_path, FakeVWorld())
+    (tmp_path / "raw" / "36110.json").write_text("{", encoding="utf-8")
+    fake = FakeVWorld()
+    run = _build(tmp_path, fake, max_calls=0)
+    coverage = _coverage(tmp_path)
+    assert fake.calls == [] and run["coverage_status"] == "incomplete"
+    assert coverage["resume_invalid_unresolved"] == ["36110"]
+    assert coverage["sigungu"]["36110"]["reasons"] == ["resume_invalid", "call_limit"]
+    assert coverage["sigungu"]["43111"]["status"] == "complete" and run["resumed_sigungu"] == 1
+
+
+def test_collapsed_geometry_is_unusable(tmp_path):
+    layers = _layers()
+    flat = [[[127.02, 36.0], [127.021, 36.0], [127.022, 36.0], [127.02, 36.0]]]
+    layers[("LT_C_ADRI_INFO", "43111")][0]["geometry"] = {"type": "Polygon", "coordinates": flat}
+    run = _build(tmp_path, FakeVWorld(layers), targets=["43111"])
+    row = _coverage(tmp_path)["sigungu"]["43111"]
+    assert run["coverage_status"] == "incomplete"
+    assert "geometry_unusable" in row["reasons"] and row["geometry_unusable"] == [RI_A]
+    assert _coverage(tmp_path)["geometry_unusable"] == [RI_A]
+    assert RI_A not in {r["code"] for r in _rows(tmp_path / "nodes.csv")}
+
+
+def test_outputs_share_run_id_and_abort_keeps_previous_generation(tmp_path):
+    first = _build(tmp_path, FakeVWorld())
+    assert _coverage(tmp_path)["run_id"] == first["run_id"]
+    for name in ("nodes.csv", "edges.csv"):
+        assert {r["run_id"] for r in _rows(tmp_path / name)} == {first["run_id"]}
+        assert first["files"][name] == builder.file_sha256(tmp_path / name)
+    before = (tmp_path / "edges.csv").read_bytes()
+
+    def interrupted(**kwargs):
+        raise KeyboardInterrupt
+
+    (tmp_path / "raw" / "36110.json").write_text("{", encoding="utf-8")
+    with pytest.raises(KeyboardInterrupt):
+        _build(tmp_path, interrupted)
+    run = json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))
+    assert run["status"] == "aborted" and run["run_id"] != first["run_id"]
+    assert (tmp_path / "edges.csv").read_bytes() == before
+    result = ready.evaluate(tmp_path, catalog={RI_A: "ri"}, old_rows=[(RI_A, RI_B)])
+    assert not result["ready"] and any(r.startswith("run: status=aborted") for r in result["reasons"])
+
+
+# --- fix2: 교체 전 검사 ---
+
+_CATALOG = {DONG: "dong", GA: "dong", SEJONG: "dong", RI_A: "ri", RI_B: "ri", RETIRED_DONG: "dong"}
+_OLD = [(RI_A, RI_B), (RI_B, RI_A)]
+
+
+def _national(tmp_path, layers=None):
+    builder.build_to_files(
+        FakeCatalog(ACTIVE | {RETIRED_DONG}),
+        out_dir=tmp_path,
+        targets=None,
+        sido=None,
+        api_key="k",
+        domain="d",
+        fetch_page=FakeVWorld(layers),
+        sleep=lambda _s: None,
+    )
+
+
+def _gate(path, **kwargs):
+    kwargs.setdefault("old_rows", _OLD)
+    return ready.evaluate(path, catalog=_CATALOG, **kwargs)
+
+
+def test_gate_ready_for_full_run_with_allowed_exclusion(tmp_path):
+    _national(tmp_path)
+    result = _gate(tmp_path)
+    assert result["ready"], result["reasons"]
+    assert result["counts"]["lost_ri_ri"] == 0
+
+
+def test_gate_rejects_partial_scope(tmp_path):
+    _build(tmp_path, FakeVWorld())
+    reasons = _gate(tmp_path)["reasons"]
+    assert any(r.startswith("scope: partial") for r in reasons)
+    assert any("빠진 시군구" in r for r in reasons)
+    assert any(r.startswith("exclusions:") for r in reasons)
+
+
+def test_gate_catalog_delta_and_lost_edges_use_limits(tmp_path):
+    layers = _layers()
+    layers[("LT_C_ADRI_INFO", "43111")][1] = _feature("li_cd", "4311131029", "다른리", 3)
+    _national(tmp_path, layers)
+    assert _coverage(tmp_path)["status"] == "complete_with_exclusions"  # 시군구 상태는 그대로
+    result = _gate(tmp_path)
+    assert not result["ready"]
+    assert {r.split(":")[0] for r in result["reasons"]} == {"lost_ri_ri", "code_diff"}
+    assert _gate(tmp_path, max_lost_ri_ri=1, max_code_diff=2)["ready"]
+
+
+def test_gate_rejects_mixed_generation_and_unreadable(tmp_path):
+    _national(tmp_path)
+    path = tmp_path / "edges.csv"
+    path.write_text(path.read_text(encoding="utf-8") + "1,2,other\n", encoding="utf-8")
+    reasons = _gate(tmp_path)["reasons"]
+    assert any("edges.csv 내용" in r for r in reasons) and any("edges.csv 의 run_id" in r for r in reasons)
+    assert not _gate(tmp_path, old_rows=[])["ready"]
+    (tmp_path / "coverage.json").write_text("{", encoding="utf-8")
+    assert _gate(tmp_path)["reasons"][0].startswith("unreadable:")

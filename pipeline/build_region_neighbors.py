@@ -15,6 +15,7 @@
   incomplete 는 2 — 그 결과로 DB를 교체하지 않는다.
   알려진 폐지 시군구(KNOWN_RETIRED_SIGUNGU, --retired-sigungu 코드=사유)는 VWorld 리·동이
   모두 0건일 때만 excluded_known 이고, 1건이라도 오면 incomplete 다.
+  산출물에는 실행 ID(run_id)가 들어간다. 교체 전에는 check_region_neighbors_ready.py 로 확인한다.
 
 필요: VWORLD_API_KEY, DATABASE_URL (backend/.env), shapely
 """
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import logging
 import math
@@ -30,6 +32,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -66,7 +69,7 @@ try:
 except ImportError as exc:  # pragma: no cover
     raise SystemExit("shapely 필요: pip install shapely") from exc
 
-from app.map.selectability import load_beopjungri_code_info  # noqa: E402
+from app.map.selectability import annotate_beopjungri_features  # noqa: E402
 from app.map.vworld_client import (  # noqa: E402
     _stamp_ch2_codes,
     bbox_from_features,
@@ -563,6 +566,13 @@ class CallCounter:
         self.by_layer[layer] = self.by_layer.get(layer, 0) + 1
 
 
+def _feature_key(feature: dict, field: str) -> str:
+    """같은 feature 인지: 코드 + 형상. 같은 코드의 다른 폴리곤은 다른 feature 다."""
+    code = str((feature.get("properties") or {}).get(field) or "")
+    shape_text = json.dumps(feature.get("geometry"), sort_keys=True)
+    return code + ":" + hashlib.sha1(shape_text.encode("utf-8")).hexdigest()
+
+
 def fetch_layer_all(
     *,
     api_key: str,
@@ -573,14 +583,19 @@ def fetch_layer_all(
     fetch_page=fetch_layer_page,
     sleep=time.sleep,
 ) -> dict:
-    """한 시군구·한 레이어를 전체 건수만큼 받는다. complete=False 면 모자란 것."""
+    """한 시군구·한 레이어를 첫 응답의 total 만큼 받는다. complete=False 면 problem 에 이유.
+
+    raw_count 는 중복을 뺀 항목 수(geometry 없는 항목 포함)다.
+    """
     layer, field = _FILE_LAYERS[kind]
     features: list[dict] = []
     seen: set[str] = set()
-    raw_count = 0
+    no_geometry = 0
+    duplicates = 0
     retries = 0
     page = 0
     total = None
+    problem: str | None = None
     while True:
         page += 1
         for attempt in range(_MAX_RETRIES + 1):
@@ -600,24 +615,50 @@ def fetch_layer_all(
                 retries += 1
                 counter.retries += 1
                 sleep(2**attempt)
-        total = result["total"]
-        raw_count += result["raw_count"]
-        codes = {str((f.get("properties") or {}).get(field) or "") for f in result["features"]}
-        new_codes = codes - seen
-        seen |= codes
-        features.extend(result["features"])
-        if total is None or raw_count >= total:
+        if page == 1:
+            total = result["total"]
+        elif not result["raw_count"]:
+            problem = "page_short"
+            break
+        elif result["total"] != total:
+            problem = "total_changed"
+            break
+        added = 0
+        for feature in result["features"]:
+            key = _feature_key(feature, field)
+            if key in seen:
+                duplicates += 1
+                continue
+            seen.add(key)
+            features.append(feature)
+            added += 1
+        if page > 1 and result["features"] and not added:
+            problem = "page_repeat"
+            break
+        no_geometry += result["raw_count"] - len(result["features"])
+        if total is None or len(features) + no_geometry >= total:
             break
         page_total = result.get("page_total")
-        if not result["raw_count"] or not new_codes or (page_total and page >= page_total):
+        if not result["raw_count"] or (page_total and page >= page_total):
             break
+    if problem is None:
+        if total is None:
+            problem = "total_missing"
+        elif no_geometry:
+            problem = "geometry_missing"
+        elif len(features) < total:
+            problem = "page_short"
+        elif len(features) > total:
+            problem = "count_over_total"
     return {
         "features": features,
         "total": total,
-        "raw_count": raw_count,
+        "raw_count": len(features) + no_geometry,
+        "duplicates_dropped": duplicates,
         "pages": page,
         "retries": retries,
-        "complete": total is not None and raw_count >= total,
+        "complete": problem is None,
+        "problem": problem,
     }
 
 
@@ -639,20 +680,16 @@ def load_catalog(conn) -> dict[str, str]:
 def classify_legal_codes(conn, codes: list[str]) -> dict[str, str]:
     """10자리 코드 → ri | dong | eupmyeon | unknown.
 
-    selectability 의 활성 코드·리 자식 조회를 쓴다. 같은 8자리에 활성 리 자식이
-    있는 부모는 활성 행이 있어도 읍·면이다.
+    지도 선택 판정(selectability.annotate_beopjungri_features)과 같은 함수를 쓴다.
+    대장에 없는 리만 unknown 으로 내린다.
     """
-    info = load_beopjungri_code_info(conn, codes)
+    collection = {"features": [{"properties": {"ch2_code": code}} for code in codes]}
+    annotate_beopjungri_features(conn, collection)
     out: dict[str, str] = {}
-    for code in codes:
-        if not code.endswith("00"):
-            out[code] = "ri" if code in info.active_codes else "unknown"
-        elif code[:8] in info.active_ri_parent_prefixes:
-            out[code] = "eupmyeon"
-        elif code in info.active_codes:
-            out[code] = "dong"
-        else:
-            out[code] = "unknown"
+    for code, feature in zip(codes, collection["features"]):
+        props = feature["properties"]
+        kind = props["ch2_kind"]
+        out[code] = "unknown" if kind == "ri" and not props["ch2_selectable"] else kind
     return out
 
 
@@ -662,11 +699,46 @@ def _write_json(path: Path, payload) -> None:
     os.replace(tmp, path)
 
 
-def _write_csv(path: Path, header: list[str], rows) -> None:
+def _write_csv(path: Path, header: list[str], rows, run_id: str) -> None:
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(header)
-        writer.writerows(rows)
+        writer.writerow([*header, "run_id"])
+        writer.writerows([*row, run_id] for row in rows)
+
+
+def file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load_saved_raw(path: Path, sig5: str) -> tuple[dict | None, str | None]:
+    """(원자료, 쓸 수 없는 이유). 파일이 없으면 (None, None)."""
+    if not path.is_file():
+        return None, None
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved["version"] != _RAW_VERSION:
+            return None, "version"
+        if saved["sigungu"] != sig5:
+            return None, "sigungu"
+        if saved.get("errors"):
+            return None, "errors"
+        for kind, (_layer, field) in _FILE_LAYERS.items():
+            got = saved["layers"][kind]
+            features = got["features"]
+            if got["complete"] is not True:
+                return None, f"incomplete:{kind}"
+            if not isinstance(got["total"], int) or got["raw_count"] != got["total"]:
+                return None, f"count:{kind}"
+            if len(features) != got["raw_count"]:
+                return None, f"features:{kind}"
+            if len({_feature_key(f, field) for f in features}) != len(features):
+                return None, f"duplicate:{kind}"
+            if not all(isinstance(f["geometry"], dict) for f in features):
+                return None, f"geometry:{kind}"
+            got["pages"], got["retries"]
+    except Exception as exc:
+        return None, f"unreadable:{type(exc).__name__}"
+    return saved, None
 
 
 def collect_sigungu(
@@ -680,13 +752,8 @@ def collect_sigungu(
     fetch_page=fetch_layer_page,
     sleep=time.sleep,
     save: bool = True,
-) -> tuple[dict, bool]:
-    """(원자료, 재개 여부). 모자란 수집은 저장하지 않아 다시 실행하면 새로 받는다."""
-    raw_path = raw_dir / f"{sig5}.json"
-    if raw_path.is_file():
-        saved = json.loads(raw_path.read_text(encoding="utf-8"))
-        if saved.get("version") == _RAW_VERSION and saved.get("sigungu") == sig5:
-            return saved, True
+) -> dict:
+    """새로 받는다. 모자란 수집은 저장하지 않아 다시 실행하면 새로 받는다."""
     record: dict = {"version": _RAW_VERSION, "sigungu": sig5, "layers": {}, "errors": []}
     for kind in _FILE_LAYERS:
         got = fetch_layer_all(
@@ -699,15 +766,13 @@ def collect_sigungu(
             sleep=sleep,
         )
         record["layers"][kind] = got
-        if got["total"] is None:
-            record["errors"].append(f"total_missing:{kind}")
-        elif not got["complete"]:
-            record["errors"].append(f"page_short:{kind}")
+        if not got["complete"]:
+            record["errors"].append(f"{got['problem']}:{kind}")
         elif expected.get(kind, 0) > 0 and not got["features"]:
             record["errors"].append(f"empty:{kind}")
     if save and not record["errors"]:
-        _write_json(raw_path, record)
-    return record, False
+        _write_json(raw_dir / f"{sig5}.json", record)
+    return record
 
 
 def _returned_nothing(record: dict) -> bool:
@@ -757,12 +822,12 @@ def sigungu_nodes(conn, record: dict, catalog: dict[str, str]) -> tuple[dict, di
     )
     emd_kind = classify_legal_codes(conn, emd_codes)
 
-    skipped_geometry: list[str] = []
+    unusable: set[str] = set()
 
     def add(code: str, kind: str, name, feature: dict) -> None:
         geom = _prepare_geometry(code, feature["geometry"]) if feature.get("geometry") else None
-        if geom is None:
-            skipped_geometry.append(code)
+        if geom is None or geom.is_empty or geom.geom_type not in ("Polygon", "MultiPolygon") or not geom.area > 0:
+            unusable.add(code)
             return
         parts.setdefault(code, []).append(geom)
         meta[code] = (kind, str(name or "").strip())
@@ -789,9 +854,9 @@ def sigungu_nodes(conn, record: dict, catalog: dict[str, str]) -> tuple[dict, di
         if catalog_codes[kind] and not got_codes[kind] and f"empty:{kind}" not in reasons:
             reasons.append(f"empty:{kind}")
         received = layers[kind]
-        if received["raw_count"] > len(received["features"]):
+        if received["raw_count"] > len(received["features"]) and f"geometry_missing:{kind}" not in reasons:
             reasons.append(f"geometry_missing:{kind}")
-    if skipped_geometry:
+    if unusable:
         reasons.append("geometry_unusable")
     if not catalog_codes["ri"] and not catalog_codes["dong"]:
         reasons.append("not_in_catalog")
@@ -810,7 +875,7 @@ def sigungu_nodes(conn, record: dict, catalog: dict[str, str]) -> tuple[dict, di
         "vworld_only": sorted(
             (got_codes["ri"] - catalog_codes["ri"]) | set(unknown_emd)
         ),
-        "skipped_geometry": sorted(skipped_geometry),
+        "geometry_unusable": sorted(unusable),
         "duplicate_features": sum(len(g) - 1 for g in parts.values()),
         "pages": {k: layers[k]["pages"] for k in _FILE_LAYERS},
         "retries": {k: layers[k]["retries"] for k in _FILE_LAYERS},
@@ -944,11 +1009,58 @@ def build_to_files(
 
     retired 는 KNOWN_RETIRED_SIGUNGU 에 더할 항목.
     """
-    retired = {**KNOWN_RETIRED_SIGUNGU, **(retired or {})}
-    started = datetime.now().astimezone().isoformat(timespec="seconds")
-    t0 = time.time()
     raw_dir = out_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
+    run = {
+        "run_id": uuid.uuid4().hex,
+        "base_commit": _head_commit(),
+        "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "status": "running",
+    }
+    _write_json(out_dir / "run.json", run)
+    try:
+        return _run_generation(
+            conn,
+            run,
+            out_dir=out_dir,
+            targets=targets,
+            sido=sido,
+            api_key=api_key,
+            domain=domain,
+            max_calls=max_calls,
+            sleep_between=sleep_between,
+            fetch_page=fetch_page,
+            sleep=sleep,
+            retired={**KNOWN_RETIRED_SIGUNGU, **(retired or {})},
+        )
+    except BaseException as exc:
+        run.update(
+            status="aborted",
+            aborted_by=type(exc).__name__,
+            finished_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+        )
+        _write_json(out_dir / "run.json", run)
+        raise
+
+
+def _run_generation(
+    conn,
+    run: dict,
+    *,
+    out_dir: Path,
+    targets: list[str] | None,
+    sido: str | None,
+    api_key: str,
+    domain: str,
+    max_calls: int | None,
+    sleep_between: float,
+    fetch_page,
+    sleep,
+    retired: dict[str, str],
+) -> dict:
+    run_id = run["run_id"]
+    t0 = time.time()
+    raw_dir = out_dir / "raw"
 
     catalog = load_catalog(conn)
     catalog_sigs = sorted({c[:5] for c in catalog})
@@ -963,13 +1075,7 @@ def build_to_files(
         scope = "all"
     _LOG.info("file mode target sigungu=%d scope=%s", len(sig_list), scope)
 
-    run = {
-        "base_commit": _head_commit(),
-        "started_at": started,
-        "status": "running",
-        "scope": scope,
-        "target_sigungu": sig_list,
-    }
+    run.update({"scope": scope, "target_sigungu": sig_list})
     _write_json(out_dir / "run.json", run)
 
     counter = CallCounter(max_calls)
@@ -977,13 +1083,19 @@ def build_to_files(
     rows: dict[str, dict] = {}
     resumed = 0
     stopped: str | None = None
+    resume_invalid: dict[str, str] = {}
     for index, sig5 in enumerate(sig_list, start=1):
-        if stopped and not (raw_dir / f"{sig5}.json").is_file():
+        saved, invalid = load_saved_raw(raw_dir / f"{sig5}.json", sig5)
+        if invalid:
+            resume_invalid[sig5] = invalid
+            _LOG.warning("sigungu=%s resume_invalid (%s) — 다시 받음", sig5, invalid)
+        if stopped and saved is None:
             rows[sig5] = {"status": "incomplete", "reasons": [stopped]}
             continue
         expected = {k: sum(1 for c, v in catalog.items() if v == k and c[:5] == sig5) for k in _FILE_LAYERS}
+        was_saved = saved is not None
         try:
-            record, was_saved = collect_sigungu(
+            record = saved or collect_sigungu(
                 raw_dir=raw_dir,
                 sig5=sig5,
                 expected=expected,
@@ -1033,6 +1145,16 @@ def build_to_files(
     overlaps = find_overlaps(geometries, edges)
     t_edges = time.time()
 
+    # resume_invalid 는 다시 받아 complete/excluded_known 이 되면 해결된 것
+    unresolved = []
+    for sig5, why in resume_invalid.items():
+        row = rows[sig5]
+        resolved = row["status"] in ("complete", "excluded_known")
+        row["resume_invalid"] = {"reason": why, "resolved": resolved}
+        if not resolved:
+            row["reasons"] = ["resume_invalid", *row["reasons"]]
+            unresolved.append(sig5)
+
     excluded = {
         s: {"reason": r["reasons"][0], "catalog_codes": r["catalog_codes"]}
         for s, r in sorted(rows.items())
@@ -1044,32 +1166,42 @@ def build_to_files(
     else:
         status = "complete_with_exclusions" if excluded else "complete"
 
+    outputs = ("nodes.csv", "edges.csv", "overlaps.csv", "coverage.json")
+    staged = {name: out_dir / f"{name}.new" for name in outputs}
     _write_csv(
-        out_dir / "nodes.csv",
+        staged["nodes.csv"],
         ["code", "kind", "sigungu5", "name"],
         [[c, n["kind"], n["sigungu5"], n["name"]] for c, n in sorted(nodes.items())],
+        run_id,
     )
     directed = sorted(edges | {(b, a) for a, b in edges})
-    _write_csv(out_dir / "edges.csv", ["code", "neighbor_code"], directed)
-    _write_csv(out_dir / "overlaps.csv", ["code", "neighbor_code", "area_m2"], overlaps)
+    _write_csv(staged["edges.csv"], ["code", "neighbor_code"], directed, run_id)
+    _write_csv(staged["overlaps.csv"], ["code", "neighbor_code", "area_m2"], overlaps, run_id)
     _write_json(
-        out_dir / "coverage.json",
+        staged["coverage.json"],
         {
+            "run_id": run_id,
             "status": status,
             "scope": scope,
             "incomplete_sigungu": incomplete,
             "excluded_known": excluded,
+            "resume_invalid_unresolved": sorted(unresolved),
+            "geometry_unusable": sorted(c for r in rows.values() for c in r.get("geometry_unusable", [])),
             "edge_errors": edge_errors,
             "catalog_only_total": sum(len(r.get("catalog_only", [])) for r in rows.values()),
             "vworld_only_total": sum(len(r.get("vworld_only", [])) for r in rows.values()),
             "sigungu": rows,
         },
     )
+    manifest = {name: file_sha256(path) for name, path in staged.items()}
+    for name, path in staged.items():
+        os.replace(path, out_dir / name)
     run.update(
         {
             "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "status": "finished",
             "coverage_status": status,
+            "files": manifest,
             "excluded_known": excluded,
             "vworld": {
                 "calls": counter.calls,
