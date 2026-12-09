@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -19,7 +20,18 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path[:0] = [str(ROOT)]  # 쓰기 SQL 낱말 검사(시험)에 걸리지 않게 insert를 쓰지 않는다
 
-from app.platform.billing_report import main  # noqa: E402
+
+def run() -> int:
+    as_json = "--json" in sys.argv[1:]
+    try:
+        # 설정(.env 해석) 실패도 트레이스백 없이 같은 형태로 끝낸다(FIX1 C2).
+        from app.platform.billing_report import main
+    except Exception as exc:  # noqa: BLE001
+        reason = f"internal_error type={type(exc).__name__}"
+        print(json.dumps({"REFUSED": reason}) if as_json else f"REFUSED: {reason}")
+        return 2
+    return main()
+
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run())

@@ -5,6 +5,7 @@ DB에도 토스에도 쓰지 않는다. 접속은 settings.platform_ro_database_
 회원 표와 구독의 빌링키·외부 식별자 열은 읽지 않는다. 출력에는 건수·시각·금액·상태·
 내부 구독 번호·가린 주문 표기만 넣는다.
 
+출력은 ASCII만(--json도 ensure_ascii). 상태·상품·사유는 아는 값만 그대로, 그 밖은 other/OTHER.
 토스는 주문 조회(get_payment_by_order)만 부른다. 거래 목록 조회는 문서로 확정되지 않아(PAY-P5B 0번)
 --since는 원장 목록만 찍는 대체 동작이다.
 """
@@ -13,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import math
 import os
 import re
 import sys
@@ -38,6 +41,17 @@ EXIT_REFUSED = 2
 
 LEDGER_STATUSES = ("approved", "declined", "unknown", "attempted", "void", "canceled", "partial_canceled")
 SUB_STATUSES = ("pending", "active", "past_due", "expired")
+# 출력에 그대로 내보내는 값(FIX1 C4). 그 밖은 other로 뭉친다.
+KNOWN_SUB_STATUSES = frozenset(SUB_STATUSES + ("canceled",))
+KNOWN_LEDGER_STATUSES = frozenset(LEDGER_STATUSES)
+KNOWN_PRODUCTS = frozenset({"fieldnote", "macro", "bundle"})
+# 원장 history에 쓰는 고정 사유(FIX1 B3). payment_ledger.py·web_subscription.py·toss_webhook.py에서 찾았다.
+# grant_failed_* 는 grant_failed로 뭉친다. 토스 오류 코드 등 그 밖의 값은 OTHER.
+KNOWN_REASONS = frozenset({
+    "approved", "grant_recovered", "cancel_signal", "approved_after_void",
+    "lookup_absent", "lookup_approved", "lookup_declined", "lookup_unknown",
+    "transport_error", "unconfirmed_response", "absent_confirmed_cancel",
+})
 OPEN_STATUSES = ("attempted", "unknown")
 SETTLED_STATUSES = ("approved", "canceled", "partial_canceled")
 LIST_LIMIT_OVERDUE = 20
@@ -47,9 +61,8 @@ DEFAULT_DAYS = 35
 DEFAULT_INTERVAL = 0.2
 
 _DESTINATION_FLAGS = ("--database-url", "--database")
-_ORDER = re.compile(r"^ch2-(\d{1,18})-(\d{1,20})-(\d{8})$")
-_CODE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
-_STAMP = re.compile(r"^[0-9T:+\-. Z]{1,40}$")
+_ORDER = re.compile(r"ch2-([0-9]{1,18})-([0-9]{1,20})-([0-9]{8})")
+_STAMP = re.compile(r"[0-9T:+\-. Z]{1,40}")
 
 
 class Refused(Exception):
@@ -62,16 +75,26 @@ class Refused(Exception):
 
 
 def mask_order(order_id: object) -> str:
-    """ch2-<구독ID>-…-<YYYYMMDD>. 가운데 마이크로초를 가린다. 우리 형식이 아니면 foreign-order."""
-    match = _ORDER.match(str(order_id or ""))
+    """ch2-<구독ID>-...-<YYYYMMDD>. 가운데 마이크로초를 가린다. 우리 형식(ASCII 숫자)이 아니면 foreign-order."""
+    match = _ORDER.fullmatch(order_id) if isinstance(order_id, str) else None
     if not match:
         return "foreign-order"
-    return f"ch2-{match.group(1)}-…-{match.group(3)}"
+    return f"ch2-{match.group(1)}-...-{match.group(3)}"
 
 
-def _safe_code(value: object) -> str:
-    raw = "" if value is None else str(value)
-    return raw if _CODE.match(raw) else "OTHER"
+def _reason(value: object) -> str:
+    """아는 사유만 그대로. grant_failed_* 는 grant_failed. 그 밖은 OTHER."""
+    if not isinstance(value, str):
+        return "OTHER"
+    if value in KNOWN_REASONS:
+        return value
+    if re.fullmatch(r"grant_failed_[a-z_]{1,60}", value):
+        return "grant_failed"
+    return "OTHER"
+
+
+def _known(value: object, known: frozenset[str]) -> str:
+    return value if isinstance(value, str) and value in known else "other"
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -95,7 +118,13 @@ def _resumed_at() -> str:
     raw = (raw or "").strip()
     if not raw:
         return "unset"
-    return raw if _STAMP.match(raw) else "invalid"
+    if not _STAMP.fullmatch(raw):
+        return "invalid"
+    try:
+        datetime.fromisoformat(raw)
+    except ValueError:
+        return "invalid"
+    return raw
 
 
 # ---------------------------------------------------------------- 접속
@@ -118,6 +147,11 @@ def check_role(conn: Connection) -> None:
         text("SELECT has_table_privilege(current_user, 'public.users', 'SELECT')")
     ).scalar()
     if users is not False:
+        raise Refused("role_too_wide")
+    users_column = conn.execute(
+        text("SELECT has_any_column_privilege(current_user, 'public.users', 'SELECT')")
+    ).scalar()
+    if users_column is not False:
         raise Refused("role_too_wide")
     key = conn.execute(
         text("SELECT has_column_privilege(current_user, 'public.subscriptions', 'toss_billing_key', 'SELECT')")
@@ -153,10 +187,13 @@ def _run_db(reader: Callable[[Connection], Any]) -> Any:
 # ---------------------------------------------------------------- 현황
 
 
-def _counts(rows, keys) -> dict[str, int]:
+def _counts(rows, keys, known: frozenset[str] | None = None) -> dict[str, int]:
+    """keys는 0으로 채운다. known 밖의 값은 other로 합친다."""
+    allowed = known if known is not None else frozenset(keys)
     out = {key: 0 for key in keys}
-    for status, count in rows:
-        out[str(status)] = int(count)
+    for value, count in rows:
+        name = _known(value, allowed)
+        out[name] = out.get(name, 0) + int(count)
     return out
 
 
@@ -168,6 +205,7 @@ def collect_status(conn: Connection, now: datetime) -> dict[str, Any]:
     subs_by_status = _counts(
         q("SELECT status, count(*) FROM subscriptions WHERE source = 'web_toss' GROUP BY status ORDER BY status"),
         SUB_STATUSES,
+        KNOWN_SUB_STATUSES,
     )
     active_with_key = q(
         """
@@ -226,17 +264,18 @@ def collect_status(conn: Connection, now: datetime) -> dict[str, Any]:
         ) AS many
         """
     ).scalar()
-    entitlements_active = {
-        str(product): int(count)
-        for product, count in q(
+    entitlements_active = _counts(
+        q(
             """
             SELECT product, count(*) FROM entitlements
             WHERE active AND (expires_at IS NULL OR expires_at > :now)
             GROUP BY product ORDER BY product
             """,
             now=now,
-        )
-    }
+        ),
+        (),
+        KNOWN_PRODUCTS,
+    )
     ledger_today = _counts(
         q(
             "SELECT status, count(*) FROM payment_ledger WHERE attempted_at >= :today GROUP BY status",
@@ -298,7 +337,7 @@ def collect_status(conn: Connection, now: datetime) -> dict[str, Any]:
             "rows": [
                 {
                     "order": mask_order(row["order_id"]),
-                    "status": str(row["status"]),
+                    "status": _known(row["status"], KNOWN_LEDGER_STATUSES),
                     "attempted_at": _iso(row["attempted_at"]),
                     "last_checked_at": _iso(row["last_checked_at"]),
                 }
@@ -310,8 +349,8 @@ def collect_status(conn: Connection, now: datetime) -> dict[str, Any]:
             "rows": [
                 {
                     "order": mask_order(row["order_id"]),
-                    "status": str(row["status"]),
-                    "reasons": [_safe_code(reason) for reason in (row["reasons"] or [])],
+                    "status": _known(row["status"], KNOWN_LEDGER_STATUSES),
+                    "reasons": [_reason(reason) for reason in (row["reasons"] or [])],
                 }
                 for row in review_rows
             ],
@@ -343,9 +382,14 @@ def reconcile_targets(conn: Connection, now: datetime, days: int) -> list[dict[s
 
 
 def _toss_cancel_total(payment: dict) -> int | None:
+    """토스 응답의 취소 누계. 읽을 수 없으면 None(FIX1 B1).
+
+    취소가 아닌 상태: cancels가 null·빈 배열이면 0. 취소·부분취소: cancels가 비었거나 합이 0이면 읽지 못함.
+    """
     cancels = payment.get("cancels")
+    cancel_status = str(payment.get("status") or "") in _CANCEL_STATUSES
     if cancels is None:
-        return 0 if str(payment.get("status") or "") not in _CANCEL_STATUSES else None
+        return None if cancel_status else 0
     if not isinstance(cancels, list):
         return None
     total = 0
@@ -354,6 +398,8 @@ def _toss_cancel_total(payment: dict) -> int | None:
         if not isinstance(amount, int) or isinstance(amount, bool):
             return None
         total += amount
+    if cancel_status and total <= 0:
+        return None
     return total
 
 
@@ -362,13 +408,21 @@ def toss_state(order_id: str) -> tuple[str, dict | None]:
     try:
         payment = get_payment_by_order(order_id)
     except TossApiError as exc:
-        return ("absent", None) if interpret_lookup(error_code=exc.code) == "absent" else ("lookup_failed", None)
+        # 거래 없음은 HTTP 404 + NOT_FOUND_PAYMENT일 때만(FIX1 B2). 503 등에 같은 코드가 와도 불명.
+        status_code = getattr(exc, "status_code", None)
+        if (
+            isinstance(status_code, int) and not isinstance(status_code, bool) and status_code == 404
+            and interpret_lookup(error_code=exc.code) == "absent"
+        ):
+            return "absent", None
+        return "lookup_failed", None
     except Exception:  # noqa: BLE001 - 전송 오류·JSON 해석 실패는 모두 불명
         return "lookup_failed", None
     if not isinstance(payment, dict):
         return "lookup_failed", None
     echoed = payment.get("orderId")
-    if echoed not in (None, "") and str(echoed) != order_id:
+    # 응답 주문번호가 비어 있지 않고 요청과 같을 때만 판정한다(FIX1 B1).
+    if not isinstance(echoed, str) or not echoed or echoed != order_id:
         return "lookup_failed", None
     status = str(payment.get("status") or "")
     if status in _CANCEL_STATUSES:
@@ -392,7 +446,7 @@ _EXPECTED = {
 
 
 def judge(row: dict[str, Any], toss: str, payment: dict | None) -> dict[str, Any]:
-    ledger_status = str(row["status"])
+    ledger_status = _known(row["status"], KNOWN_LEDGER_STATUSES)
     amount_match: bool | None = None
     cancel_match: bool | None = None
     if payment is not None:
@@ -405,7 +459,8 @@ def judge(row: dict[str, Any], toss: str, payment: dict | None) -> dict[str, Any
         verdict = "MISMATCH"
     elif toss not in _EXPECTED.get(ledger_status, ()):
         verdict = "MISMATCH"
-    elif toss in ("canceled", "partial_canceled") and cancel_match is None:
+    elif payment is not None and cancel_match is None:
+        # 취소 누계를 읽지 못한 응답은 match가 될 수 없다(FIX1 B1).
         verdict = "UNCHECKED"
     elif cancel_match is False:
         verdict = "MISMATCH"
@@ -431,13 +486,19 @@ def reconcile(targets: list[dict[str, Any]], *, interval: float, sleep: Callable
         lines.append(judge(row, toss, payment))
     mismatch = sum(1 for line in lines if line["verdict"] == "MISMATCH")
     unchecked = sum(1 for line in lines if line["verdict"] == "UNCHECKED")
-    return {
+    review = sum(1 for line in lines if line["review_needed"])
+    report: dict[str, Any] = {
         "rows": lines,
         "reconcile_checked": len(lines),
         "reconcile_mismatch": mismatch,
         "reconcile_unchecked": unchecked,
-        "ATTENTION": mismatch + unchecked,
+        "reconcile_review_needed": review,
+        "ATTENTION": mismatch + unchecked + review,
     }
+    if lines and unchecked == len(lines):
+        # 한 건도 확인하지 못했다(FIX1 C5). 보고서를 찍은 뒤 종료 2.
+        report["INCOMPLETE"] = "all_unchecked"
+    return report
 
 
 # ---------------------------------------------------------------- --since (대체 동작)
@@ -477,7 +538,7 @@ def since_ledger(conn: Connection, since: datetime) -> dict[str, Any]:
         "rows": [
             {
                 "order": mask_order(row["order_id"]),
-                "status": str(row["status"]),
+                "status": _known(row["status"], KNOWN_LEDGER_STATUSES),
                 "amount_krw": int(row["amount_krw"]),
                 "approved_at": _iso(row["approved_at"]),
             }
@@ -505,7 +566,7 @@ def render_text(report: dict[str, Any]) -> list[str]:
     """영문 키 + 값. rows 목록은 들여쓴 줄로, ATTENTION은 마지막 줄."""
     lines: list[str] = []
     for key, value in report.items():
-        if key == "ATTENTION":
+        if key in ("ATTENTION", "INCOMPLETE"):
             continue
         if isinstance(value, dict) and isinstance(value.get("rows"), list):
             head = {k: v for k, v in value.items() if k != "rows"}
@@ -517,12 +578,14 @@ def render_text(report: dict[str, Any]) -> list[str]:
             lines.append(f"{key}: {_flat(value)}")
     if "ATTENTION" in report:
         lines.append(f"ATTENTION: {report['ATTENTION']}")
+    if "INCOMPLETE" in report:
+        lines.append(f"INCOMPLETE: {report['INCOMPLETE']}")
     return lines
 
 
 def _emit(report: dict[str, Any], as_json: bool, out) -> None:
     if as_json:
-        print(json.dumps(report, ensure_ascii=False), file=out)
+        print(json.dumps(report, ensure_ascii=True), file=out)
     else:
         for line in render_text(report):
             print(line, file=out)
@@ -536,8 +599,30 @@ def _refuse(reason: str, as_json: bool, out) -> int:
     return EXIT_REFUSED
 
 
+class _ArgumentError(Exception):
+    pass
+
+
+class _QuietParser(argparse.ArgumentParser):
+    """인자 오류를 stderr에 찍지 않고 bad_arguments로만 끝낸다(FIX1 C2)."""
+
+    def error(self, message: str):  # noqa: ARG002 - 원문(인자 값)을 내보내지 않는다
+        raise _ArgumentError()
+
+    def exit(self, status: int = 0, message: str | None = None):  # noqa: ARG002
+        raise _ArgumentError()
+
+
+def quiet_http_logs() -> None:
+    """주문 조회 주소가 INFO 로그로 나가지 않게 한다(FIX1 C3). toss_client의 필터는 그대로 둔다."""
+    for name in ("httpx", "httpcore"):
+        logger = logging.getLogger(name)
+        if logger.getEffectiveLevel() < logging.WARNING:
+            logger.setLevel(logging.WARNING)
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="CH2 billing report (read only)")
+    parser = _QuietParser(description="CH2 billing report (read only)", add_help=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--reconcile", action="store_true")
     mode.add_argument("--since", default=None)
@@ -555,17 +640,25 @@ def main(
     out=None,
 ) -> int:
     out = out or sys.stdout
-    raw = list(sys.argv[1:] if argv is None else argv)
+    raw = [str(arg) for arg in (sys.argv[1:] if argv is None else argv)]
     as_json = "--json" in raw
+    try:
+        return _main(raw, as_json=as_json, now=now, sleep=sleep, out=out)
+    except Exception as exc:  # noqa: BLE001 - 트레이스백·메시지·인자 원문을 찍지 않는다(FIX1 C2)
+        return _refuse(f"internal_error type={type(exc).__name__}", as_json, out)
+
+
+def _main(raw: list[str], *, as_json: bool, now: datetime | None, sleep: Callable[[float], None], out) -> int:
+    quiet_http_logs()
     if any(arg.split("=", 1)[0] in _DESTINATION_FLAGS for arg in raw):
         return _refuse("destination_argument", as_json, out)
     try:
         args = _parser().parse_args(raw)
-    except SystemExit:
+    except _ArgumentError:
         return _refuse("bad_arguments", as_json, out)
     if args.days is not None and (not args.reconcile or not 1 <= args.days <= 3660):
         return _refuse("bad_days", as_json, out)
-    if args.interval < 0 or args.interval > 10:
+    if not math.isfinite(args.interval) or args.interval < 0 or args.interval > 10:
         return _refuse("bad_interval", as_json, out)
     current = aware(now) if now is not None else datetime.now(timezone.utc)
     try:
@@ -592,4 +685,4 @@ def main(
         # 메시지에는 접속 정보가 실릴 수 있어 종류만 찍는다.
         return _refuse(f"db_error type={type(exc).__name__}", as_json, out)
     _emit(report, as_json, out)
-    return EXIT_OK
+    return EXIT_REFUSED if "INCOMPLETE" in report else EXIT_OK
