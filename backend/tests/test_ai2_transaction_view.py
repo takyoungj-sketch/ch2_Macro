@@ -448,3 +448,41 @@ def test_selection_and_review_outside_current_list_are_counts_only():
     assert block["reviewed_by_user_row_nos"] == [2]
     assert block["현재_목록에_없는_선택_검토"] == "선택 1건, 검토 2건(현재 거래목록에 없어 행 번호 미전달)"
     assert "현재_목록에_없는_선택_검토" not in _text(_done_view())
+
+
+# ---- AI2-009 fix3 ----
+def _subject_block(view):
+    text = _raw_view_text(view)
+    return json.loads(text.split("거래목록 화면 상태: ", 1)[1].split("\n", 1)[0])["유사물건"]["대상_입력"]
+
+
+_SUBJECT_KEYS = {"land_area": "land_area(㎡)", "gross_area": "gross_area(㎡)",
+                 "assessed_land_price": "assessed_land_price(원/㎡)", "age": "age(년)"}
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("land_area", 0.0000001), ("land_area", 1e-300), ("land_area", 1.23456789), ("land_area", 1_000_000),
+    ("land_area", 1_000_000.0), ("gross_area", 0.0000001), ("gross_area", 1e-300), ("gross_area", 1.23456789),
+    ("gross_area", 10_000_000), ("assessed_land_price", 1), ("assessed_land_price", 1_000_000_000),
+    ("age", 0), ("age", -0.0), ("age", 0.0000001), ("age", 1.23456789), ("age", 150), ("age", 150.0),
+])
+def test_subject_numbers_passing_engine_rules_reach_block_unchanged(field, value):
+    view = _done_view()
+    view["similarity"]["subject"][field] = value
+    got = _subject_block(view)[_SUBJECT_KEYS[field]]
+    assert type(got) is type(value) and got == value and repr(got) == repr(value)
+    if value != 0:
+        assert got != 0
+
+
+def test_group_counts_accept_engine_max_rows_and_reject_one_more():
+    from app.built.similarity.constants import MAX_ROWS
+
+    for key in ("normal", "low_coverage", "excluded", "unlinked_candidates"):
+        view = _done_view()
+        view["similarity"]["counts"][key] = MAX_ROWS
+        text = _raw_view_text(view)
+        assert text != INVALID_TEXT and f'"{key}":{MAX_ROWS}' in text
+        view["similarity"]["counts"][key] = MAX_ROWS + 1
+        text = _raw_view_text(view)
+        assert text == INVALID_TEXT and str(MAX_ROWS + 1) not in text
