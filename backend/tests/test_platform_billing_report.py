@@ -1216,3 +1216,193 @@ def test_fix2_c2f_refusal_write_failure_does_not_escape(db, ro, monkeypatch):
         out = _BrokenOut(ok=0)
         assert br.main(list(argv), now=NOW, sleep=lambda _s: None, out=out) == 2
         assert out.written == []
+
+
+# ================================================================ FIX3 (3회차 검수 보완: 출력 경로)
+
+
+class _ShortOut:
+    """처음 쓰기에서 앞 keep자만 받고 받은 글자 수를 돌려준다(예외 없음)."""
+
+    def __init__(self, keep):
+        self.keep = keep
+        self.written = []
+        self.attempts = 0
+
+    def write(self, text):
+        self.attempts += 1
+        part = text[: self.keep]
+        self.written.append(part)
+        return len(part)
+
+    def flush(self):
+        pass
+
+
+class _NoneOut:
+    """쓴 글자 수 대신 None을 돌려주는 정상 스트림."""
+
+    def __init__(self):
+        self.buffer = io.StringIO()
+
+    def write(self, text):
+        self.buffer.write(text)
+        return None
+
+    def flush(self):
+        pass
+
+
+@pytest.mark.parametrize("keep", [0, 8])
+@pytest.mark.parametrize("argv", [(), ("--json",)])
+def test_fix3_c2_1_short_write_is_a_failure(db, ro, toss, keep, argv):
+    _mixed(db)
+    out = _ShortOut(keep)
+    assert br.main(list(argv), now=NOW, sleep=lambda _s: None, out=out) == 2
+    assert out.attempts == 1  # 그 뒤로 쓰기 시도가 없다
+    assert not any("REFUSED" in part for part in out.written)
+
+
+@pytest.mark.parametrize("argv", [(), ("--json",)])
+def test_fix3_c2_1_none_returning_stream_is_a_success(db, ro, toss, argv):
+    _mixed(db)
+    out = _NoneOut()
+    assert br.main(list(argv), now=NOW, sleep=lambda _s: None, out=out) == 0
+    assert out.buffer.getvalue() == run(*argv)[1]
+
+
+def _since_rows(db, count):
+    uid = _user(db)
+    sid = _sub(db, uid)
+    for i in range(count):
+        _ledger(db, f"ch2-{sid}-{100000 + i}-20261209", uid, sid, "attempted")
+    db.commit()
+
+
+def _late_reader_run(argv, env, *, delay=1.0):
+    """비차단 쓰기 끝을 stdout으로 주고, 하위 프로세스가 파이프를 채운 뒤에 늦게 읽는다(Codex FIX2 재현)."""
+    import threading
+    import time
+
+    read_end, write_end = os.pipe()
+    os.set_blocking(write_end, False)
+    chunks = []
+    try:
+        proc = subprocess.Popen(argv, cwd=BACKEND, env=env, stdout=write_end, stderr=subprocess.PIPE)
+        os.close(write_end)
+        write_end = None
+
+        def reader(fd):
+            time.sleep(delay)
+            with os.fdopen(fd, "rb") as stream:
+                chunks.append(stream.read())
+        thread = threading.Thread(target=reader, args=(read_end,))
+        thread.start()
+        read_end = None
+        _, err = proc.communicate(timeout=60)
+        thread.join(timeout=60)
+    finally:
+        if write_end is not None:
+            os.close(write_end)
+        if read_end is not None:
+            os.close(read_end)
+    return proc.returncode, b"".join(chunks), err
+
+
+@pytest.mark.skipif(not hasattr(os, "set_blocking"), reason="os.set_blocking 없음")
+@pytest.mark.parametrize("unbuffered", [False, True])
+def test_fix3_c2_1_nonblocking_pipe_with_late_reader(db, roles, unbuffered):
+    """Codex test_fix2_nonblocking.py 재현 → 새 기대값: 종료 0이면 완전한 JSON, 불완전하면 종료 0이 아니다."""
+    _since_rows(db, 250)
+    env = _script_env(DATABASE_URL_PLATFORM_RO=roles["ro"])
+    if unbuffered:
+        env["PYTHONUNBUFFERED"] = "1"
+    code, data, err = _late_reader_run(
+        [sys.executable, str(SCRIPT), "--since", "2026-12-01T00:00:00+09:00", "--json"], env)
+    try:
+        rows = len(json.loads(data)["rows"])
+    except (json.JSONDecodeError, KeyError, UnicodeDecodeError):
+        rows = None
+    if code == 0:
+        assert rows == 250
+    else:
+        assert rows is None or code != 0
+    # 이 플랫폼에서 차단 모드로 되돌릴 수 있으면 실제로 완전한 출력과 종료 0이어야 한다.
+    assert (code, rows, err) == (0, 250, b"")
+
+
+def test_fix3_c2_1_still_nonblocking_stdout_writes_nothing(monkeypatch):
+    script = _load_script()
+    monkeypatch.setattr(sys, "argv", ["platform_billing_report.py", "--json"])
+    out = _BrokenOut(ok=10)
+    out.fileno = lambda: 99
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(script.os, "get_blocking", lambda fd: False)
+
+    def refuse_change(fd, flag):
+        raise OSError("AUDIT_SET_BLOCKING")
+    monkeypatch.setattr(script.os, "set_blocking", refuse_change)
+    monkeypatch.setattr(script.os, "dup2", lambda *a: None)
+    called = []
+    monkeypatch.setattr(br, "main", lambda: called.append(1) or 0)
+    assert script.run() == 2 and out.written == [] and called == []
+
+
+def test_fix3_c2_1_blocking_check_falls_through_when_unknown(monkeypatch):
+    script = _load_script()
+    monkeypatch.setattr(sys, "argv", ["platform_billing_report.py"])
+    monkeypatch.setattr(br, "main", lambda: 0)
+    monkeypatch.setattr(sys, "stdout", io.StringIO())  # fileno 없음
+    assert script.run() == 0
+
+    def unsupported(fd):
+        raise OSError(87, "AUDIT_UNSUPPORTED")  # Windows 파일·콘솔·NUL
+    out = io.StringIO()
+    out.fileno = lambda: 99
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(script.os, "get_blocking", unsupported)
+    assert script.run() == 0
+
+
+def test_fix3_c2_1_nonblocking_stdout_is_switched_to_blocking(monkeypatch):
+    script = _load_script()
+    state = {"blocking": False}
+    monkeypatch.setattr(sys, "argv", ["platform_billing_report.py"])
+    out = io.StringIO()
+    out.fileno = lambda: 99
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(script.os, "get_blocking", lambda fd: state["blocking"])
+    monkeypatch.setattr(script.os, "set_blocking", lambda fd, flag: state.update(blocking=flag))
+    monkeypatch.setattr(br, "main", lambda: 0)
+    assert script.run() == 0 and state["blocking"] is True
+
+
+def test_fix3_c2_2_import_failure_with_closed_pipe_exits_2_quietly(tmp_path):
+    copy = tmp_path / "backend"
+    for folder in ("app", "scripts"):
+        shutil.copytree(BACKEND / folder, copy / folder, ignore=shutil.ignore_patterns("__pycache__"))
+    (copy / ".env").write_bytes(b"\xff\xfe AUDIT\n")
+    for argv in ([], ["--json"]):
+        read_end, write_end = os.pipe()
+        os.close(read_end)  # 받는 쪽을 먼저 닫는다
+        try:
+            proc = subprocess.run([sys.executable, str(copy / "scripts" / SCRIPT.name), *argv], cwd=tmp_path,
+                                  env=_script_env(), stdout=write_end, stderr=subprocess.PIPE, timeout=60)
+        finally:
+            os.close(write_end)
+        assert proc.returncode == 2 and proc.stderr == b"", proc.stderr
+
+
+def test_fix3_normal_pipe_large_since_output_is_complete(db, roles):
+    _since_rows(db, 250)
+    env = _script_env(DATABASE_URL_PLATFORM_RO=roles["ro"])
+    since = ("--since", "2026-12-01T00:00:00+09:00")
+    proc = subprocess.run([sys.executable, str(SCRIPT), *since, "--json"], cwd=BACKEND, env=env,
+                          capture_output=True, timeout=60)
+    assert len(proc.stdout) > 8192 and proc.returncode == 0 and proc.stderr == b""
+    assert len(json.loads(proc.stdout)["rows"]) == 250
+    proc = subprocess.run([sys.executable, str(SCRIPT), *since], cwd=BACKEND, env=env,
+                          capture_output=True, timeout=60)
+    assert len(proc.stdout) > 8192 and proc.returncode == 0 and proc.stderr == b""
+    lines = proc.stdout.decode("ascii").splitlines()
+    assert sum(line.lstrip().startswith("order=") for line in lines) == 250

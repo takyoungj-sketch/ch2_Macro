@@ -713,7 +713,11 @@ class _GuardedOut:
 
     def write(self, text: str) -> int:
         self.started = True
-        return self._stream.write(text)
+        written = self._stream.write(text)
+        # 쓴 글자 수를 정수로 돌려줬는데 모자라면 쓰기 실패다(FIX3 C2-1). None은 성공으로 본다.
+        if isinstance(written, int) and not isinstance(written, bool) and written < len(text):
+            raise OSError("short write")
+        return written
 
     def flush(self) -> None:
         self._stream.flush()

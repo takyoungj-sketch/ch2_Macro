@@ -24,6 +24,10 @@ if str(ROOT) not in sys.path:
 
 def run() -> int:
     as_json = "--json" in sys.argv[1:]
+    if not _ensure_blocking_stdout():
+        # 비차단 stdout은 출력이 잘려도 쓰기가 성공한 것처럼 보일 수 있다. 아무것도 쓰지 않고 2(FIX3 C2-1).
+        _silence_stdout()
+        return 2
     try:
         # 설정(.env 해석) 실패도 트레이스백 없이 같은 형태로 끝낸다(FIX1 C2).
         from app.platform.billing_report import main
@@ -33,7 +37,7 @@ def run() -> int:
             print(json.dumps({"REFUSED": reason}) if as_json else f"REFUSED: {reason}")
             sys.stdout.flush()
         except Exception:  # noqa: BLE001 - 출력 실패는 조용히 2(FIX2 C2-F)
-            pass
+            _silence_stdout()  # 종료 flush가 다시 실패해 120이 되지 않게(FIX3 C2-2)
         return 2
     try:
         # 출력 쓰기·flush 실패는 더 쓰지 않고 종료 2(FIX2 C2-F).
@@ -43,6 +47,28 @@ def run() -> int:
         _silence_stdout()
         return 2
     return code
+
+
+def _ensure_blocking_stdout() -> bool:
+    """stdout fd가 비차단이면 차단으로 바꾼다(FIX3 C2-1).
+
+    확인할 수 없는 스트림·플랫폼(fd 없음, Windows의 콘솔·파일 등)은 True(그대로 진행).
+    바꾸려다 실패했고 여전히 비차단임이 확인될 때만 False.
+    """
+    try:
+        fd = sys.stdout.fileno()
+        if os.get_blocking(fd):
+            return True
+    except Exception:  # noqa: BLE001 - 확인 불가는 그대로 진행
+        return True
+    try:
+        os.set_blocking(fd, True)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return bool(os.get_blocking(fd))
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def _silence_stdout() -> None:
