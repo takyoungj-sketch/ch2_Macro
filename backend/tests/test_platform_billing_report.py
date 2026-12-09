@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 import io
 import json
+import logging
 import os
+import shutil
 import re
 import subprocess
 import sys
@@ -38,6 +40,7 @@ PAYKEY = "MARKPAYMENTKEYP5B"
 MICROS = "1767323045123456"
 FOREIGN = "MARKFOREIGNORDERP5B"
 MARKERS = (EMAIL, CUSTOMER, BILLING, EXTERNAL, PAYKEY, MICROS, FOREIGN)
+RESUMED_AT_READER = br._resumed_at
 
 RO_COLUMNS = (
     "id, user_id, product, source, external_id, status, plan_id, current_period_end, next_billing_at, "
@@ -54,7 +57,7 @@ def roles(platform):
     """설계 §5.3과 같은 역할(ro)과 어긋난 역할 셋. 모듈 끝에 권한을 거두고 지운다."""
     url = make_url(platform["dsn"])
     tag = uuid.uuid4().hex[:8]
-    names = {kind: f"p5b_{kind}_{tag}" for kind in ("ro", "rw", "users", "key")}
+    names = {kind: f"p5b_{kind}_{tag}" for kind in ("ro", "rw", "users", "key", "ucol")}
     admin = create_engine(url, isolation_level="AUTOCOMMIT")
     database = url.database
     try:
@@ -72,6 +75,8 @@ def roles(platform):
                     conn.execute(text(f'GRANT SELECT ({RO_COLUMNS}) ON subscriptions TO "{name}"'))
                 if kind == "users":
                     conn.execute(text(f'GRANT SELECT ON users TO "{name}"'))
+                if kind == "ucol":
+                    conn.execute(text(f'GRANT SELECT (email) ON users TO "{name}"'))
         yield {kind: url.set(username=name, password=None).render_as_string(hide_password=False)
                for kind, name in names.items()}
     finally:
@@ -351,11 +356,13 @@ def test_outputs_carry_no_sensitive_values(db, ro, toss, monkeypatch):
     joined = "\n".join(outputs)
     for marker in MARKERS + ("MARKSECRETP5B", "MARKHOOKP5B", "secret text"):
         assert marker not in joined
-    assert "ch2-" in joined and "-…-20261201" in joined and "foreign-order" in joined
+    # FIX1 I1: … → ...
+    assert "ch2-" in joined and "-...-20261201" in joined and "foreign-order" in joined
 
 
 def test_mask_order():
-    assert br.mask_order("ch2-12-1767323045000000-20261201") == "ch2-12-…-20261201"
+    # FIX1 I1: … → ...
+    assert br.mask_order("ch2-12-1767323045000000-20261201") == "ch2-12-...-20261201"
     assert br.mask_order("other-12") == "foreign-order"
     assert br.mask_order(None) == "foreign-order"
 
@@ -436,15 +443,15 @@ def test_open_rows_over_24h(db, ro):
 # ---------------------------------------------------------------- 대조
 
 
-def _reconcile_case(db, toss, ledger_status, toss_result, **ledger_kwargs):
+def _reconcile_case(db, toss, ledger_status, toss_result, *, code=0, **ledger_kwargs):
     uid = _user(db)
     sid = _sub(db, uid)
     order_id = _order(sid)
     _ledger(db, order_id, uid, sid, ledger_status, **ledger_kwargs)
     db.commit()
     toss["orders"][order_id] = toss_result(order_id) if callable(toss_result) else toss_result
-    code, report = run_json("--reconcile")
-    assert code == 0
+    exit_code, report = run_json("--reconcile")
+    assert exit_code == code
     (row,) = report["rows"]
     assert toss["lookups"] == [order_id]
     return row, report
@@ -478,13 +485,16 @@ def test_amount_mismatch_is_reported(db, ro, toss):
     RuntimeError("transport"),
 ])
 def test_lookup_failure_is_unchecked_not_mismatch(db, ro, toss, failure):
-    row, report = _reconcile_case(db, toss, "approved", failure)
+    # FIX1 C5: 대상 1건이 전부 확인 실패면 종료 2(INCOMPLETE).
+    row, report = _reconcile_case(db, toss, "approved", failure, code=2)
+    assert report["INCOMPLETE"] == "all_unchecked"
     assert (row["toss"], row["verdict"]) == ("lookup_failed", "UNCHECKED")
     assert (report["reconcile_checked"], report["reconcile_mismatch"], report["reconcile_unchecked"]) == (1, 0, 1)
 
 
 def test_other_order_echo_is_unchecked(db, ro, toss):
-    row, _ = _reconcile_case(db, toss, "approved", lambda o: _payment("ch2-1-2-20261201"))
+    # FIX1 C5: 대상 1건이 전부 확인 실패면 종료 2(INCOMPLETE).
+    row, _ = _reconcile_case(db, toss, "approved", lambda o: _payment("ch2-1-2-20261201"), code=2)
     assert (row["toss"], row["verdict"]) == ("lookup_failed", "UNCHECKED")
 
 
@@ -579,3 +589,375 @@ def test_settings_field_defaults_empty():
 
     assert Settings.model_fields["platform_ro_database_url"].default == ""
     assert Settings.model_fields["platform_ro_database_url"].validation_alias == "DATABASE_URL_PLATFORM_RO"
+
+
+# ================================================================ FIX1 (검수 1회차 보완)
+
+
+@pytest.fixture(autouse=True)
+def _restore_http_log_levels():
+    saved = {name: logging.getLogger(name).level for name in ("httpx", "httpcore")}
+    yield
+    for name, level in saved.items():
+        logging.getLogger(name).setLevel(level)
+
+
+def _state(monkeypatch, response):
+    def lookup(_order_id):
+        if isinstance(response, Exception):
+            raise response
+        return response
+    monkeypatch.setattr(br, "get_payment_by_order", lookup)
+    return br.toss_state("ch2-7-123-20261209")
+
+
+ORDER7 = "ch2-7-123-20261209"
+ROW7 = {"order_id": ORDER7, "status": "approved", "amount_krw": 10000, "cancel_total_krw": 0, "review_needed": False}
+
+
+# ---- B1: 불완전한 응답은 match가 아니다
+
+
+@pytest.mark.parametrize("echo", [{}, {"orderId": None}, {"orderId": ""}, {"orderId": "ch2-7-999-20261209"},
+                                  {"orderId": 7}])
+def test_fix1_b1_order_echo_must_be_the_same_nonempty_order(monkeypatch, echo):
+    body = {"status": "DONE", "totalAmount": 10000, **echo}
+    toss, payment = _state(monkeypatch, body)
+    assert (toss, payment) == ("lookup_failed", None)
+    assert br.judge(ROW7, toss, payment)["verdict"] == "UNCHECKED"
+
+
+@pytest.mark.parametrize(("ledger", "changes", "verdict"), [
+    # 정상 DONE + 취소 없음
+    ("approved", {"cancels": None}, "match"),
+    ("approved", {}, "match"),
+    ("approved", {"cancels": []}, "match"),
+    # DONE + 읽을 수 없는 cancels
+    ("approved", {"cancels": {}}, "UNCHECKED"),
+    ("approved", {"cancels": [{"cancelAmount": "10000"}]}, "UNCHECKED"),
+    ("approved", {"cancels": ["x"]}, "UNCHECKED"),
+    # 취소인데 누계를 읽지 못함
+    ("canceled", {"status": "CANCELED", "cancels": []}, "UNCHECKED"),
+    ("canceled", {"status": "CANCELED", "cancels": [{"cancelAmount": 0}]}, "UNCHECKED"),
+    ("canceled", {"status": "CANCELED", "cancels": None}, "UNCHECKED"),
+    ("canceled", {"status": "CANCELED", "cancels": {}}, "UNCHECKED"),
+    ("partial_canceled", {"status": "PARTIAL_CANCELED", "cancels": []}, "UNCHECKED"),
+    # 취소를 원장이 모르면 누계와 상관없이 불일치
+    ("approved", {"status": "CANCELED", "cancels": None}, "MISMATCH"),
+    ("approved", {"status": "CANCELED", "cancels": [{"cancelAmount": 10000}]}, "MISMATCH"),
+    # 취소 누계를 읽을 수 있으면 비교
+    ("canceled", {"status": "CANCELED", "cancels": [{"cancelAmount": 10000}]}, "match"),
+])
+def test_fix1_b1_cancel_total_must_be_readable(monkeypatch, ledger, changes, verdict):
+    body = {"orderId": ORDER7, "status": "DONE", "totalAmount": 10000, **changes}
+    cancel_total = 10000 if ledger == "canceled" else 0
+    toss, payment = _state(monkeypatch, body)
+    assert br.judge({**ROW7, "status": ledger, "cancel_total_krw": cancel_total}, toss, payment)["verdict"] == verdict
+
+
+def test_fix1_b1_missing_order_id_is_counted_in_attention(db, ro, toss):
+    """Codex 독립 시험 재현(주문번호 없는 응답) → 새 기대값: UNCHECKED이고 ATTENTION에 잡힌다."""
+    _, _, orders = _mixed(db)
+    toss["orders"][orders["approved"]] = {"status": "DONE", "totalAmount": 10000}
+    toss["orders"][orders["review"]] = _payment(orders["review"])
+    code, report = run_json("--reconcile")
+    assert code == 0
+    by_toss = {row["order"]: (row["toss"], row["verdict"]) for row in report["rows"]}
+    assert by_toss[br.mask_order(orders["approved"])] == ("lookup_failed", "UNCHECKED")
+    assert report["ATTENTION"] >= 1 and report["reconcile_unchecked"] == 1
+
+
+# ---- B2: HTTP 실패는 거래 없음이 아니다
+
+
+@pytest.mark.parametrize(("error", "state"), [
+    (TossApiError(404, '{"code":"NOT_FOUND_PAYMENT"}'), "absent"),
+    (TossApiError(503, '{"code":"NOT_FOUND_PAYMENT"}'), "lookup_failed"),
+    (TossApiError(500, '{"code":"NOT_FOUND_PAYMENT"}'), "lookup_failed"),
+    (TossApiError(400, '{"code":"NOT_FOUND_PAYMENT"}'), "lookup_failed"),
+    (TossApiError(404, '{"code":"OTHER_CODE"}'), "lookup_failed"),
+    (TossApiError(404, "not json"), "lookup_failed"),
+])
+def test_fix1_b2_absent_only_for_404_not_found(monkeypatch, error, state):
+    assert _state(monkeypatch, error) == (state, None)
+
+
+def test_fix1_b2_unreadable_status_code_is_lookup_failed(monkeypatch):
+    error = TossApiError(404, '{"code":"NOT_FOUND_PAYMENT"}')
+    error.status_code = "404"
+    assert _state(monkeypatch, error) == ("lookup_failed", None)
+
+
+def test_fix1_b2_503_not_found_is_unchecked_and_in_attention(db, ro, toss):
+    """Codex 독립 시험 재현(503 + 부재 코드, 주문번호 없는 응답) → 새 기대값."""
+    _, _, orders = _mixed(db)
+    toss["orders"][orders["unknown"]] = TossApiError(503, '{"code":"NOT_FOUND_PAYMENT","message":"AUDIT_BODY"}')
+    toss["orders"][orders["approved"]] = {"status": "DONE", "totalAmount": 10000}
+    toss["orders"][orders["review"]] = _payment(orders["review"])
+    code, report = run_json("--reconcile")
+    assert code == 0
+    assert [row["toss"] for row in report["rows"]] == ["approved", "lookup_failed", "lookup_failed"]
+    assert [row["verdict"] for row in report["rows"]] == ["match", "UNCHECKED", "UNCHECKED"]
+    assert report["reconcile_unchecked"] == 2 and report["reconcile_review_needed"] == 1
+    assert report["ATTENTION"] == 3
+    assert "AUDIT_BODY" not in json.dumps(report)
+
+
+# ---- B3: 아는 사유만
+
+
+@pytest.mark.parametrize(("reason", "shown"), [
+    ("cancel_signal", "cancel_signal"), ("approved_after_void", "approved_after_void"),
+    ("grant_recovered", "grant_recovered"), ("approved", "approved"), ("lookup_absent", "lookup_absent"),
+    ("lookup_approved", "lookup_approved"), ("lookup_declined", "lookup_declined"),
+    ("lookup_unknown", "lookup_unknown"), ("transport_error", "transport_error"),
+    ("unconfirmed_response", "unconfirmed_response"), ("absent_confirmed_cancel", "absent_confirmed_cancel"),
+    ("grant_failed_conflict", "grant_failed"), ("grant_failed_policy_start", "grant_failed"),
+    ("grant_failed_x", "grant_failed"),
+    ("AUDIT_TOKEN_SHAPED_VALUE", "OTHER"), ("REJECT_CARD_PAYMENT", "OTHER"), ("http_503", "OTHER"),
+    ("cancel_signal\n", "OTHER"), ("code\n", "OTHER"), ("한글", "OTHER"), (None, "OTHER"), (7, "OTHER"),
+    ("grant_failed_", "OTHER"),
+])
+def test_fix1_b3_reasons(reason, shown):
+    assert br._reason(reason) == shown
+
+
+def test_fix1_b3_token_shaped_reason_is_not_printed(db, ro):
+    """Codex 독립 시험 재현(토큰 모양 사유) → 새 기대값: 출력에 원문이 없고 OTHER."""
+    _, _, orders = _mixed(db)
+    db.execute(
+        text("UPDATE payment_ledger SET history = CAST(:h AS jsonb) WHERE order_id = :oid"),
+        {"h": json.dumps([{"reason": "AUDIT_TOKEN_SHAPED_VALUE"}, {"reason": "grant_failed_conflict"},
+                          {"reason": "cancel_signal"}]), "oid": orders["review"]},
+    )
+    db.commit()
+    for argv in ((), ("--json",)):
+        assert "AUDIT_TOKEN_SHAPED_VALUE" not in run(*argv)[1]
+    (row,) = run_json()[1]["ledger_review"]["rows"]
+    assert row["reasons"] == ["OTHER", "grant_failed", "cancel_signal"]
+
+
+# ---- C1
+
+
+def test_fix1_c1_users_column_grant_is_too_wide(db, roles, monkeypatch, toss):
+    monkeypatch.setattr(settings, "platform_ro_database_url", roles["ucol"])
+    for argv in ((), ("--reconcile",), ("--since", "2026-12-01T00:00:00+09:00")):
+        assert run(*argv) == (2, "REFUSED: role_too_wide\n")
+
+
+# ---- C2
+
+
+def test_fix1_c2_bad_argument_prints_no_raw_value(ro, capsys):
+    out = io.StringIO()
+    code = br.main(["--json", "--interval", "AUDIT_ARGUMENT"], now=NOW, out=out)
+    captured = capsys.readouterr()
+    assert code == 2 and json.loads(out.getvalue()) == {"REFUSED": "bad_arguments"}
+    assert "AUDIT_ARGUMENT" not in captured.out + captured.err
+    for argv in (["--nope=AUDIT_ARGUMENT"], ["--days", "AUDIT_ARGUMENT", "--reconcile"], ["--help"]):
+        assert run(*argv) == (2, "REFUSED: bad_arguments\n")
+    assert "AUDIT_ARGUMENT" not in "".join(capsys.readouterr())
+
+
+def test_fix1_c2_unexpected_error_is_internal_error(db, ro, monkeypatch, capsys):
+    def boom(conn, now):
+        raise ValueError("AUDIT_SECRET_MESSAGE")
+    monkeypatch.setattr(br, "collect_status", boom)
+    for argv, expected in (((), "REFUSED: internal_error type=ValueError\n"),
+                           (("--json",), '{"REFUSED": "internal_error type=ValueError"}\n')):
+        assert run(*argv) == (2, expected)
+    assert "AUDIT_SECRET_MESSAGE" not in "".join(capsys.readouterr())
+
+
+def _script_env(**extra):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("DATABASE_URL", "TOSS_", "CH2_BILLING", "CH2_TEST", "U5_TEST"))}
+    env.update(PYTHONDONTWRITEBYTECODE="1", **extra)
+    return env
+
+
+def test_fix1_c2_malformed_port_is_a_clean_refusal():
+    env = _script_env(DATABASE_URL_PLATFORM_RO="postgresql://u:AUDIT_PASSWORD@127.0.0.1:AUDIT_PORT/postgres")
+    proc = subprocess.run([sys.executable, str(SCRIPT), "--json"], cwd=BACKEND, env=env, capture_output=True,
+                          text=True, encoding="utf-8", timeout=60)
+    assert proc.returncode == 2 and proc.stderr == ""
+    assert json.loads(proc.stdout)["REFUSED"].startswith(("internal_error type=", "db_error type="))
+    assert "AUDIT_PORT" not in proc.stdout and "AUDIT_PASSWORD" not in proc.stdout
+
+
+def test_fix1_c2_unreadable_env_file_is_a_clean_refusal(tmp_path):
+    """Codex 독립 시험 재현(.env 해석 실패 → 종료 1·트레이스백) → 새 기대값: 종료 2, stderr 없음."""
+    copy = tmp_path / "backend"
+    for folder in ("app", "scripts"):
+        shutil.copytree(BACKEND / folder, copy / folder, ignore=shutil.ignore_patterns("__pycache__"))
+    (copy / ".env").write_bytes(b"\xff\xfe AUDIT\n")
+    for argv, check in ((["--json"], lambda o: json.loads(o)["REFUSED"]), ([], lambda o: o.strip()[9:])):
+        proc = subprocess.run([sys.executable, str(copy / "scripts" / SCRIPT.name), *argv], cwd=tmp_path,
+                              env=_script_env(), capture_output=True, text=True, encoding="utf-8", timeout=60)
+        assert proc.returncode == 2 and proc.stderr == "", proc.stderr
+        assert check(proc.stdout).startswith("internal_error type=")
+
+
+@pytest.mark.parametrize(("value", "shown"), [
+    ("2026-12-09T03:10:00+09:00", "2026-12-09T03:10:00+09:00"),
+    ("2026-12-09", "2026-12-09"),
+    ("2026-99-99", "invalid"), ("2026-12-09T25:00:00+09:00", "invalid"), ("not a stamp", "invalid"),
+    ("2026-12-09T03:10:00+09:00\nX", "invalid"), ("", "unset"),
+])
+def test_fix1_c2_resumed_at_must_parse(monkeypatch, value, shown):
+    monkeypatch.setenv("CH2_BILLING_RESUMED_AT", value)
+    assert RESUMED_AT_READER() == shown
+
+
+# ---- C3
+
+
+def test_fix1_c3_http_info_logs_are_off_during_a_run(db, ro):
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.INFO)
+    assert run()[0] == 0
+    for name in ("httpx", "httpcore"):
+        assert not logging.getLogger(name).isEnabledFor(logging.INFO)
+
+
+# ---- C4
+
+
+def test_fix1_c4_unknown_values_collapse_to_other(db, ro):
+    uid = _user(db)
+    db.execute(
+        text("INSERT INTO entitlements (user_id, product, active, expires_at) VALUES "
+             "(:uid, 'MARKPRODUCTX', TRUE, NULL), (:uid, 'macro', TRUE, NULL)"),
+        {"uid": uid},
+    )
+    db.commit()
+    report = run_json()[1]
+    assert report["entitlements_active"] == {"macro": 1, "other": 1}
+    assert "MARKPRODUCTX" not in json.dumps(report)
+
+
+def test_fix1_c4_counts_and_rows_use_known_values():
+    rows = [("pending", 2), ("MARK_STATUS", 3), ("한글", 1), ("canceled", 1)]
+    assert br._counts(rows, br.SUB_STATUSES, br.KNOWN_SUB_STATUSES) == {
+        "pending": 2, "active": 0, "past_due": 0, "expired": 0, "other": 4, "canceled": 1}
+    assert br._counts([("void", 1), ("MARK", 2)], br.LEDGER_STATUSES)["other"] == 2
+    assert br.judge({**ROW7, "status": "MARK_STATUS"}, "approved", {"totalAmount": 10000})["ledger"] == "other"
+
+
+# ---- C5
+
+
+def test_fix1_c5_all_unchecked_is_incomplete(db, ro, toss):
+    _, _, orders = _mixed(db)
+    for order_id in orders.values():
+        toss["orders"][order_id] = TimeoutError("AUDIT_TIMEOUT")
+    code, output = run("--reconcile")
+    assert code == 2
+    lines = output.splitlines()
+    assert lines[-2].startswith("ATTENTION: ") and lines[-1] == "INCOMPLETE: all_unchecked"
+    code, report = run_json("--reconcile")
+    assert code == 2 and report["INCOMPLETE"] == "all_unchecked"
+    assert report["reconcile_checked"] == report["reconcile_unchecked"] == 3
+
+
+def test_fix1_c5_review_needed_counts_in_attention(db, ro, toss):
+    _, _, orders = _mixed(db)
+    for order_id in (orders["approved"], orders["review"]):
+        toss["orders"][order_id] = _payment(order_id)
+    code, report = run_json("--reconcile")
+    assert code == 0 and "INCOMPLETE" not in report
+    review_row = next(row for row in report["rows"] if row["review_needed"])
+    assert review_row["verdict"] == "match"
+    assert report["reconcile_review_needed"] == 1
+    assert report["ATTENTION"] == report["reconcile_mismatch"] + report["reconcile_unchecked"] + 1
+
+
+def test_fix1_c5_empty_ledger_is_complete(db, ro, toss):
+    code, report = run_json("--reconcile")
+    assert code == 0 and report["reconcile_checked"] == 0 and report["ATTENTION"] == 0
+    assert "INCOMPLETE" not in report
+
+
+# ---- C6
+
+
+def test_fix1_c6_privileges_are_checked_before_any_data_query(db, ro, toss, monkeypatch):
+    from sqlalchemy import event
+
+    statements: list[str] = []
+    real = br.create_engine
+
+    def recording(*args, **kwargs):
+        engine = real(*args, **kwargs)
+        event.listen(engine, "before_cursor_execute",
+                     lambda conn, cursor, statement, *rest: statements.append(" ".join(statement.split())))
+        return engine
+
+    monkeypatch.setattr(br, "create_engine", recording)
+    _mixed(db)
+    for argv in ((), ("--reconcile",), ("--since", "2026-12-01T00:00:00+09:00")):
+        statements.clear()
+        run(*argv)
+        data = [i for i, sql in enumerate(statements)
+                if re.search(r"\bFROM (subscriptions|payment_ledger|entitlements)\b", sql)]
+        checks = [i for i, sql in enumerate(statements)
+                  if "default_transaction_read_only" in sql or "privilege(" in sql]
+        assert len(checks) == 4 and data, statements
+        assert max(checks) < statements.index("BEGIN READ ONLY") < min(data)
+
+
+def test_fix1_c6_resumed_at_comes_from_env_file_in_another_cwd(db, ro, monkeypatch, tmp_path):
+    from app import config
+
+    env_file = tmp_path / "backend.env"
+    env_file.write_text("CH2_BILLING_RESUMED_AT=2026-12-09T03:10:00+09:00\nOTHER=AUDIT_OTHER\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.delenv("CH2_BILLING_RESUMED_AT", raising=False)
+    monkeypatch.setattr(config, "_ENV_FILE", env_file)
+    monkeypatch.setattr(br, "_resumed_at", RESUMED_AT_READER)
+    code, report = run_json()
+    assert code == 0 and report["billing_resumed_at"] == "2026-12-09T03:10:00+09:00"
+    assert "AUDIT_OTHER" not in json.dumps(report)
+
+
+# ---- I1
+
+
+def test_fix1_i1_mask_uses_ascii_digits_and_fullmatch():
+    assert br.mask_order("ch2-12-123-20261209") == "ch2-12-...-20261209"
+    for value in ("ch2-１２-123-20261209", "ch2-12-123-20261209\n", "xch2-12-123-20261209", "ch2-12-123-2026120"):
+        assert br.mask_order(value) == "foreign-order"
+
+
+def test_fix1_i1_every_output_is_ascii(db, ro, toss):
+    uid, _, orders = _mixed(db)
+    sid = _sub(db, uid)
+    odd = "ch2-１２-123-20261209"
+    _ledger(db, odd, uid, sid, "attempted", review=True, reasons=("한글 사유", "code\n"))
+    db.execute(text("INSERT INTO entitlements (user_id, product, active) VALUES (:uid, '한글상품', TRUE)"),
+               {"uid": uid})
+    db.commit()
+    for order_id in orders.values():
+        toss["orders"][order_id] = _payment(order_id)
+    for argv in ((), ("--reconcile",), ("--since", "2026-11-01T00:00:00+09:00")):
+        for extra in ((), ("--json",)):
+            output = run(*argv, *extra)[1]
+            assert output.isascii(), (argv, extra)
+            assert "１２" not in output
+
+
+# ---- I2
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "NaN"])
+def test_fix1_i2_interval_must_be_finite(ro, value):
+    assert run("--reconcile", f"--interval={value}") == (2, "REFUSED: bad_interval\n")
+
+
+def test_fix1_i1_json_escapes_non_ascii_even_if_a_value_slips_through():
+    out = io.StringIO()
+    br._emit({"x": "한글…"}, True, out)
+    assert out.getvalue().isascii() and json.loads(out.getvalue()) == {"x": "한글…"}
