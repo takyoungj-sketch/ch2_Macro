@@ -45,6 +45,7 @@ import {
 } from "../utils/similarity";
 import SimilarityInputDialog from "./SimilarityInputDialog";
 import SimilarityPopover from "./SimilarityPopover";
+import { buildAi2TransactionView, type Ai2TransactionView } from "@ch2/ai2-screen/transactionEvidence";
 
 async function txExportErrorMessage(err: unknown): Promise<string> {
   const ax = err as { response?: { data?: Blob | { detail?: string } } };
@@ -77,12 +78,15 @@ export default function BuiltTransactionListModal({
   assetType,
   exportParams,
   summary,
+  onAi2ViewChange,
 }: {
   open: boolean;
   onClose: () => void;
   assetType: AssetType;
   exportParams: Omit<TransactionQueryParams, "page" | "page_size">;
   summary?: string;
+  /** AI2-009: 관리자 AI2 근거용 모달 상태. 모달 계산·표시에는 쓰지 않는다. */
+  onAi2ViewChange?: (view: Ai2TransactionView | null) => void;
 }) {
   const [exportLoading, setExportLoading] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -158,6 +162,29 @@ export default function BuiltTransactionListModal({
     setSimilarityErrors({ subject: {}, weights: {} });
     setSimilarityMinScore(null);
   }, [open, listIdentity]);
+
+  useEffect(() => {
+    if (!onAi2ViewChange) return;
+    if (!open || !txQ.data) {
+      onAi2ViewChange(null);
+      return;
+    }
+    const current = buildSimilarityRequest(similarityState.draft, [], similarityState.filters, similarityState.weights);
+    onAi2ViewChange(buildAi2TransactionView({
+      total,
+      loaded: items.length,
+      truncated,
+      selectedRowId,
+      reviewedRowIds,
+      reviewedOnly,
+      minScore: similarityMinScore,
+      similarity: similarityState,
+      current: { subject: current.subject, filters: current.filters, weights: current.weights ?? {} },
+    }));
+  }, [onAi2ViewChange, open, txQ.data, total, items, truncated, selectedRowId, reviewedRowIds, reviewedOnly,
+    similarityMinScore, similarityState]);
+
+  useEffect(() => () => onAi2ViewChange?.(null), [onAi2ViewChange]);
 
   const detailRow: BuiltTransactionRow | null =
     detailId == null ? null : items.find((row) => row.id === detailId) ?? null;

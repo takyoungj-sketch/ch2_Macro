@@ -1,0 +1,284 @@
+"""AI2-009 거래목록 모달 상태 블록 시험."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from app.ai2_screen.prompt import SYSTEM_PROMPT, build_messages
+from app.ai2_screen.rows import sanitize_row
+from app.ai2_screen.transaction_view import (
+    INVALID,
+    MAX_IDS,
+    build_transaction_view_text,
+    parse_transaction_view,
+)
+
+# 합성 식별값: 원장 id·지번·도로명·검색어. 블록·기록 어디에도 나오면 안 된다.
+LEDGER_IDS = (987654301, 987654302, 987654303, 987654304)
+LOT = "산77-9번지"
+ROAD = "가상누출로12길"
+SEARCH = "검색어ZQX"
+SECRETS = (LOT, ROAD, SEARCH, *map(str, LEDGER_IDS))
+
+
+def _rows(count=3):
+    return [sanitize_row({"price": 1000 * n, "gross_area": 10, "zone_type": "일반상업",
+                          "building_use": "제2종근린생활"}, n) for n in range(1, count + 1)]
+
+
+def _id_map():
+    return {LEDGER_IDS[0]: 1, LEDGER_IDS[1]: 2, LEDGER_IDS[2]: 3}
+
+
+def _item(identifier, score, group="normal", reasons=(), road=0.0):
+    return {"id": identifier, "group": group, "similarity": score, "coverage": 1.0,
+            "reasons": list(reasons), "distances": {"land_area": 0.123456, "zone": 0.5, "road_name": road},
+            "age": 3, "age_from_ledger": False}
+
+
+def _done_view(**overrides):
+    view = {
+        "version": 1, "list_total": 90, "list_loaded": 90, "list_truncated": False,
+        "selected_id": LEDGER_IDS[0], "reviewed_ids": [LEDGER_IDS[1], LEDGER_IDS[2], LEDGER_IDS[3]],
+        "reviewed_only": False, "min_score": None,
+        "similarity": {
+            "status": "done", "stale_reasons": [],
+            "subject": {"land_area": 120.5, "gross_area": 0, "assessed_land_price": None, "age": 12,
+                        "zone_type": "일반상업", "road_width_label": "12m미만", "building_use": "제2종근린생활",
+                        "structure_group": "RC", "road_name_input": True},
+            "variables_used": ["land_area", "zone", "road_name"],
+            "weights_applied": {"land_area": 0.3333, "zone": 0.3333, "road_name": 0.3334},
+            "weights_ignored": [], "weights_customized": False,
+            "filters_applied": {"same_zone": {"requested": False, "applied": False, "reason": "user_off"},
+                                "land_ratio": {"requested": True, "applied": True, "reason": None},
+                                "gross_ratio": {"requested": True, "applied": False, "reason": "not_input"},
+                                "exclude_partial": {"requested": True, "applied": True, "reason": None}},
+            "counts": {"normal": 3, "low_coverage": 0, "excluded": 1, "unlinked_candidates": 0},
+            "items": [_item(LEDGER_IDS[0], 91), _item(LEDGER_IDS[1], 80, road=1.0),
+                      _item(LEDGER_IDS[2], 70), _item(LEDGER_IDS[3], 40, "excluded", ["지분거래"])],
+        },
+    }
+    view.update(overrides)
+    return view
+
+
+def _text(view, rows=None, id_map=None):
+    parsed = parse_transaction_view(json.dumps(view, ensure_ascii=False))
+    return build_transaction_view_text(parsed, id_to_row_no=_id_map() if id_map is None else id_map,
+                                       rows=_rows() if rows is None else rows)
+
+
+def _messages(view_text):
+    return build_messages(context={"app": "built", "panel": "RegressionCard", "facts": {}},
+                          rows=_rows(), total_rows=3, question="질문", images=[], transaction_view=view_text)
+
+
+def test_absent_view_keeps_messages_byte_identical_and_block_is_only_appended():
+    base = _messages(None)
+    assert json.dumps(_messages(None), ensure_ascii=False) == json.dumps(base, ensure_ascii=False)
+    assert build_transaction_view_text(None, id_to_row_no={}, rows=[]) is None
+    text = _text(_done_view())
+    after = _messages(text)
+    assert after[0]["content"] == SYSTEM_PROMPT == base[0]["content"]
+    evidence = after[1]["content"][0]["text"]
+    assert evidence == base[1]["content"][0]["text"] + "\n\n" + text
+    assert after[1]["content"][1:] == base[1]["content"][1:]
+
+
+def test_done_block_maps_ids_to_row_numbers_and_keeps_scores_distances_and_road_state():
+    text = _text(_done_view())
+    head, table = text.split("\n유사물건 점수(거래 행 row_no 기준, 화면 점수 순서):\n")
+    block = json.loads(head.removeprefix("거래목록 화면 상태: "))
+    assert block["selected_row_no"] == 1
+    assert block["reviewed_by_user_row_nos"] == [2, 3]
+    assert block["reviewed_by_user_count"] == 3
+    assert block["범위"] == {"모달_조회_전체": 90, "모달_불러온_건수": 90, "모달_5000건_잘림": False,
+                           "AI2_근거_거래_행": 3, "상태에_나온_거래": 4, "거래_행에_대응된_거래": 3,
+                           "거래_행에_대응_안_된_거래": 1}
+    assert "검토 1건" in block["범위_불완전"]
+    sim = block["유사물건"]
+    assert sim["상태"] == "완료"
+    assert sim["대상_입력"]["gross_area(㎡)"] == 0 and sim["대상_입력"]["assessed_land_price(원/㎡)"] == "미입력"
+    assert sim["대상_입력"]["road_name"] == "입력 있음(값 미전달)"
+    assert sim["조건"]["gross_ratio"] == "적용 안 함(대상 값 미입력)"
+    assert sim["대응된_거래_수"] == 3 and sim["대응_안_된_거래_수"] == 1
+    lines = table.splitlines()
+    assert lines[0] == "row_no|group|similarity|coverage|d_land_area|d_zone|road_name|reasons"
+    assert lines[1:] == ["1|일반|91|1.0|0.1235|0.5|일치|", "2|일반|80|1.0|0.1235|0.5|불일치|",
+                         "3|일반|70|1.0|0.1235|0.5|일치|"]
+
+
+@pytest.mark.parametrize(("similarity", "expected"), [
+    (None, {"상태": "미계산"}),
+    ({"status": "not_calculated"}, {"상태": "미계산"}),
+    ({"status": "calculating"}, {"상태": "계산 중"}),
+    ({"status": "failed"}, {"상태": "실패"}),
+    ({"status": "stale", "stale_reasons": ["subject"]}, {"상태": "다시 계산 전(stale)", "바뀐_항목": ["대상 입력 변경"]}),
+    ({"status": "stale", "stale_reasons": ["weights"]}, {"상태": "다시 계산 전(stale)", "바뀐_항목": ["비중 변경"]}),
+    ({"status": "stale", "stale_reasons": ["list"]}, {"상태": "다시 계산 전(stale)", "바뀐_항목": ["거래목록 변경"]}),
+])
+def test_non_done_states_give_one_status_and_no_scores(similarity, expected):
+    if similarity is not None and similarity["status"] != "not_calculated":
+        # 완료가 아니면 함께 실려 온 점수·대상 입력은 쓰지 않는다.
+        similarity = {**_done_view()["similarity"], **similarity, "stale_reasons": similarity.get("stale_reasons", [])}
+    text = _text(_done_view(similarity=similarity))
+    block = json.loads(text.removeprefix("거래목록 화면 상태: "))
+    assert block["유사물건"] == expected
+    assert "유사물건 점수" not in text and "\n" not in text
+
+
+def test_selection_and_review_only_without_similarity():
+    text = _text(_done_view(similarity=None, selected_id=None, reviewed_ids=[LEDGER_IDS[2]], reviewed_only=True))
+    block = json.loads(text.removeprefix("거래목록 화면 상태: "))
+    assert block["selected_row_no"] == "없음"
+    assert block["reviewed_by_user_row_nos"] == [3] and block["reviewed_only_view"] is True
+    assert "범위_불완전" not in block
+
+
+def test_min_score_and_truncation_are_reported_as_facts():
+    text = _text(_done_view(min_score=60, list_total=7200, list_loaded=5000, list_truncated=True))
+    block = json.loads(text.split("\n")[0].removeprefix("거래목록 화면 상태: "))
+    assert block["유사물건"]["점수_하한_보기"] == 60
+    assert block["범위"]["모달_5000건_잘림"] is True and block["범위"]["모달_조회_전체"] == 7200
+
+
+def test_unmatched_selected_and_missing_ids_mark_scope_incomplete():
+    text = _text(_done_view(selected_id=111), id_map={LEDGER_IDS[0]: 1})
+    block = json.loads(text.split("\n")[0].removeprefix("거래목록 화면 상태: "))
+    assert block["selected_row_no"] == "대응 안 됨"
+    assert "선택 1건" in block["범위_불완전"] and "유사도 일반 그룹 2건" in block["범위_불완전"]
+
+
+@pytest.mark.parametrize("raw", [
+    "not json", "[]", json.dumps({"version": 2}),
+    json.dumps({**_done_view(), "reviewed_ids": list(range(MAX_IDS + 1))}),
+    json.dumps({**_done_view(), "list_total": True}),
+    json.dumps({**_done_view(), "selected_id": "987654301"}),
+    "x" * (4 * 1024 * 1024 + 1),
+], ids=["text", "list", "version", "too-many-ids", "bool-count", "string-id", "too-big"])
+def test_invalid_view_becomes_one_fact_line_without_echo(raw):
+    parsed = parse_transaction_view(raw)
+    assert parsed is INVALID
+    text = build_transaction_view_text(parsed, id_to_row_no=_id_map(), rows=_rows())
+    assert text == "거래목록 화면 상태: 형식이 올바르지 않아 받지 않음."
+
+
+def _leaky_view():
+    view = _done_view()
+    view[SEARCH] = {LOT: ROAD}
+    view["search"] = SEARCH
+    view["draft"] = {"road_name": ROAD, "lot_number": LOT}
+    view["similarity"]["calculation_snapshot"] = {"subject": {"road_name": ROAD}, "rows_hash": SEARCH}
+    view["similarity"]["subject"].update({"road_name": ROAD, "lot_number": LOT, ROAD: 1,
+                                          "zone_type": ROAD, "building_use": LOT})
+    view["similarity"]["variables_used"].append(ROAD)
+    view["similarity"]["weights_applied"][ROAD] = 0.1
+    view["similarity"]["weights_ignored"] = [LOT]
+    view["similarity"]["filters_applied"][SEARCH] = {"requested": True, "applied": True, "reason": None}
+    view["similarity"]["items"][0]["reasons"] = [f"도로명 {ROAD} 불일치", LOT, "지분거래"]
+    view["similarity"]["items"][0]["distances"][LOT] = 0.5
+    view["similarity"]["items"][0][ROAD] = SEARCH
+    return view
+
+
+def test_identifiers_in_values_nested_objects_keys_and_reasons_never_reach_block():
+    text = _text(_leaky_view())
+    assert all(secret not in text for secret in SECRETS)
+    assert "목록 밖 값(미전달)" in text
+    assert "1|일반|91|1.0|0.1235|0.5|일치|지분거래" in text
+
+
+def _context():
+    return {"app": "built", "panel": "RegressionCard", "facts": {"primary": {"n": 3}}}
+
+
+def _ask(client, view, **extra):
+    files = {"transaction_view": ("view.json", json.dumps(view, ensure_ascii=False).encode(), "application/json")}
+    return client.post("/api/lab/ai2/ask", data={"question": "유사물건 비교", "context_json": json.dumps(_context()),
+                                                 "query_scope_json": "{}"}, files=files, **extra)
+
+
+def _route_app():
+    from fastapi import FastAPI
+
+    from app.ai2_screen.router import router
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    return app
+
+
+def test_router_sends_block_but_no_identifier_to_model_log_or_response(monkeypatch):
+    import app.ai2_screen.router as ai2_router
+    from app.ai2_screen.provider import ProviderResult
+    from app.ai2_screen.usage import UsageRecord
+    from app.built.db import get_built_db
+    from app.config import settings
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("FEATURE_AI2_SCREEN", "admin")
+    monkeypatch.setattr(settings, "openai_api_key", "test-key")
+    lookup = {n: {"contract_date": "2026-01-0" + str(n), "price": 1000 * n, "lot_number": f"{n}-1",
+                  "region": "가상동"} for n in (1, 2, 3)}
+    monkeypatch.setattr(ai2_router, "fetch_built_rows_with_ids",
+                        lambda db, **_: (_rows(), 3, lookup, _id_map()))
+    seen, logged = [], []
+    monkeypatch.setattr(ai2_router, "call", lambda **kwargs: seen.append(kwargs["messages"]) or ProviderResult(
+        usage=UsageRecord(prompt_tokens=10, completion_tokens=5), elapsed_ms=1, text="1번 거래 1,000만원"))
+    monkeypatch.setattr(ai2_router.log, "monthly_spend", lambda: 0.0)
+    monkeypatch.setattr(ai2_router.log, "record", lambda **kwargs: logged.append(kwargs))
+    monkeypatch.setattr(settings, "qa_audit_token", "test-ai2-token")
+    app = _route_app()
+    app.dependency_overrides[get_built_db] = lambda: None
+    response = _ask(TestClient(app), _leaky_view(), headers={"X-Qa-Audit-Token": "test-ai2-token"})
+    assert response.status_code == 200, response.text
+    sent = json.dumps(seen[0], ensure_ascii=False)
+    assert "거래목록 화면 상태" in sent and "유사물건 점수" in sent
+    assert all(secret not in sent for secret in SECRETS)
+    assert all(secret not in json.dumps(logged, ensure_ascii=False, default=str) for secret in SECRETS)
+    body = response.json()
+    body.pop("row_lookup")
+    assert all(secret not in json.dumps(body, ensure_ascii=False) for secret in SECRETS)
+
+
+def test_router_without_view_sends_baseline_messages(monkeypatch):
+    import app.ai2_screen.router as ai2_router
+    from app.ai2_screen.provider import ProviderResult
+    from app.ai2_screen.usage import UsageRecord
+    from app.built.db import get_built_db
+    from app.config import settings
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("FEATURE_AI2_SCREEN", "admin")
+    monkeypatch.setattr(settings, "openai_api_key", "test-key")
+    monkeypatch.setattr(ai2_router, "fetch_built_rows_with_ids", lambda db, **_: (_rows(), 3, {}, _id_map()))
+    seen = []
+    monkeypatch.setattr(ai2_router, "call", lambda **kwargs: seen.append(kwargs["messages"]) or ProviderResult(
+        usage=UsageRecord(), elapsed_ms=1, text="답"))
+    monkeypatch.setattr(ai2_router.log, "monthly_spend", lambda: 0.0)
+    monkeypatch.setattr(ai2_router.log, "record", lambda **kwargs: None)
+    monkeypatch.setattr(settings, "qa_audit_token", "test-ai2-token")
+    app = _route_app()
+    app.dependency_overrides[get_built_db] = lambda: None
+    response = TestClient(app).post("/api/lab/ai2/ask", data={
+        "question": "질문", "context_json": json.dumps(_context()), "query_scope_json": "{}"},
+        headers={"X-Qa-Audit-Token": "test-ai2-token"})
+    assert response.status_code == 200
+    expected = build_messages(context={**_context(), "scope": {}}, rows=_rows(), total_rows=3, question="질문", images=[])
+    assert "거래목록 화면 상태" not in json.dumps(seen[0], ensure_ascii=False)
+    assert seen[0][0] == expected[0]
+
+
+def test_general_member_cannot_send_transaction_view(monkeypatch):
+    import app.admin_auth as admin_auth
+    import app.ai2_screen.router as ai2_router
+    from fastapi.testclient import TestClient
+
+    calls = []
+    monkeypatch.setenv("FEATURE_AI2_SCREEN", "admin")
+    monkeypatch.setattr(admin_auth, "caller_role", lambda _request: "member")
+    monkeypatch.setattr(ai2_router, "call", lambda **_: calls.append(True))
+    assert _ask(TestClient(_route_app()), _done_view()).status_code == 403
+    assert calls == []

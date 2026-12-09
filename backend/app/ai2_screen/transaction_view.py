@@ -1,0 +1,277 @@
+"""거래목록 모달 화면 상태(AI2-009).
+
+브라우저가 보낸 모달 상태에서 허용된 값만 골라 모델용 블록을 새로 만든다.
+원장 id는 서버 안에서 거래 행 row_no로 바꾼 뒤 버린다. 도로명·지번·검색어·원문 문장은 넘기지 않는다.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
+
+from app.built.similarity.constants import ROAD_GRADES, STRUCTURE_CODES, USE_GROUPS
+
+MAX_IDS = 5_000
+MAX_BYTES = 4 * 1024 * 1024
+
+WEIGHT_KEYS = ("land_area", "gross_area", "land_price", "age", "zone", "road_grade", "use", "structure", "road_name")
+FILTER_KEYS = ("same_zone", "land_ratio", "gross_ratio", "exclude_partial")
+# 유사도 엔진(_exclusion_reasons)이 만드는 고정 문장만 통과시킨다.
+ENGINE_REASONS = frozenset(
+    {
+        "용도지역 없음", "용도지역 불일치", "대지 없음", "대지 면적비 범위 밖",
+        "연면적 없음", "연면적 면적비 범위 밖", "지분거래", "정보 부족",
+    }
+)
+ZONE_LABELS = frozenset(
+    {
+        "제1종전용주거", "제2종전용주거", "제1종일반주거", "제2종일반주거", "제3종일반주거", "준주거",
+        "중심상업", "일반상업", "근린상업", "유통상업", "전용공업", "일반공업", "준공업",
+        "보전녹지", "생산녹지", "자연녹지", "보전관리", "생산관리", "계획관리", "농림", "자연환경보전",
+    }
+)
+_GROUP_LABELS = {"normal": "일반", "low_coverage": "정보 부족", "excluded": "조건 밖"}
+_STATUS_LABELS = {
+    "not_calculated": "미계산",
+    "calculating": "계산 중",
+    "failed": "실패",
+    "done": "완료",
+    "stale": "다시 계산 전(stale)",
+}
+_STALE_LABELS = {"subject": "대상 입력 변경", "weights": "비중 변경", "filters": "조건 변경", "list": "거래목록 변경"}
+_FILTER_REASON = {"user_off": "사용자가 끔", "not_input": "대상 값 미입력"}
+
+Finite = Annotated[float, Field(allow_inf_nan=False)]
+Label = Annotated[str, Field(max_length=60)]
+
+
+class _View(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+
+class SubjectView(_View):
+    land_area: Finite | None = None
+    gross_area: Finite | None = None
+    assessed_land_price: Finite | None = None
+    age: Finite | None = None
+    zone_type: Label | None = None
+    road_width_label: Label | None = None
+    building_use: Label | None = None
+    structure_group: Label | None = None
+    road_name_input: StrictBool = False
+
+
+class FilterView(_View):
+    requested: StrictBool
+    applied: StrictBool
+    reason: Literal["user_off", "not_input"] | None = None
+
+
+class CountsView(_View):
+    normal: StrictInt = Field(ge=0)
+    low_coverage: StrictInt = Field(ge=0)
+    excluded: StrictInt = Field(ge=0)
+    unlinked_candidates: StrictInt = Field(ge=0)
+
+
+class ItemView(_View):
+    id: StrictInt
+    group: Literal["normal", "low_coverage", "excluded"]
+    similarity: StrictInt | None = Field(default=None, ge=0, le=100)
+    coverage: Finite = Field(ge=0, le=1)
+    reasons: Annotated[list[Annotated[str, Field(max_length=200)]], Field(max_length=20)] = []
+    distances: Annotated[dict[str, Finite], Field(max_length=20)] = {}
+
+
+class SimilarityView(_View):
+    status: Literal["not_calculated", "calculating", "failed", "done", "stale"]
+    stale_reasons: Annotated[list[Literal["subject", "weights", "filters", "list"]], Field(max_length=4)] = []
+    subject: SubjectView | None = None
+    variables_used: Annotated[list[Label], Field(max_length=20)] = []
+    weights_applied: Annotated[dict[str, Finite], Field(max_length=20)] = {}
+    weights_ignored: Annotated[list[Label], Field(max_length=20)] = []
+    weights_customized: StrictBool = False
+    filters_applied: Annotated[dict[str, FilterView], Field(max_length=10)] = {}
+    counts: CountsView | None = None
+    items: Annotated[list[ItemView], Field(max_length=MAX_IDS)] = []
+
+
+class TransactionView(_View):
+    version: Literal[1]
+    list_total: StrictInt = Field(ge=0)
+    list_loaded: StrictInt = Field(ge=0, le=MAX_IDS)
+    list_truncated: StrictBool
+    selected_id: StrictInt | None = None
+    reviewed_ids: Annotated[list[StrictInt], Field(max_length=MAX_IDS)] = []
+    reviewed_only: StrictBool = False
+    min_score: StrictInt | None = Field(default=None, ge=0, le=100)
+    similarity: SimilarityView | None = None
+
+
+INVALID = object()
+
+
+def parse_transaction_view(raw: bytes | str | None) -> TransactionView | object | None:
+    """없으면 None, 형식이 틀리면 INVALID. 예외 문장에 받은 값을 싣지 않는다."""
+    if raw is None or raw in (b"", ""):
+        return None
+    if len(raw) > MAX_BYTES:
+        return INVALID
+    try:
+        data = json.loads(raw)
+        return TransactionView.model_validate(data)
+    except (ValueError, TypeError, ValidationError, RecursionError):
+        return INVALID
+
+
+def _num(value: float | None) -> float | int | None:
+    if value is None:
+        return None
+    return int(value) if float(value).is_integer() else round(float(value), 6)
+
+
+def _round(value: float) -> float:
+    return round(float(value), 4)
+
+
+def _subject(subject: SubjectView | None, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if subject is None:
+        return None
+    zones = ZONE_LABELS | {row["zone_type"] for row in rows if isinstance(row.get("zone_type"), str)}
+    uses = {label for group in USE_GROUPS for label in group} | {
+        (row.get("features") or {}).get("building_use") for row in rows
+    }
+
+    def label(value: str | None, allowed) -> str | None:
+        if value is None or not value.strip():
+            return "미입력"
+        return value if value in allowed else "목록 밖 값(미전달)"
+
+    numbers = {
+        "land_area(㎡)": subject.land_area,
+        "gross_area(㎡)": subject.gross_area,
+        "assessed_land_price(원/㎡)": subject.assessed_land_price,
+        "age(년)": subject.age,
+    }
+    out: dict[str, Any] = {key: "미입력" if value is None else _num(value) for key, value in numbers.items()}
+    out["zone_type"] = label(subject.zone_type, zones)
+    out["road_width"] = label(subject.road_width_label, ROAD_GRADES)
+    out["building_use"] = label(subject.building_use, uses)
+    out["structure_group"] = label(subject.structure_group, STRUCTURE_CODES)
+    out["road_name"] = "입력 있음(값 미전달)" if subject.road_name_input else "미입력"
+    return out
+
+
+def _road_name_state(similarity: SimilarityView, item: ItemView) -> str:
+    if "road_name" not in similarity.variables_used:
+        return "비교 안 함"
+    distance = item.distances.get("road_name")
+    if distance is None:
+        return "확인 불가"
+    return "일치" if distance == 0 else "불일치"
+
+
+def build_transaction_view_text(
+    view: TransactionView | object | None,
+    *,
+    id_to_row_no: dict[int, int],
+    rows: list[dict[str, Any]],
+) -> str | None:
+    """모델용 블록 텍스트. 받은 상태가 없으면 None."""
+    if view is None:
+        return None
+    if view is INVALID or not isinstance(view, TransactionView):
+        return "거래목록 화면 상태: 형식이 올바르지 않아 받지 않음."
+
+    def row_no(identifier: int | None) -> int | None:
+        return None if identifier is None else id_to_row_no.get(identifier)
+
+    reviewed = list(dict.fromkeys(view.reviewed_ids))
+    reviewed_rows = sorted(n for n in (row_no(i) for i in reviewed) if n is not None)
+    selected_row = row_no(view.selected_id)
+    similarity = view.similarity
+    done = similarity is not None and similarity.status == "done"
+    items = list({item.id: item for item in similarity.items}.values()) if done else []
+    matched_items = [(row_no(item.id), item) for item in items]
+    scored = [(n, item) for n, item in matched_items if n is not None]
+    modal_ids = {item.id for item in items} | set(reviewed) | ({view.selected_id} if view.selected_id is not None else set())
+    matched_ids = {i for i in modal_ids if row_no(i) is not None}
+
+    block: dict[str, Any] = {
+        "출처": "거래목록 화면 상태 — 관리자 브라우저에서 만든 값. 유사도 점수는 화면의 유사물건 계산 결과(서버 재계산 안 함).",
+        "범위": {
+            "모달_조회_전체": view.list_total,
+            "모달_불러온_건수": view.list_loaded,
+            "모달_5000건_잘림": view.list_truncated,
+            "AI2_근거_거래_행": len(rows),
+            "상태에_나온_거래": len(modal_ids),
+            "거래_행에_대응된_거래": len(matched_ids),
+            "거래_행에_대응_안_된_거래": len(modal_ids) - len(matched_ids),
+        },
+        "selected_row_no": "없음" if view.selected_id is None else (selected_row or "대응 안 됨"),
+        "reviewed_by_user_row_nos": reviewed_rows,
+        "reviewed_by_user_count": len(reviewed),
+        "reviewed_only_view": view.reviewed_only,
+    }
+    unmatched_parts = []
+    if view.selected_id is not None and selected_row is None:
+        unmatched_parts.append("선택 1건")
+    if len(reviewed_rows) != len(reviewed):
+        unmatched_parts.append(f"검토 {len(reviewed) - len(reviewed_rows)}건")
+    top_unmatched = sum(1 for n, item in matched_items if n is None and item.group == "normal")
+    if top_unmatched:
+        unmatched_parts.append(f"유사도 일반 그룹 {top_unmatched}건")
+    if unmatched_parts:
+        block["범위_불완전"] = (
+            "유사도·검토·선택 거래 중 AI2 거래 행에 대응되지 않은 거래가 있어 이 상태의 분석 범위가 불완전("
+            + ", ".join(unmatched_parts) + ")."
+        )
+
+    if similarity is None:
+        block["유사물건"] = {"상태": _STATUS_LABELS["not_calculated"]}
+    elif not done:
+        state: dict[str, Any] = {"상태": _STATUS_LABELS[similarity.status]}
+        if similarity.status == "stale" and similarity.stale_reasons:
+            state["바뀐_항목"] = [_STALE_LABELS[key] for key in dict.fromkeys(similarity.stale_reasons)]
+        block["유사물건"] = state
+    else:
+        variables = [key for key in similarity.variables_used if key in WEIGHT_KEYS]
+        filters = {
+            key: ("적용" if value.applied else "적용 안 함(" + _FILTER_REASON.get(value.reason or "", "사유 없음") + ")")
+            for key, value in similarity.filters_applied.items()
+            if key in FILTER_KEYS
+        }
+        block["유사물건"] = {
+            "상태": _STATUS_LABELS["done"],
+            "대상_입력": _subject(similarity.subject, rows),
+            "점수_척도": "similarity 0~100 정수(높을수록 유사), coverage 0~1(비교 가능 비중), distance 0~1(0=같음, 소수 넷째 자리 반올림)",
+            "계산_변수": variables,
+            "적용_비중": {k: _round(v) for k, v in similarity.weights_applied.items() if k in WEIGHT_KEYS},
+            "무시된_비중": [key for key in similarity.weights_ignored if key in WEIGHT_KEYS],
+            "비중_조정함": similarity.weights_customized,
+            "조건": filters,
+            "건수": similarity.counts.model_dump() if similarity.counts else None,
+            "점수_하한_보기": view.min_score,
+            "대응된_거래_수": len(scored),
+            "대응_안_된_거래_수": len(items) - len(scored),
+        }
+    text = "거래목록 화면 상태: " + json.dumps(block, ensure_ascii=False, separators=(",", ":"))
+    if scored:
+        distance_keys = [key for key in block["유사물건"]["계산_변수"] if key != "road_name"]
+        header = ["row_no", "group", "similarity", "coverage", *[f"d_{key}" for key in distance_keys]]
+        if "road_name" in block["유사물건"]["계산_변수"]:
+            header.append("road_name")
+        header.append("reasons")
+        lines = ["|".join(header)]
+        for n, item in scored:
+            values: list[Any] = [n, _GROUP_LABELS[item.group], item.similarity, _round(item.coverage)]
+            values += [_round(item.distances[key]) if key in item.distances else None for key in distance_keys]
+            if "road_name" in block["유사물건"]["계산_변수"]:
+                values.append(_road_name_state(similarity, item))
+            values.append(",".join(reason for reason in item.reasons if reason in ENGINE_REASONS))
+            lines.append("|".join("" if value is None else str(value) for value in values))
+        text += "\n유사물건 점수(거래 행 row_no 기준, 화면 점수 순서):\n" + "\n".join(lines)
+    return text
