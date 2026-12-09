@@ -12,6 +12,7 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from app.built.transaction_scope import build_transaction_where
+from app.regression_missing import _BLANK
 
 from .fit import regression_rows
 
@@ -63,6 +64,12 @@ def _finite(value: Any) -> Any:
 
 def _label(value: Any) -> str | None:
     return value if isinstance(value, str) else None
+
+
+def _known_label(value: Any) -> str | None:
+    """문자열 범주. 회귀가 미상으로 보는 빈칸 표식('NaN' 등)은 값으로 넘기지 않는다."""
+    label = _label(value)
+    return None if label is None or label.strip().lower() in _BLANK else label
 
 
 def _iso(value: Any) -> str | None:
@@ -117,6 +124,7 @@ def sanitize_row(row: dict[str, Any], row_no: int) -> dict[str, Any]:
             key: value
             for key, value in {
                 "building_use": _label(data.get("building_use")),
+                "structure_group": _known_label(data.get("structure_group")),
                 "building_scale": _finite(data.get("building_scale")),
                 "land_scale": _finite(data.get("land_scale")),
                 "building_age": _finite(data.get("building_age")),
