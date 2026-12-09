@@ -199,8 +199,10 @@ def _ledger(db, order_id, uid, sid, status, *, at=NOW - timedelta(hours=1), amou
 def _payment(order_id, status="DONE", amount=10000, cancels=None):
     body = {"orderId": order_id, "status": status, "totalAmount": amount, "paymentKey": PAYKEY,
             "customerEmail": EMAIL, "customerKey": CUSTOMER, "billingKey": BILLING}
+    # FIX2 자료 보강: 토스 Payment 객체처럼 잔액과 취소 완료 상태를 채운다(기대값은 그대로).
+    body["balanceAmount"] = amount - sum(cancels or ())
     if cancels is not None:
-        body["cancels"] = [{"cancelAmount": c} for c in cancels]
+        body["cancels"] = [{"cancelAmount": c, "cancelStatus": "DONE"} for c in cancels]
     return body
 
 
@@ -634,22 +636,24 @@ def test_fix1_b1_order_echo_must_be_the_same_nonempty_order(monkeypatch, echo):
     ("approved", {"cancels": []}, "match"),
     # DONE + 읽을 수 없는 cancels
     ("approved", {"cancels": {}}, "UNCHECKED"),
-    ("approved", {"cancels": [{"cancelAmount": "10000"}]}, "UNCHECKED"),
+    ("approved", {"cancels": [{"cancelAmount": "10000", "cancelStatus": "DONE"}]}, "UNCHECKED"),
     ("approved", {"cancels": ["x"]}, "UNCHECKED"),
     # 취소인데 누계를 읽지 못함
     ("canceled", {"status": "CANCELED", "cancels": []}, "UNCHECKED"),
-    ("canceled", {"status": "CANCELED", "cancels": [{"cancelAmount": 0}]}, "UNCHECKED"),
+    ("canceled", {"status": "CANCELED", "cancels": [{"cancelAmount": 0, "cancelStatus": "DONE"}]}, "UNCHECKED"),
     ("canceled", {"status": "CANCELED", "cancels": None}, "UNCHECKED"),
     ("canceled", {"status": "CANCELED", "cancels": {}}, "UNCHECKED"),
     ("partial_canceled", {"status": "PARTIAL_CANCELED", "cancels": []}, "UNCHECKED"),
     # 취소를 원장이 모르면 누계와 상관없이 불일치
     ("approved", {"status": "CANCELED", "cancels": None}, "MISMATCH"),
-    ("approved", {"status": "CANCELED", "cancels": [{"cancelAmount": 10000}]}, "MISMATCH"),
+    ("approved", {"status": "CANCELED", "cancels": [{"cancelAmount": 10000, "cancelStatus": "DONE"}]}, "MISMATCH"),
     # 취소 누계를 읽을 수 있으면 비교
-    ("canceled", {"status": "CANCELED", "cancels": [{"cancelAmount": 10000}]}, "match"),
+    ("canceled", {"status": "CANCELED", "cancels": [{"cancelAmount": 10000, "cancelStatus": "DONE"}]}, "match"),
 ])
 def test_fix1_b1_cancel_total_must_be_readable(monkeypatch, ledger, changes, verdict):
-    body = {"orderId": ORDER7, "status": "DONE", "totalAmount": 10000, **changes}
+    # FIX2 자료 보강: 상태에 맞는 잔액(DONE 10000, CANCELED 0, PARTIAL_CANCELED 7000)을 채운다.
+    balance = {"DONE": 10000, "CANCELED": 0, "PARTIAL_CANCELED": 7000}[changes.get("status", "DONE")]
+    body = {"orderId": ORDER7, "status": "DONE", "totalAmount": 10000, "balanceAmount": balance, **changes}
     cancel_total = 10000 if ledger == "canceled" else 0
     toss, payment = _state(monkeypatch, body)
     assert br.judge({**ROW7, "status": ledger, "cancel_total_krw": cancel_total}, toss, payment)["verdict"] == verdict
@@ -801,7 +805,7 @@ def test_fix1_c2_unreadable_env_file_is_a_clean_refusal(tmp_path):
 
 @pytest.mark.parametrize(("value", "shown"), [
     ("2026-12-09T03:10:00+09:00", "2026-12-09T03:10:00+09:00"),
-    ("2026-12-09", "2026-12-09"),
+    # FIX2 I2-F: 날짜만 있는 "2026-12-09"는 지시서 §2·시험 항목대로 invalid → test_fix2_i2f_* 로 옮겼다.
     ("2026-99-99", "invalid"), ("2026-12-09T25:00:00+09:00", "invalid"), ("not a stamp", "invalid"),
     ("2026-12-09T03:10:00+09:00\nX", "invalid"), ("", "unset"),
 ])
@@ -961,3 +965,254 @@ def test_fix1_i1_json_escapes_non_ascii_even_if_a_value_slips_through():
     out = io.StringIO()
     br._emit({"x": "한글…"}, True, out)
     assert out.getvalue().isascii() and json.loads(out.getvalue()) == {"x": "한글…"}
+
+
+# ================================================================ FIX2 (재검수 2회차 보완)
+
+
+# ---- B1-F: 토스 응답이 스스로 앞뒤가 맞을 때만 match
+
+
+def _probe_payment(order_id, status, balance, cancels, total=10000):
+    return {"orderId": order_id, "status": status, "totalAmount": total, "balanceAmount": balance, "cancels": cancels}
+
+
+def test_fix2_b1f_codex_four_cases_are_unchecked_and_in_attention(db, ro, toss):
+    """Codex 독립 시험(test_fix1_audit.py) B1-F 재현 네 경우 → 새 기대값: 모두 UNCHECKED, ATTENTION에 잡힌다."""
+    uid = _user(db)
+    sid = _sub(db, uid)
+    cases = {
+        "probe-positive-negative": ("approved", 0, "DONE", 10000,
+                                    [{"cancelAmount": 3000, "cancelStatus": "DONE"},
+                                     {"cancelAmount": -3000, "cancelStatus": "DONE"}]),
+        "probe-cancel-not-done": ("partial_canceled", 3000, "PARTIAL_CANCELED", 7000,
+                                  [{"cancelAmount": 3000, "cancelStatus": "IN_PROGRESS"}]),
+        "probe-balance": ("approved", 0, "DONE", 7000, []),
+        "probe-full-paid": ("partial_canceled", 10000, "PARTIAL_CANCELED", 0,
+                            [{"cancelAmount": 10000, "cancelStatus": "DONE"}]),
+    }
+    for index, (ledger, cancel_total, status, balance, cancels) in enumerate(cases.values()):
+        order_id = _order(sid, f"2026120{index + 1}")
+        _ledger(db, order_id, uid, sid, ledger, amount=10000, cancel_total=cancel_total)
+        toss["orders"][order_id] = _probe_payment(order_id, status, balance, cancels)
+    good = _order(sid, "20261208")
+    _ledger(db, good, uid, sid, "approved")
+    toss["orders"][good] = _payment(good)
+    db.commit()
+    code, report = run_json("--reconcile", "--interval", "0")
+    assert code == 0 and "INCOMPLETE" not in report
+    assert report["reconcile_checked"] == 5
+    verdicts = sorted(row["verdict"] for row in report["rows"])
+    assert verdicts == ["UNCHECKED"] * 4 + ["match"]
+    assert report["reconcile_unchecked"] == 4 and report["ATTENTION"] >= 4
+
+
+_B1F_BAD = [
+    # 재검수 네 경우
+    ("approved", 0, ("DONE", 10000, [{"cancelAmount": 3000, "cancelStatus": "DONE"},
+                                     {"cancelAmount": -3000, "cancelStatus": "DONE"}])),
+    ("partial_canceled", 3000, ("PARTIAL_CANCELED", 7000, [{"cancelAmount": 3000, "cancelStatus": "IN_PROGRESS"}])),
+    ("approved", 0, ("DONE", 7000, [])),
+    ("partial_canceled", 10000, ("PARTIAL_CANCELED", 0, [{"cancelAmount": 10000, "cancelStatus": "DONE"}])),
+    # balanceAmount 없음·문자열·음수·총액 초과·불리언
+    ("approved", 0, ("DONE", "MISSING", None)),
+    ("approved", 0, ("DONE", "10000", None)),
+    ("approved", 0, ("DONE", -1, None)),
+    ("approved", 0, ("DONE", 10001, None)),
+    ("canceled", 10000, ("CANCELED", False, [{"cancelAmount": 10000, "cancelStatus": "DONE"}])),
+    # cancelStatus 없음·다른 값, cancelAmount 0·불리언
+    ("canceled", 10000, ("CANCELED", 0, [{"cancelAmount": 10000}])),
+    ("canceled", 10000, ("CANCELED", 0, [{"cancelAmount": 10000, "cancelStatus": "done"}])),
+    ("partial_canceled", 0, ("PARTIAL_CANCELED", 10000, [{"cancelAmount": 0, "cancelStatus": "DONE"}])),
+    ("approved", 0, ("DONE", 10000, [{"cancelAmount": True, "cancelStatus": "DONE"}])),
+    # 잔액과 취소 합이 어긋남·상태별 규칙 위반
+    ("canceled", 10000, ("CANCELED", 1000, [{"cancelAmount": 10000, "cancelStatus": "DONE"}])),
+    ("canceled", 9000, ("CANCELED", 1000, [{"cancelAmount": 9000, "cancelStatus": "DONE"}])),
+    ("partial_canceled", 3000, ("PARTIAL_CANCELED", 6000, [{"cancelAmount": 3000, "cancelStatus": "DONE"}])),
+    ("approved", 0, ("DONE", 7000, [{"cancelAmount": 3000, "cancelStatus": "DONE"}])),
+]
+
+
+@pytest.mark.parametrize(("ledger", "cancel_total", "reply"), _B1F_BAD)
+def test_fix2_b1f_inconsistent_reply_is_unchecked(monkeypatch, ledger, cancel_total, reply):
+    status, balance, cancels = reply
+    body = {"orderId": ORDER7, "status": status, "totalAmount": 10000, "cancels": cancels}
+    if balance != "MISSING":
+        body["balanceAmount"] = balance
+    toss, payment = _state(monkeypatch, body)
+    row = {**ROW7, "status": ledger, "cancel_total_krw": cancel_total}
+    judged = br.judge(row, toss, payment)
+    assert judged["cancel_match"] is None and judged["verdict"] == "UNCHECKED"
+
+
+@pytest.mark.parametrize("total", [0, -10000, "10000", True, None])
+def test_fix2_b1f_total_amount_must_be_a_positive_int(total):
+    body = {"orderId": ORDER7, "status": "DONE", "totalAmount": total, "balanceAmount": 10000}
+    assert br._toss_cancel_total(body) is None
+
+
+def test_fix2_b1f_cancels_must_be_null_missing_or_list():
+    base = {"orderId": ORDER7, "status": "DONE", "totalAmount": 10000, "balanceAmount": 10000}
+    assert br._toss_cancel_total(base) == 0
+    assert br._toss_cancel_total({**base, "cancels": None}) == 0
+    assert br._toss_cancel_total({**base, "cancels": []}) == 0
+    for bad in ({}, "x", 0, ["x"]):
+        assert br._toss_cancel_total({**base, "cancels": bad}) is None
+
+
+def test_fix2_b1f_mismatch_order_is_unchanged(monkeypatch):
+    # 금액 다름·뜻밖의 토스 판정은 여전히 UNCHECKED보다 먼저 MISMATCH다.
+    toss, payment = _state(monkeypatch, {"orderId": ORDER7, "status": "DONE", "totalAmount": 15000})
+    assert br.judge(ROW7, toss, payment)["verdict"] == "MISMATCH"
+    toss, payment = _state(monkeypatch, {"orderId": ORDER7, "status": "CANCELED", "totalAmount": 10000})
+    assert br.judge(ROW7, toss, payment)["verdict"] == "MISMATCH"
+
+
+def test_fix2_b1f_other_statuses_keep_fix1_behaviour():
+    assert br._toss_cancel_total({"status": "ABORTED", "totalAmount": 10000}) == 0
+    assert br._toss_cancel_total({"status": "ABORTED", "cancels": [{"cancelAmount": 5}]}) == 5
+    assert br._toss_cancel_total({"status": "ABORTED", "cancels": {}}) is None
+
+
+@pytest.mark.parametrize(("ledger_status", "reply", "kwargs"), [
+    ("approved", lambda o: _probe_payment(o, "DONE", 10000, None), {}),
+    ("approved", lambda o: _probe_payment(o, "DONE", 10000, []), {}),
+    ("canceled", lambda o: _probe_payment(o, "CANCELED", 0, [{"cancelAmount": 4000, "cancelStatus": "DONE"},
+                                                             {"cancelAmount": 6000, "cancelStatus": "DONE"}]),
+     {"cancel_total": 10000}),
+    ("partial_canceled", lambda o: _probe_payment(o, "PARTIAL_CANCELED", 7000,
+                                                  [{"cancelAmount": 3000, "cancelStatus": "DONE"}]),
+     {"cancel_total": 3000}),
+])
+def test_fix2_b1f_consistent_replies_still_match(db, ro, toss, ledger_status, reply, kwargs):
+    row, report = _reconcile_case(db, toss, ledger_status, reply, **kwargs)
+    assert (row["cancel_match"], row["verdict"]) == (True, "match")
+    assert report["ATTENTION"] == 0
+
+
+# ---- I2-F: 재개 시각은 시간대가 있을 때만
+
+
+@pytest.mark.parametrize(("value", "shown"), [
+    ("2026-12-09", "invalid"),
+    ("20261209", "invalid"),
+    ("2026-12-09T10:00:00", "invalid"),
+    ("2026-12-09 10:00:00", "invalid"),
+    ("2026-12-09T10:00:00+09:00", "2026-12-09T10:00:00+09:00"),
+    ("2026-12-09T01:00:00Z", "2026-12-09T01:00:00Z"),
+])
+def test_fix2_i2f_resumed_at_needs_a_timezone(monkeypatch, value, shown):
+    monkeypatch.setenv("CH2_BILLING_RESUMED_AT", value)
+    assert RESUMED_AT_READER() == shown
+
+
+# ---- C2-F: 출력 쓰기 실패
+
+
+class _BrokenOut:
+    """처음 ok번 쓰기는 받고, 그 뒤로는 매번 OSError."""
+
+    def __init__(self, ok=0):
+        self.ok = ok
+        self.written = []
+        self.attempts = 0
+
+    def write(self, text):
+        self.attempts += 1
+        if self.attempts > self.ok:
+            raise OSError(32, "AUDIT_BROKEN_PIPE")
+        self.written.append(text)
+        return len(text)
+
+    def flush(self):
+        if self.attempts >= self.ok:
+            raise OSError(32, "AUDIT_BROKEN_PIPE")
+
+
+@pytest.mark.parametrize("argv", [(), ("--json",), ("--nope",), ("--json", "--nope")])
+def test_fix2_c2f_always_failing_out_ends_with_2_and_no_exception(db, ro, argv):
+    out = _BrokenOut(ok=0)
+    assert br.main(list(argv), now=NOW, sleep=lambda _s: None, out=out) == 2
+    assert out.written == []
+
+
+def test_fix2_c2f_partial_write_gets_no_second_document(db, ro, toss):
+    _, _, orders = _mixed(db)
+    out = _BrokenOut(ok=3)
+    assert br.main([], now=NOW, sleep=lambda _s: None, out=out) == 2
+    assert len(out.written) == 3 and not any("REFUSED" in part for part in out.written)
+    out = _BrokenOut(ok=1)
+    assert br.main(["--json"], now=NOW, sleep=lambda _s: None, out=out) == 2
+    assert not any("REFUSED" in part for part in out.written)
+
+
+def _load_script():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("p5b_script_fix2", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_fix2_c2f_script_run_swallows_output_failures(monkeypatch):
+    script = _load_script()
+    monkeypatch.setattr(sys, "argv", ["platform_billing_report.py", "--json"])
+
+    def raises_os_error(*_args, **_kwargs):
+        raise OSError(32, "AUDIT_BROKEN_PIPE")
+    monkeypatch.setattr(br, "main", raises_os_error)
+    monkeypatch.setattr(sys, "stdout", _BrokenOut(ok=0))
+    assert script.run() == 2
+
+    # main은 끝났지만 마지막 flush가 실패
+    monkeypatch.setattr(br, "main", lambda: 0)
+    monkeypatch.setattr(sys, "stdout", _BrokenOut(ok=0))
+    assert script.run() == 2
+
+    # 정상
+    monkeypatch.setattr(br, "main", lambda: 0)
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    assert script.run() == 0
+
+
+def test_fix2_c2f_script_import_failure_with_broken_out_is_quiet(monkeypatch):
+    script = _load_script()
+    monkeypatch.setattr(sys, "argv", ["platform_billing_report.py"])
+    monkeypatch.setitem(sys.modules, "app.platform.billing_report", None)  # import 실패를 만든다
+    out = _BrokenOut(ok=0)
+    monkeypatch.setattr(sys, "stdout", out)
+    assert script.run() == 2 and out.written == []
+
+
+class _HiccupOut(_BrokenOut):
+    """ok번 받은 뒤 한 번만 OSError, 그 뒤로는 다시 받는다(재검수 C2-F 재현 대역)."""
+
+    def write(self, text):
+        self.attempts += 1
+        if self.attempts == self.ok + 1:
+            raise OSError(32, "AUDIT_BROKEN_PIPE")
+        self.written.append(text)
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+@pytest.mark.parametrize("argv", [(), ("--json",)])
+def test_fix2_c2f_one_write_failure_gets_no_refusal_appended(db, ro, toss, argv):
+    _mixed(db)
+    out = _HiccupOut(ok=1)
+    assert br.main(list(argv), now=NOW, sleep=lambda _s: None, out=out) == 2
+    assert not any("REFUSED" in part for part in out.written)
+    assert out.attempts == 2  # 실패 뒤로 아무것도 더 쓰지 않는다
+
+
+def test_fix2_c2f_refusal_write_failure_does_not_escape(db, ro, monkeypatch):
+    def boom(conn, now):
+        raise ValueError("AUDIT_SECRET_MESSAGE")
+    monkeypatch.setattr(br, "collect_status", boom)
+    for argv in ((), ("--json",)):
+        out = _BrokenOut(ok=0)
+        assert br.main(list(argv), now=NOW, sleep=lambda _s: None, out=out) == 2
+        assert out.written == []
