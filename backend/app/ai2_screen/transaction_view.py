@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, TypeAdapter, ValidationError
 
+from app.built.similarity.constants import MAX_ROWS as SIMILARITY_MAX_ROWS
 from app.built.similarity.constants import ROAD_GRADES, STRUCTURE_CODES, USE_GROUPS
 from app.built.similarity.schemas import SimilaritySubject
 
@@ -80,10 +81,11 @@ class FilterView(_View):
 
 
 class CountsView(_View):
-    normal: StrictInt = Field(ge=0)
-    low_coverage: StrictInt = Field(ge=0)
-    excluded: StrictInt = Field(ge=0)
-    unlinked_candidates: StrictInt = Field(ge=0)
+    # 그룹 건수 상한 = 유사도 요청 최대 행 수(엔진 상수를 읽는다).
+    normal: StrictInt = Field(ge=0, le=SIMILARITY_MAX_ROWS)
+    low_coverage: StrictInt = Field(ge=0, le=SIMILARITY_MAX_ROWS)
+    excluded: StrictInt = Field(ge=0, le=SIMILARITY_MAX_ROWS)
+    unlinked_candidates: StrictInt = Field(ge=0, le=SIMILARITY_MAX_ROWS)
 
 
 class ItemView(_View):
@@ -141,12 +143,6 @@ def parse_transaction_view(raw: bytes | str | object | None) -> TransactionView 
         return INVALID
 
 
-def _num(value: float | None) -> float | int | None:
-    if value is None:
-        return None
-    return int(value) if float(value).is_integer() else round(float(value), 6)
-
-
 def _round(value: float) -> float:
     return round(float(value), 4)
 
@@ -155,11 +151,12 @@ _INVALID_NUMBER = object()
 
 
 def _subject_number(name: str, value: Any) -> Any:
-    """엔진과 같은 규칙으로 통과한 값, 미입력이면 None, 아니면 _INVALID_NUMBER."""
+    """엔진 규칙을 통과하면 받은 값 그대로(반올림·형 변환 없음), 미입력이면 None, 아니면 _INVALID_NUMBER."""
     try:
-        return _SUBJECT_NUMBER_CHECK[name].validate_python(value)
+        _SUBJECT_NUMBER_CHECK[name].validate_python(value)
     except ValidationError:
         return _INVALID_NUMBER
+    return value
 
 
 def _subject(subject: SubjectView | None, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -182,7 +179,7 @@ def _subject(subject: SubjectView | None, rows: list[dict[str, Any]]) -> dict[st
         "age(년)": _subject_number("age", subject.age),
     }
     out: dict[str, Any] = {
-        key: "미입력" if value is None else _num(value)
+        key: "미입력" if value is None else value
         for key, value in numbers.items()
         if value is not _INVALID_NUMBER
     }
