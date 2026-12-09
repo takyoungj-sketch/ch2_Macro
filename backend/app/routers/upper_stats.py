@@ -26,6 +26,7 @@ from app.land_stats_snapshot import preferred_land_stats_month
 from app.population_query import attach_population_year_end_for_upper_level
 from app.region_canonical import expand_to_ledger_codes, resolve_to_canonical
 from app.routers.free import _stats_dict_to_result
+from app.ledger_region_sql import beopjungri_eq_or_in, execute_expanding
 from app.routers.free_v2 import zone_group_bundle_from_ledger
 from app.zone_group import is_zone_group
 from app.schemas import (
@@ -223,15 +224,42 @@ def _region_code_in_catalog(db: Session, level: RegionLevel, code: str) -> bool:
     return row is not None
 
 
-def _upper_tx_where(db: Session, *, level: RegionLevel, code: str) -> tuple[str, dict]:
-    """상위 지역 원장 지역 조건 — `_fetch_tx_trips_for_upper` 와 같은 규칙."""
+def _upper_ledger_region_pred(db: Session, *, level: RegionLevel, code: str) -> tuple[str, dict]:
+    """IMP-016 용도군 원장 재집계의 지역 조건.
+
+    상위 지역 산하 활성 법정동·리(region_codes) → 이력 코드 확장(`expand_to_ledger_codes`) 후
+    법정코드 `=`/`IN`. 기본통계 bulk·필터 분석과 같은 규칙이다.
+    기존 폴백(`_tx_where_for_level`)의 이력 접두 규칙은 분할된 시군구에서 옛 코드 전체를
+    끌어온다(예: 화성시 만세구 41591 → 옛 화성시 41590 접두 전부). 그래서 여기서는 쓰지 않는다.
+    """
     if level == "city":
         sgs = _sigungu_codes_for_city_bucket(db, code)
-        if not sgs:
-            return "FALSE", {}
-        in_clause = ", ".join(f":c{i}" for i in range(len(sgs)))
-        return f"sigungu_code IN ({in_clause})", {f"c{i}": s for i, s in enumerate(sgs)}
-    return _tx_where_for_level(db, level, code)
+        col, keys = "sigungu_code", sgs
+    else:
+        col = {"sido": "sido_code", "sigungu": "sigungu_code", "eupmyeondong": "eupmyeondong_code"}[level]
+        keys = [code]
+    rows = db.execute(
+        text(
+            f"""
+            SELECT DISTINCT btrim(beopjungri_code::text) AS bc
+            FROM region_codes
+            WHERE btrim({col}::text) = ANY(:keys)
+              AND COALESCE(is_active, TRUE)
+            """
+        ),
+        {"keys": list(keys)},
+    ).fetchall()
+    codes = sorted({str(r.bc).strip() for r in rows if r.bc})
+    if not codes:
+        return "FALSE", {}
+    ledger = expand_to_ledger_codes(db, codes) or codes
+    return beopjungri_eq_or_in(
+        ledger,
+        column="beopjungri_code",
+        eq_key="region_code",
+        in_key="codes",
+        expand_flag="_expand_codes",
+    )
 
 
 def _fetch_tx_trips_for_upper(
@@ -664,9 +692,9 @@ def get_upper_stats(
                 status_code=404,
                 detail=f"알 수 없는 상위지역: level={level} code={code}",
             )
-        where, params = _upper_tx_where(db, level=level, code=code)
+        where, params = _upper_ledger_region_pred(db, level=level, code=code)
         total, by_zone, by_land_category, matrix, zg_extras = zone_group_bundle_from_ledger(
-            lambda sql, p: db.execute(text(sql), p),
+            lambda sql, p: execute_expanding(db, sql, p),
             region_pred=where,
             params=params,
             period_start=period_start,
