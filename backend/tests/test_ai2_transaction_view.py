@@ -577,9 +577,30 @@ def test_rank_line_and_rank_column_leak_no_identifiers_or_details():
 def test_rank_line_writes_missing_score_as_text_not_none():
     items = [_item(8001, None), _item(8002, None), _item(8003, 40), _item(8004, None, "low_coverage", ["정보 부족"])]
     text = _text(_rank_view(items), id_map={8003: 1})
-    assert _rank_line(text) == (RANK_PREFIX + " 3건 — 일반 2건: 순위 1~2(점수 점수 없음×2)"
-                                " / 정보 부족 1건: 순위 4(점수 점수 없음)")
-    assert "None" not in text
+    assert _rank_line(text) == (RANK_PREFIX + " 3건 — 일반 2건: 순위 1~2(점수 없음×2)"
+                                " / 정보 부족 1건: 순위 4(점수 없음)")
+    assert "None" not in text and "점수 점수" not in text
+
+
+@pytest.mark.parametrize(("scores", "expected"), [
+    ([None], "순위 1(점수 없음)"),                              # null만
+    ([96, None, None], "순위 1~3(점수 96·없음×2)"),            # 연속 null
+    ([None, 88, None], "순위 1~3(점수 없음·88·없음)"),          # null 섞임
+    ([96, 85, 85, None, 80], "순위 1~5(점수 96·85×2·없음·80)"),
+])
+def test_rank_line_null_scores_read_once_as_score(scores, expected):
+    items = [_item(9001 + k, s) for k, s in enumerate(scores)]
+    text = _text(_rank_view(items), id_map={})
+    assert _rank_line(text) == RANK_PREFIX + f" {len(scores)}건 — 일반 {len(scores)}건: {expected}"
+    assert "점수 점수" not in text and "None" not in text
+
+
+def test_rank_line_with_scores_only_is_unchanged_from_fix5():
+    # fix5와 바이트 동일해야 하는 점수 있는 사례.
+    items = [_item(5001 + k, s) for k, s in enumerate([96, 91, 88, 87, 87, 85, 85, 85, 80, 78])]
+    text = _text(_rank_view(items), id_map={5005: 1, 5009: 2})
+    assert _rank_line(text) == RANK_PREFIX + " 8건 — 일반 8건: 순위 1~4·6~8·10(점수 96·91·88·87·85×3·78)"
+    assert "없음" not in _rank_line(text)
 
 
 @pytest.mark.parametrize("overrides", [
