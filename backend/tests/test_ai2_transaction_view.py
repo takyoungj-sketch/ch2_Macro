@@ -12,6 +12,7 @@ from app.ai2_screen.transaction_view import (
     INVALID,
     INVALID_TEXT,
     MAX_IDS,
+    RESULT_ORDER_NOTE,
     build_transaction_view_text,
     parse_transaction_view,
 )
@@ -119,10 +120,10 @@ def test_invalid_line_keeps_scope_sentence():
 
 def test_done_block_maps_ids_to_row_numbers_and_keeps_scores_distances_and_road_state():
     text = _text(_done_view())
-    head, table = text.split("\n유사물건 점수(거래 행 row_no 기준, 화면 점수 순서):\n")
+    head, table = text.split(TABLE_HEAD)
     head, rank_line = head.split("\n")
     block = json.loads(head.removeprefix("거래목록 화면 상태: "))
-    assert rank_line == "화면 점수 순위 중 AI2 거래 행에 없는 거래: 1건 — 조건 밖 1건(지분거래 1건): 순위 4(점수 40)"
+    assert rank_line == RANK_PREFIX + " 1건 — 조건 밖 1건(지분거래 1건): 순위 4(점수 40)"
     assert block["selected_row_no"] == 1
     assert block["reviewed_by_user_row_nos"] == [2, 3]
     assert block["reviewed_by_user_count"] == 3
@@ -138,7 +139,7 @@ def test_done_block_maps_ids_to_row_numbers_and_keeps_scores_distances_and_road_
     assert sim["조건"]["gross_ratio"] == "적용 안 함(대상 값 미입력)"
     assert sim["대응된_거래_수"] == 3 and sim["대응_안_된_거래_수"] == 1
     lines = table.splitlines()
-    assert lines[0] == "row_no|group|similarity|coverage|d_land_area|d_zone|road_name|reasons|rank"
+    assert lines[0] == "row_no|group|similarity|coverage|d_land_area|d_zone|road_name|reasons|result_rank"
     assert lines[1:] == ["1|일반|91|1.0|0.1235|0.5|일치||1", "2|일반|80|1.0|0.1235|0.5|불일치||2",
                          "3|일반|70|1.0|0.1235|0.5|일치||3"]
 
@@ -490,8 +491,16 @@ def test_group_counts_accept_engine_max_rows_and_reject_one_more():
         assert text == INVALID_TEXT and str(MAX_ROWS + 1) not in text
 
 
-# ---- fix4: 대응 안 된 점수 거래의 화면 순위·점수·그룹 줄, 점수표 rank 열 ----
-RANK_PREFIX = "화면 점수 순위 중 AI2 거래 행에 없는 거래:"
+# ---- fix4·fix5: 대응 안 된 점수 거래의 유사도 결과 순위·점수·그룹 줄, 점수표 result_rank 열 ----
+ORDER_NOTE = "계산 결과 순서: 일반→정보 부족→조건 밖, 그룹 안 점수 높은 순; 표 정렬·점수 하한·검토만 보기와 무관"
+RANK_PREFIX = "유사도 결과 순위(" + ORDER_NOTE + ") 중 AI2 거래 행에 없는 거래:"
+TABLE_HEAD = ("\n유사물건 점수(거래 행 row_no 기준, 유사도 결과 순서 — " + ORDER_NOTE
+              + "; result_rank = 이 순서의 순위):\n")
+SCREEN_CLAIMS = ("화면 점수 순위", "화면 점수 순서", "화면 순위", "화면 순서")
+
+
+def test_result_order_note_is_fixed_text():
+    assert RESULT_ORDER_NOTE == ORDER_NOTE
 
 
 def _rank_view(items):
@@ -520,7 +529,7 @@ def test_rank_line_groups_ranges_for_top_middle_bottom_and_ties():
     id_map = {5005: 1, 5009: 2}  # 5위(87)·9위(80)만 거래 행에 있다
     text = _text(_rank_view(items), id_map=id_map)
     assert _rank_line(text) == (RANK_PREFIX + " 8건 — 일반 8건: 순위 1~4·6~8·10(점수 96·91·88·87·85×3·78)")
-    head, table = text.split("\n유사물건 점수(거래 행 row_no 기준, 화면 점수 순서):\n")
+    head, table = text.split(TABLE_HEAD)
     assert head.endswith(_rank_line(text))
     assert table.splitlines()[1:] == ["1|일반|87|1.0|0.1235|0.5|일치||5", "2|일반|80|1.0|0.1235|0.5|일치||9"]
 
@@ -548,7 +557,7 @@ def test_rank_line_absent_when_similarity_not_done(similarity):
     view = _done_view()
     view["similarity"] = similarity
     text = _text(view, id_map={})
-    assert _rank_line(text) is None and "|rank" not in text
+    assert _rank_line(text) is None and "result_rank" not in text
 
 
 def test_rank_line_and_rank_column_leak_no_identifiers_or_details():
@@ -563,3 +572,25 @@ def test_rank_line_and_rank_column_leak_no_identifiers_or_details():
         assert secret not in text
     assert "0.7778" not in text
     _only_scope_and_block_differ(text)
+
+
+def test_rank_line_writes_missing_score_as_text_not_none():
+    items = [_item(8001, None), _item(8002, None), _item(8003, 40), _item(8004, None, "low_coverage", ["정보 부족"])]
+    text = _text(_rank_view(items), id_map={8003: 1})
+    assert _rank_line(text) == (RANK_PREFIX + " 3건 — 일반 2건: 순위 1~2(점수 점수 없음×2)"
+                                " / 정보 부족 1건: 순위 4(점수 점수 없음)")
+    assert "None" not in text
+
+
+@pytest.mark.parametrize("overrides", [
+    {}, {"min_score": 60}, {"reviewed_only": True}, {"min_score": 80, "reviewed_only": True},
+])
+def test_block_never_calls_result_order_a_screen_rank(overrides):
+    # 금액·계약일 정렬은 상태로 오지 않는다. 점수 하한·검토만 보기를 켜도 순번 이름은 결과 순서다.
+    view = _done_view(**overrides)
+    text = _text(view)
+    for claim in SCREEN_CLAIMS:
+        assert claim not in text
+    assert text.count(RANK_PREFIX) == 1 and text.count(TABLE_HEAD) == 1
+    assert text.splitlines()[-3:] == ["1|일반|91|1.0|0.1235|0.5|일치||1", "2|일반|80|1.0|0.1235|0.5|불일치||2",
+                                      "3|일반|70|1.0|0.1235|0.5|일치||3"]
