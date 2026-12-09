@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -42,14 +43,19 @@ def usage_cost_krw(usage: UsageRecord, *, usd_krw: float = 1_400.0) -> float:
     return usd * usd_krw
 
 
-def estimate_tokens(messages: list[dict[str, Any]]) -> int:
-    import json
-
+def estimate_tokens(messages: list[dict[str, Any]], *, transaction_view: str | None = None) -> int:
     encoded = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+    # The score table is denser than the rest of the request in recorded inputs.
+    # Count its escaped contents separately, then keep a floor for multibyte text.
+    block = json.dumps(transaction_view, ensure_ascii=False)[1:-1] if transaction_view else ""
+    base_chars = len(encoded) - len(block)
+    base_bytes = len(encoded.encode("utf-8")) - len(block.encode("utf-8"))
+    base_floor = max((53 * base_chars + 99) // 100, (base_bytes + 1) // 2)
+    block_floor = (9 * len(block) + 9) // 10
+    conservative = base_floor + block_floor
     try:
         import tiktoken
-
-        return len(tiktoken.get_encoding("o200k_base").encode(encoded))
     except ImportError:
-        return max(1, len(encoded) // 4)
+        return conservative
+    return max(conservative, len(tiktoken.get_encoding("o200k_base").encode_ordinary(encoded)))
 

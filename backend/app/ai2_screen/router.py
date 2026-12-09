@@ -86,7 +86,8 @@ async def ask(
     )
     del id_to_row_no
     log_sensitive_values = _lookup_sensitive_values(row_lookup)
-    evidence_context = with_built_labels(context.model_dump(mode="json"), envelope.query_scope)
+    context_data = context.model_dump(mode="json")
+    evidence_context = with_built_labels(context_data, envelope.query_scope)
     messages = build_messages(
         context=evidence_context,
         rows=rows,
@@ -95,7 +96,7 @@ async def ask(
         images=image_data,
         transaction_view=view_text,
     )
-    prompt_tokens = estimate_tokens(messages)
+    prompt_tokens = estimate_tokens(messages, transaction_view=view_text)
     estimated_cost = usage_cost_krw(
         UsageRecord(prompt_tokens=prompt_tokens, completion_tokens=_MAX_OUTPUT_TOKENS)
     )
@@ -103,7 +104,7 @@ async def ask(
     budget_warning = current_spend + estimated_cost >= _WARNING_KRW
     if prompt_tokens > _MAX_PROMPT_TOKENS:
         log.record(
-            request_id=request_id, question=question, answer=None, context=context.model_dump(mode="json"),
+            request_id=request_id, question=question, answer=None, context=context_data,
             row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
             prompt_tokens=prompt_tokens, completion_tokens=0, cost_krw=0, elapsed_ms=0,
             verification="failed", error="token_limit", sensitive_values=log_sensitive_values,
@@ -111,7 +112,7 @@ async def ask(
         raise HTTPException(413, "AI2 입력 토큰 상한을 초과했습니다.")
     if current_spend + estimated_cost > _STOP_KRW:
         log.record(
-            request_id=request_id, question=question, answer=None, context=context.model_dump(mode="json"),
+            request_id=request_id, question=question, answer=None, context=context_data,
             row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
             prompt_tokens=prompt_tokens, completion_tokens=0, cost_krw=0, elapsed_ms=0,
             verification="failed", error="budget_stop", sensitive_values=log_sensitive_values,
@@ -119,7 +120,7 @@ async def ask(
         raise HTTPException(429, "AI2 월 비용 한도에 도달했습니다.")
     if not (settings.openai_api_key or "").strip():
         log.record(
-            request_id=request_id, question=question, answer=None, context=context.model_dump(mode="json"),
+            request_id=request_id, question=question, answer=None, context=context_data,
             row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
             prompt_tokens=prompt_tokens, completion_tokens=0, cost_krw=0, elapsed_ms=0,
             verification="failed", error="model_not_configured", sensitive_values=log_sensitive_values,
@@ -128,66 +129,79 @@ async def ask(
 
     result = call(api_key=settings.openai_api_key.strip(), messages=messages, max_output_tokens=_MAX_OUTPUT_TOKENS)
     cost = usage_cost_krw(result.usage)
-    answer = result.text or ""
-    verification, matched_rows = verify_answer(answer, evidence_context, rows=model_row_lookup(rows))
-    answer_row_lookup = {
-        str(row_no): Ai2RowLookup.model_validate(row_lookup[row_no]) for row_no in sorted(matched_rows)
-    }
-    screen_count, fit_count = _screen_counts(context)
-    if screen_count >= 0 and total_rows != screen_count:
-        verification.items.append(
-            Ai2VerificationItem(
-                kind="transaction_count",
-                status="warning",
-                message=f"거래 행 {total_rows}건과 화면 조회 {screen_count}건이 다릅니다.",
+    response = None
+    recorded_answer = None
+    recorded_status = "failed"
+    recorded_error = "response_processing_failed"
+    try:
+        answer = result.text or ""
+        verification, matched_rows = verify_answer(answer, evidence_context, rows=model_row_lookup(rows))
+        answer_row_lookup = {
+            str(row_no): Ai2RowLookup.model_validate(row_lookup[row_no]) for row_no in sorted(matched_rows)
+        }
+        screen_count, fit_count = _screen_counts(context)
+        if screen_count >= 0 and total_rows != screen_count:
+            verification.items.append(
+                Ai2VerificationItem(
+                    kind="transaction_count",
+                    status="warning",
+                    message=f"거래 행 {total_rows}건과 화면 조회 {screen_count}건이 다릅니다.",
+                )
             )
-        )
-        verification.status = "warning"
-    if envelope.query_scope.get("regression") is not None and total_rows == len(rows) and fit_count >= 0:
-        replay_fit = sum(row.get("fit") == "포함" for row in rows)
-        if replay_fit != fit_count:
-            verification.items.append(Ai2VerificationItem(
-                kind="fit_count", status="warning",
-                message=f"거래 행 적합 {replay_fit}건과 화면 적합 {fit_count}건이 다릅니다.",
-            ))
             verification.status = "warning"
-    for message in _scope_mismatches(context, envelope.query_scope):
-        verification.items.append(
-            Ai2VerificationItem(
-                kind="scope_mismatch",
-                status="warning",
-                message=message,
+        if envelope.query_scope.get("regression") is not None and total_rows == len(rows) and fit_count >= 0:
+            replay_fit = sum(row.get("fit") == "포함" for row in rows)
+            if replay_fit != fit_count:
+                verification.items.append(Ai2VerificationItem(
+                    kind="fit_count", status="warning",
+                    message=f"거래 행 적합 {replay_fit}건과 화면 적합 {fit_count}건이 다릅니다.",
+                ))
+                verification.status = "warning"
+        for message in _scope_mismatches(context, envelope.query_scope):
+            verification.items.append(
+                Ai2VerificationItem(
+                    kind="scope_mismatch",
+                    status="warning",
+                    message=message,
+                )
             )
+            verification.status = "warning"
+        if not result.error:
+            response = Ai2AskResponse(
+                request_id=request_id,
+                answer=answer,
+                model=MODEL,
+                evidence=Ai2EvidenceSummary(
+                    structured={"available": int(bool(context.facts))},
+                    transactions={"total": total_rows, "sent": len(rows), "screen_query": screen_count, "fit": fit_count},
+                    images={"count": len(image_data)},
+                ),
+                verification=verification,
+                usage=Ai2Usage(
+                    prompt_tokens=result.usage.prompt_tokens,
+                    completion_tokens=result.usage.completion_tokens,
+                    estimated_krw=round(cost, 4),
+                    elapsed_ms=result.elapsed_ms,
+                    budget_warning=budget_warning,
+                ),
+                row_lookup=answer_row_lookup,
+            )
+        recorded_answer = answer
+        recorded_status = verification.status
+        recorded_error = result.error
+    except Exception:
+        raise HTTPException(500, "AI2 응답 처리에 실패했습니다.") from None
+    finally:
+        log.record(
+            request_id=request_id, question=question, answer=recorded_answer, context=context_data,
+            row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
+            prompt_tokens=result.usage.prompt_tokens, completion_tokens=result.usage.completion_tokens,
+            cost_krw=cost, elapsed_ms=result.elapsed_ms, verification=recorded_status, error=recorded_error,
+            sensitive_values=log_sensitive_values,
         )
-        verification.status = "warning"
-    log.record(
-        request_id=request_id, question=question, answer=answer, context=context.model_dump(mode="json"),
-        row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
-        prompt_tokens=result.usage.prompt_tokens, completion_tokens=result.usage.completion_tokens,
-        cost_krw=cost, elapsed_ms=result.elapsed_ms, verification=verification.status, error=result.error,
-        sensitive_values=log_sensitive_values,
-    )
-    if result.error:
+    if response is None:
         raise HTTPException(502, "AI2 모델 호출에 실패했습니다.")
-    return Ai2AskResponse(
-        request_id=request_id,
-        answer=answer,
-        model=MODEL,
-        evidence=Ai2EvidenceSummary(
-            structured={"available": int(bool(context.facts))},
-            transactions={"total": total_rows, "sent": len(rows), "screen_query": screen_count, "fit": fit_count},
-            images={"count": len(image_data)},
-        ),
-        verification=verification,
-        usage=Ai2Usage(
-            prompt_tokens=result.usage.prompt_tokens,
-            completion_tokens=result.usage.completion_tokens,
-            estimated_krw=round(cost, 4),
-            elapsed_ms=result.elapsed_ms,
-            budget_warning=budget_warning,
-        ),
-        row_lookup=answer_row_lookup,
-    )
+    return response
 
 
 async def _read_transaction_view(request: Request) -> bytes | object | None:

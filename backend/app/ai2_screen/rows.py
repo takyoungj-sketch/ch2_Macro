@@ -50,6 +50,20 @@ _FORBIDDEN_KEYS = frozenset(
 )
 
 
+def _none_if_nonfinite(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, numbers.Real) and not isinstance(value, numbers.Integral):
+        return value if math.isfinite(value) else None
+    return value
+
+
+def _partial_ownership(value: Any) -> str | None:
+    if value is not None and _none_if_nonfinite(value) is None:
+        return None
+    return "예" if bool(value) else "아니오"
+
+
 def _finite(value: Any) -> Any:
     if isinstance(value, bool):
         return None
@@ -90,12 +104,14 @@ def _price_text(price: int | float | None) -> str | None:
 
 
 def _unit_price(price: float | None, area: float | None) -> float | None:
-    return round(price / area, 6) if price is not None and area not in (None, 0) else None
+    if price is None or area in (None, 0):
+        return None
+    return _none_if_nonfinite(round(price / area, 6))
 
 
 def sanitize_row(row: dict[str, Any], row_no: int) -> dict[str, Any]:
     """허용된 분석 필드만 골라 모델용 공통 행으로 바꾼다."""
-    data = {key: value for key, value in row.items() if key not in _FORBIDDEN_KEYS}
+    data = {key: _none_if_nonfinite(value) for key, value in row.items() if key not in _FORBIDDEN_KEYS}
     price = _finite(data.get("price"))
     gross_area = _finite(data.get("gross_area"))
     land_area = _finite(data.get("land_area"))
@@ -120,7 +136,7 @@ def sanitize_row(row: dict[str, Any], row_no: int) -> dict[str, Any]:
         "fit": data.get("fit"),
         "unit_price_unit": "만원/㎡",
         "transaction_type": data.get("deal_type"),
-        "partial_ownership": "예" if bool(data.get("is_partial_ownership")) else "아니오",
+        "partial_ownership": _partial_ownership(row.get("is_partial_ownership")),
         "features": {
             key: value
             for key, value in {
@@ -161,6 +177,8 @@ def _sample(rows: list[dict[str, Any]], seed_text: str) -> tuple[list[dict[str, 
 
 
 def _row_lookup(row: dict[str, Any]) -> dict[str, Any]:
+    partial_ownership = _partial_ownership(row.get("is_partial_ownership"))
+    row = {key: _none_if_nonfinite(value) for key, value in row.items()}
     region = " ".join(
         str(row.get(key)).strip()
         for key in ("addr2", "addr3", "addr4")
@@ -179,7 +197,7 @@ def _row_lookup(row: dict[str, Any]) -> dict[str, Any]:
         "transaction_type": row.get("deal_type"),
         "region": region or None,
         "lot_number": str(row.get("lot_number")).strip() if row.get("lot_number") not in (None, "") else None,
-        "partial_ownership": "예" if bool(row.get("is_partial_ownership")) else "아니오",
+        "partial_ownership": partial_ownership,
     }
 
 
