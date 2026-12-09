@@ -120,7 +120,9 @@ def test_invalid_line_keeps_scope_sentence():
 def test_done_block_maps_ids_to_row_numbers_and_keeps_scores_distances_and_road_state():
     text = _text(_done_view())
     head, table = text.split("\n유사물건 점수(거래 행 row_no 기준, 화면 점수 순서):\n")
+    head, rank_line = head.split("\n")
     block = json.loads(head.removeprefix("거래목록 화면 상태: "))
+    assert rank_line == "화면 점수 순위 중 AI2 거래 행에 없는 거래: 1건 — 조건 밖 1건(지분거래 1건): 순위 4(점수 40)"
     assert block["selected_row_no"] == 1
     assert block["reviewed_by_user_row_nos"] == [2, 3]
     assert block["reviewed_by_user_count"] == 3
@@ -136,9 +138,9 @@ def test_done_block_maps_ids_to_row_numbers_and_keeps_scores_distances_and_road_
     assert sim["조건"]["gross_ratio"] == "적용 안 함(대상 값 미입력)"
     assert sim["대응된_거래_수"] == 3 and sim["대응_안_된_거래_수"] == 1
     lines = table.splitlines()
-    assert lines[0] == "row_no|group|similarity|coverage|d_land_area|d_zone|road_name|reasons"
-    assert lines[1:] == ["1|일반|91|1.0|0.1235|0.5|일치|", "2|일반|80|1.0|0.1235|0.5|불일치|",
-                         "3|일반|70|1.0|0.1235|0.5|일치|"]
+    assert lines[0] == "row_no|group|similarity|coverage|d_land_area|d_zone|road_name|reasons|rank"
+    assert lines[1:] == ["1|일반|91|1.0|0.1235|0.5|일치||1", "2|일반|80|1.0|0.1235|0.5|불일치||2",
+                         "3|일반|70|1.0|0.1235|0.5|일치||3"]
 
 
 @pytest.mark.parametrize(("similarity", "expected"), [
@@ -486,3 +488,78 @@ def test_group_counts_accept_engine_max_rows_and_reject_one_more():
         view["similarity"]["counts"][key] = MAX_ROWS + 1
         text = _raw_view_text(view)
         assert text == INVALID_TEXT and str(MAX_ROWS + 1) not in text
+
+
+# ---- fix4: 대응 안 된 점수 거래의 화면 순위·점수·그룹 줄, 점수표 rank 열 ----
+RANK_PREFIX = "화면 점수 순위 중 AI2 거래 행에 없는 거래:"
+
+
+def _rank_view(items):
+    view = _done_view(selected_id=None, reviewed_ids=[])
+    view["similarity"]["items"] = items
+    return view
+
+
+def _rank_line(text):
+    lines = [line for line in text.split("\n") if line.startswith(RANK_PREFIX)]
+    assert len(lines) <= 1
+    return lines[0] if lines else None
+
+
+def test_rank_line_absent_when_every_scored_item_is_matched():
+    text = _text(_rank_view([_item(LEDGER_IDS[0], 91), _item(LEDGER_IDS[1], 80), _item(LEDGER_IDS[2], 70)]))
+    assert _rank_line(text) is None
+    assert text.splitlines()[-3:] == ["1|일반|91|1.0|0.1235|0.5|일치||1", "2|일반|80|1.0|0.1235|0.5|일치||2",
+                                      "3|일반|70|1.0|0.1235|0.5|일치||3"]
+
+
+def test_rank_line_groups_ranges_for_top_middle_bottom_and_ties():
+    ids = list(range(5001, 5011))
+    scores = [96, 91, 88, 87, 87, 85, 85, 85, 80, 78]
+    items = [_item(i, s) for i, s in zip(ids, scores)]
+    id_map = {5005: 1, 5009: 2}  # 5위(87)·9위(80)만 거래 행에 있다
+    text = _text(_rank_view(items), id_map=id_map)
+    assert _rank_line(text) == (RANK_PREFIX + " 8건 — 일반 8건: 순위 1~4·6~8·10(점수 96·91·88·87·85×3·78)")
+    head, table = text.split("\n유사물건 점수(거래 행 row_no 기준, 화면 점수 순서):\n")
+    assert head.endswith(_rank_line(text))
+    assert table.splitlines()[1:] == ["1|일반|87|1.0|0.1235|0.5|일치||5", "2|일반|80|1.0|0.1235|0.5|일치||9"]
+
+
+def test_rank_line_splits_groups_and_marks_partial_only_from_engine_reason():
+    items = [_item(6001, 90), _item(6002, 70), _item(6003, 60, "low_coverage", ["정보 부족"]),
+             _item(6004, 55, "low_coverage", ["정보 부족"]), _item(6005, 50, "excluded", ["지분거래"]),
+             _item(6006, 45, "excluded", ["용도지역 불일치"])]
+    text = _text(_rank_view(items), id_map={6002: 1})
+    assert _rank_line(text) == (RANK_PREFIX + " 5건 — 일반 1건: 순위 1(점수 90) / 정보 부족 2건: 순위 3~4(점수 60·55)"
+                                " / 조건 밖 2건(지분거래 1건): 순위 5~6(점수 50·45)")
+
+
+def test_rank_line_without_any_matched_item_has_no_table():
+    text = _text(_rank_view([_item(7001, 66), _item(7002, 66)]), id_map={})
+    assert _rank_line(text) == RANK_PREFIX + " 2건 — 일반 2건: 순위 1~2(점수 66×2)"
+    assert "유사물건 점수(" not in text
+
+
+@pytest.mark.parametrize("similarity", [
+    None, {"status": "not_calculated"}, {"status": "calculating"}, {"status": "failed"},
+    {"status": "stale", "stale_reasons": ["subject"]},
+])
+def test_rank_line_absent_when_similarity_not_done(similarity):
+    view = _done_view()
+    view["similarity"] = similarity
+    text = _text(view, id_map={})
+    assert _rank_line(text) is None and "|rank" not in text
+
+
+def test_rank_line_and_rank_column_leak_no_identifiers_or_details():
+    items = [_item(LEDGER_IDS[3], 99), _item(LEDGER_IDS[0], 91), _item(LEDGER_IDS[1], 80)]
+    items[0]["distances"]["land_area"] = 0.777777  # 미대응 항목의 거리도 블록에 없어야 한다
+    view = _rank_view(items)
+    view["similarity"]["subject"]["structure_group"] = "RC"
+    text = _text(view)
+    line = _rank_line(text)
+    assert line == RANK_PREFIX + " 1건 — 일반 1건: 순위 1(점수 99)"
+    for secret in SECRETS:
+        assert secret not in text
+    assert "0.7778" not in text
+    _only_scope_and_block_differ(text)
