@@ -948,3 +948,82 @@ def test_hyphen_and_minus_after_a_quantity_stay_negative(answer, positive, negat
 ])
 def test_hundred_near_a_residual_formula_is_checked(answer):
     assert _counts(answer, 7) == (0, 1)
+
+
+# AI2-008: 회귀 경로 거래 행의 구조(structure_group)를 features로 넘긴다.
+class _Result:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        return list(self._rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class _FakeDb:
+    def __init__(self, rows):
+        self.rows = rows
+        self.sql = []
+
+    def connection(self):
+        return self
+
+    def execute(self, statement, params=None):
+        self.sql.append(str(statement))
+        return _Result(self.rows)
+
+
+def test_structure_group_goes_into_features_only_when_known():
+    from app.ai2_screen.rows import _FORBIDDEN_KEYS
+
+    known = sanitize_row({"price": 1, "building_use": "근린생활시설", "structure_group": "RC"}, 1)
+    assert known["features"] == {"building_use": "근린생활시설", "structure_group": "RC"}
+    for missing in (None, float("nan"), "", "NaN", " nan ", "미상", 3):
+        assert "structure_group" not in sanitize_row({"price": 1, "structure_group": missing}, 1)["features"]
+    serialized = str(sanitize_row({
+        "price": 1, "structure_group": "벽돌", "lot_number": "12-3", "addr3": "미아동",
+        "recovered_lot": "1130510100|12-3", "match_tier": "T1", "match_rule": "hash",
+        "approve_year": 1988, "assessed_land_price_year": 2025, "transaction_hash": "secret",
+    }, 1))
+    assert "벽돌" in serialized
+    for value in ("12-3", "미아동", "T1", "hash", "1988", "2025", "secret", "match_", "recovered", "approve"):
+        assert value not in serialized
+    assert {"recovered_lot", "lot_number", "transaction_hash"} <= _FORBIDDEN_KEYS
+
+
+def test_regression_path_rows_carry_structure_into_model_csv(monkeypatch):
+    import app.ai2_screen.rows as rows_module
+    from app.ai2_screen.prompt import _csv_rows
+
+    sample = [
+        {"transaction_id": 1, "price": 100, "gross_area": 10, "structure_group": "RC", "fit": "포함",
+         "diag_contract_date": "2026-07-23", "diag_deal_type": "중개거래", "addr4": "미아동", "match_tier": "T1"},
+        {"transaction_id": 2, "price": 200, "gross_area": 10, "structure_group": float("nan"), "fit": "포함",
+         "diag_contract_date": "2026-06-09", "diag_deal_type": "직거래"},
+    ]
+    monkeypatch.setattr(rows_module, "regression_rows", lambda conn, request: [dict(row) for row in sample])
+    db = _FakeDb([{"id": 1, "lot_number": "12-3"}, {"id": 2, "lot_number": "45"}])
+    rows, total, _ = rows_module.fetch_built_rows_with_lookup(db, query_scope={"regression": {}}, seed_text="s")
+    assert total == 2
+    assert rows[0]["features"] == {"structure_group": "RC"}
+    assert rows[1]["features"] == {}
+    csv = _csv_rows(rows)
+    assert '{"structure_group":"RC"}' in csv
+    assert all(value not in csv for value in ("12-3", "미아동", "T1"))
+
+
+def test_non_regression_rows_select_no_structure_and_keep_features(monkeypatch):
+    import app.ai2_screen.rows as rows_module
+
+    assert "structure_group" not in rows_module._SELECT
+    monkeypatch.setattr(rows_module, "build_transaction_where", lambda **_: ("TRUE", {}))
+    db = _FakeDb([{"price": 100, "gross_area": 10, "building_use": "업무시설", "building_age": 7,
+                   "contract_date": "2026-01-02", "lot_number": "12-3"}])
+    rows, total, _ = rows_module.fetch_built_rows_with_lookup(db, query_scope={"asset_type": "commercial"}, seed_text="s")
+    assert total == 1
+    assert rows[0]["features"] == {"building_use": "업무시설", "building_age": 7}
