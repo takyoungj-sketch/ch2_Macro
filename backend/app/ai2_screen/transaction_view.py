@@ -202,6 +202,49 @@ def _road_name_state(similarity: SimilarityView, item: ItemView) -> str:
     return "일치" if distance == 0 else "불일치"
 
 
+def _rank_ranges(ranks: list[int]) -> str:
+    """오름차순 순위를 연속 구간으로 묶는다. 예: 1~4·6~12·14."""
+    spans: list[str] = []
+    start = previous = ranks[0]
+    for rank in ranks[1:] + [None]:
+        if rank is not None and rank == previous + 1:
+            previous = rank
+            continue
+        spans.append(str(start) if start == previous else f"{start}~{previous}")
+        if rank is not None:
+            start = previous = rank
+    return "·".join(spans)
+
+
+def _score_runs(scores: list[int]) -> str:
+    """연달아 같은 점수는 85×3처럼 묶는다."""
+    runs: list[str] = []
+    index = 0
+    while index < len(scores):
+        end = index
+        while end + 1 < len(scores) and scores[end + 1] == scores[index]:
+            end += 1
+        count = end - index + 1
+        runs.append(str(scores[index]) if count == 1 else f"{scores[index]}×{count}")
+        index = end + 1
+    return "·".join(runs)
+
+
+def _unmatched_rank_line(entries: list[tuple[int, ItemView]]) -> str:
+    """대응 안 된 점수 거래의 화면 순위·점수·그룹만 적는다(상세값 없음)."""
+    parts = []
+    for group in ("normal", "low_coverage", "excluded"):
+        chosen = [(rank, item) for rank, item in entries if item.group == group]
+        if not chosen:
+            continue
+        partial = sum(1 for _, item in chosen if "지분거래" in item.reasons)
+        head = f"{_GROUP_LABELS[group]} {len(chosen)}건" + (f"(지분거래 {partial}건)" if partial else "")
+        ranks = _rank_ranges([rank for rank, _ in chosen])
+        scores = _score_runs([item.similarity for _, item in chosen])
+        parts.append(f"{head}: 순위 {ranks}(점수 {scores})")
+    return f"화면 점수 순위 중 AI2 거래 행에 없는 거래: {len(entries)}건 — " + " / ".join(parts)
+
+
 def build_transaction_view_text(
     view: TransactionView | object | None,
     *,
@@ -224,7 +267,10 @@ def build_transaction_view_text(
     done = similarity is not None and similarity.status == "done"
     items = list({item.id: item for item in similarity.items}.values()) if done else []
     matched_items = [(row_no(item.id), item) for item in items]
+    # 화면 순위 = 모달이 보낸 점수 순서(1부터). 블록 점수표와 같은 정렬이다.
+    ranks = {item.id: rank for rank, item in enumerate(items, start=1)}
     scored = [(n, item) for n, item in matched_items if n is not None]
+    unscored = [(ranks[item.id], item) for n, item in matched_items if n is None]
     modal_ids = {item.id for item in items} | set(reviewed) | ({view.selected_id} if view.selected_id is not None else set())
     matched_ids = {i for i in modal_ids if row_no(i) is not None}
 
@@ -294,12 +340,14 @@ def build_transaction_view_text(
             "대응_안_된_거래_수": len(items) - len(scored),
         }
     text = "거래목록 화면 상태: " + json.dumps(block, ensure_ascii=False, separators=(",", ":"))
+    if unscored:
+        text += "\n" + _unmatched_rank_line(unscored)
     if scored:
         distance_keys = [key for key in block["유사물건"]["계산_변수"] if key != "road_name"]
         header = ["row_no", "group", "similarity", "coverage", *[f"d_{key}" for key in distance_keys]]
         if "road_name" in block["유사물건"]["계산_변수"]:
             header.append("road_name")
-        header.append("reasons")
+        header += ["reasons", "rank"]
         lines = ["|".join(header)]
         for n, item in scored:
             values: list[Any] = [n, _GROUP_LABELS[item.group], item.similarity, _round(item.coverage)]
@@ -307,6 +355,7 @@ def build_transaction_view_text(
             if "road_name" in block["유사물건"]["계산_변수"]:
                 values.append(_road_name_state(similarity, item))
             values.append(",".join(reason for reason in item.reasons if reason in ENGINE_REASONS))
+            values.append(ranks[item.id])
             lines.append("|".join("" if value is None else str(value) for value in values))
         text += "\n유사물건 점수(거래 행 row_no 기준, 화면 점수 순서):\n" + "\n".join(lines)
     return text
