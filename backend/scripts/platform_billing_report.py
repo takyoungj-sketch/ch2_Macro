@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -28,9 +29,29 @@ def run() -> int:
         from app.platform.billing_report import main
     except Exception as exc:  # noqa: BLE001
         reason = f"internal_error type={type(exc).__name__}"
-        print(json.dumps({"REFUSED": reason}) if as_json else f"REFUSED: {reason}")
+        try:
+            print(json.dumps({"REFUSED": reason}) if as_json else f"REFUSED: {reason}")
+            sys.stdout.flush()
+        except Exception:  # noqa: BLE001 - 출력 실패는 조용히 2(FIX2 C2-F)
+            pass
         return 2
-    return main()
+    try:
+        # 출력 쓰기·flush 실패는 더 쓰지 않고 종료 2(FIX2 C2-F).
+        code = main()
+        sys.stdout.flush()
+    except Exception:  # noqa: BLE001
+        _silence_stdout()
+        return 2
+    return code
+
+
+def _silence_stdout() -> None:
+    """종료 때 남은 버퍼를 다시 flush하다 실패하지 않게 stdout을 버린다."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+    except Exception:  # noqa: BLE001
+        pass
 
 
 if __name__ == "__main__":

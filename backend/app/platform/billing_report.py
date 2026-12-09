@@ -121,8 +121,10 @@ def _resumed_at() -> str:
     if not _STAMP.fullmatch(raw):
         return "invalid"
     try:
-        datetime.fromisoformat(raw)
+        parsed = datetime.fromisoformat(raw)
     except ValueError:
+        return "invalid"
+    if parsed.tzinfo is None:  # 날짜만·시간대 없는 값은 뜻이 모호하다(FIX2 I2-F)
         return "invalid"
     return raw
 
@@ -381,13 +383,61 @@ def reconcile_targets(conn: Connection, now: datetime, days: int) -> list[dict[s
     return [dict(row) for row in rows]
 
 
-def _toss_cancel_total(payment: dict) -> int | None:
-    """토스 응답의 취소 누계. 읽을 수 없으면 None(FIX1 B1).
+def _strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
-    취소가 아닌 상태: cancels가 null·빈 배열이면 0. 취소·부분취소: cancels가 비었거나 합이 0이면 읽지 못함.
-    """
+
+_CONSISTENT_STATUSES = frozenset({"DONE", "CANCELED", "PARTIAL_CANCELED"})
+
+
+def _consistent_cancel_total(payment: dict, status: str) -> int | None:
+    """DONE·CANCELED·PARTIAL_CANCELED 응답이 스스로 앞뒤가 맞을 때만 취소 합(FIX2 B1-F). 아니면 None."""
+    total_amount = payment.get("totalAmount")
+    if not _strict_int(total_amount) or total_amount <= 0:
+        return None
+    if "balanceAmount" not in payment:
+        return None
+    balance = payment.get("balanceAmount")
+    if not _strict_int(balance) or not 0 <= balance <= total_amount:
+        return None
     cancels = payment.get("cancels")
-    cancel_status = str(payment.get("status") or "") in _CANCEL_STATUSES
+    if cancels is None:
+        cancels = []
+    if not isinstance(cancels, list):
+        return None
+    cancel_sum = 0
+    for item in cancels:
+        if not isinstance(item, dict):
+            return None
+        amount = item.get("cancelAmount")
+        if not _strict_int(amount) or amount <= 0:
+            return None
+        cancel_state = item.get("cancelStatus")
+        if not isinstance(cancel_state, str) or cancel_state != "DONE":
+            return None
+        cancel_sum += amount
+    if total_amount - cancel_sum != balance:
+        return None
+    if status == "DONE" and cancel_sum != 0:
+        return None
+    if status == "CANCELED" and balance != 0:
+        return None
+    if status == "PARTIAL_CANCELED" and not 0 < cancel_sum < total_amount:
+        return None
+    return cancel_sum
+
+
+def _toss_cancel_total(payment: dict) -> int | None:
+    """토스 응답의 취소 누계. 읽을 수 없으면 None(FIX1 B1, FIX2 B1-F).
+
+    DONE·CANCELED·PARTIAL_CANCELED: 총액·잔액·취소 항목이 서로 맞을 때만 값(_consistent_cancel_total).
+    그 밖의 상태: cancels가 null·빈 배열이면 0, 정수 항목이면 그 합(FIX1 동작 그대로).
+    """
+    status = str(payment.get("status") or "")
+    if status in _CONSISTENT_STATUSES:
+        return _consistent_cancel_total(payment, status)
+    cancels = payment.get("cancels")
+    cancel_status = status in _CANCEL_STATUSES
     if cancels is None:
         return None if cancel_status else 0
     if not isinstance(cancels, list):
@@ -639,13 +689,34 @@ def main(
     sleep: Callable[[float], None] = time.sleep,
     out=None,
 ) -> int:
-    out = out or sys.stdout
+    guarded = _GuardedOut(out or sys.stdout)
     raw = [str(arg) for arg in (sys.argv[1:] if argv is None else argv)]
     as_json = "--json" in raw
     try:
-        return _main(raw, as_json=as_json, now=now, sleep=sleep, out=out)
+        return _main(raw, as_json=as_json, now=now, sleep=sleep, out=guarded)
     except Exception as exc:  # noqa: BLE001 - 트레이스백·메시지·인자 원문을 찍지 않는다(FIX1 C2)
-        return _refuse(f"internal_error type={type(exc).__name__}", as_json, out)
+        if guarded.started:
+            # 이미 쓰기 시작했거나 쓰기가 실패했으면 두 번째 문서를 덧붙이지 않는다(FIX2 C2-F).
+            return EXIT_REFUSED
+        try:
+            return _refuse(f"internal_error type={type(exc).__name__}", as_json, guarded)
+        except Exception:  # noqa: BLE001 - 거절문 쓰기 실패도 밖으로 내보내지 않는다
+            return EXIT_REFUSED
+
+
+class _GuardedOut:
+    """출력 스트림 감싸개. 한 바이트라도 쓰려 했으면 started(쓰기 실패 포함)."""
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+        self.started = False
+
+    def write(self, text: str) -> int:
+        self.started = True
+        return self._stream.write(text)
+
+    def flush(self) -> None:
+        self._stream.flush()
 
 
 def _main(raw: list[str], *, as_json: bool, now: datetime | None, sleep: Callable[[float], None], out) -> int:
