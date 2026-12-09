@@ -145,6 +145,7 @@ class Settings(BaseSettings):
 
     #: ch2_platform — 통합 회원·게시판·구독 (Macro 통계 DB와 분리)
     platform_database_url: str = Field(default="", validation_alias="DATABASE_URL_PLATFORM")
+    platform_ro_database_url: str = Field(default="", validation_alias="DATABASE_URL_PLATFORM_RO")
     google_client_id: str = Field(default="", validation_alias="GOOGLE_CLIENT_ID")
     google_client_secret: str = Field(default="", validation_alias="GOOGLE_CLIENT_SECRET")
     google_oauth_redirect_uri: str = Field(
