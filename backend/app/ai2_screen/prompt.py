@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from .screen_facts import project_screen_facts
+from .transaction_view import INVALID_TEXT as TRANSACTION_VIEW_INVALID_TEXT
 
 
 _MODEL_CONTEXT_KEYS = ("app", "panel", "purpose", "scope", "facts", "explain")
@@ -190,7 +191,9 @@ def build_text_parts(
     if facts.get("correlations") or facts.get("partial_regressions"):
         included.append("산점도 요약")
     scope_line = "근거에 포함된 화면 자료: " + ", ".join(included)
-    scope_line += ". 포함되지 않음: 거래목록 집계·배분·유사물건."
+    # AI2-009 fix1: 거래목록 화면 상태 블록이 실제로 붙으면 유사물건 상태는 블록이 말한다.
+    has_view_block = bool(transaction_view) and transaction_view != TRANSACTION_VIEW_INVALID_TEXT
+    scope_line += ". 포함되지 않음: 거래목록 집계·배분." if has_view_block else ". 포함되지 않음: 거래목록 집계·배분·유사물건."
     local = facts.get("screen_local_explore") or {}
     twins = facts.get("screen_twin_explore") or {}
     if local:
