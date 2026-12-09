@@ -64,6 +64,7 @@ import { Ai2HeaderSlot, singleScreenRegion } from "@ch2/ai2-entry/Ai2Entry";
 import Ai2ScreenButton from "@ch2/ai2-screen/Ai2ScreenButton";
 import { collectAi2BuiltEvidence, type Ai2PredictionEvidence } from "@ch2/ai2-screen/builtEvidence";
 import { ai2ExploreScopeKey, attachAi2ExploreEvidence, type Ai2ExploreEvidence } from "@ch2/ai2-screen/exploreEvidence";
+import type { Ai2TransactionView } from "@ch2/ai2-screen/transactionEvidence";
 import RegressionScatterSection from "./components/RegressionScatterSection";
 import ResidualDiagnosticsCard from "./components/ResidualDiagnosticsCard";
 import { buildBuiltRegressionContext } from "./api/aiClient";
@@ -1130,6 +1131,7 @@ export default function App() {
   const upperOpened = upperOpenedFor != null && upperOpenedFor.result === regM.data && upperOpenedFor.scope === upperScopeKey;
   useEffect(() => setUpperOpenedFor(null), [upperScopeKey]);
   const [ai2Explore, setAi2Explore] = useState<Ai2ExploreEvidence | null>(null);
+  const [ai2TransactionView, setAi2TransactionView] = useState<Ai2TransactionView | null>(null);
   const exploreScopeKey = ai2ExploreScopeKey(regBody);
   const ai2Context = useMemo(() => {
     if (!aiRegressionContext || !regM.data) return null;
@@ -1257,7 +1259,7 @@ export default function App() {
             })}
           >
             <AiAssistantPanel />
-            <Ai2ScreenButton context={ai2Context} queryScope={ai2QueryScope} />
+            <Ai2ScreenButton context={ai2Context} queryScope={ai2QueryScope} transactionView={ai2TransactionView} />
           </Ai2HeaderSlot>
         }
       />
@@ -1998,6 +2000,7 @@ export default function App() {
         assetType={assetType}
         exportParams={txExportParams}
         summary={txModalSummary}
+        onAi2ViewChange={setAi2TransactionView}
       />
       </div>
     </div>

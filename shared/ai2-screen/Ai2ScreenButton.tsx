@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent } from "react";
 import type { AiContextPayload } from "../ai-assistant/aiClient";
 import { renderAnswerMarkdown, type NumberSpan } from "./answerMarkdown";
+import type { Ai2TransactionView } from "./transactionEvidence";
 
 type Ai2Response = {
   answer: string;
@@ -37,9 +38,11 @@ const API_TOKEN = (import.meta.env.VITE_API_TOKEN ?? "").trim();
 export default function Ai2ScreenButton({
   context,
   queryScope,
+  transactionView,
 }: {
   context: AiContextPayload | null;
   queryScope: Record<string, unknown>;
+  transactionView?: Ai2TransactionView | null;
 }) {
   const [enabled, setEnabled] = useState(false);
   const [open, setOpen] = useState(false);
@@ -99,6 +102,10 @@ export default function Ai2ScreenButton({
     body.append("context_json", JSON.stringify(context));
     body.append("query_scope_json", JSON.stringify(queryScope));
     images.forEach((file) => body.append("images", file, file.name));
+    if (transactionView) {
+      // AI2-009: 5,000건 상태는 폼 필드 1MB 상한을 넘을 수 있어 JSON 파일 파트로 보낸다.
+      body.append("transaction_view", new Blob([JSON.stringify(transactionView)], { type: "application/json" }), "transaction_view.json");
+    }
     try {
       const response = await fetch("/api/lab/ai2/ask", {
         method: "POST",

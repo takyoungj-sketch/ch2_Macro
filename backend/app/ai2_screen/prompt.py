@@ -170,6 +170,7 @@ def build_text_parts(
     context: dict[str, Any],
     rows: list[dict[str, Any]],
     total_rows: int,
+    transaction_view: str | None = None,
 ) -> tuple[str, str]:
     facts = dict(context.get("facts") or {})
     scope = context.get("scope") or {}
@@ -246,6 +247,9 @@ def build_text_parts(
         + f"(전체 {total_rows}건 중 {len(rows)}건):\n"
         + _csv_rows(rows)
     )
+    if transaction_view:
+        # AI2-009: 거래 행 CSV 뒤 별도 블록. 없으면 기준과 같은 바이트.
+        evidence += "\n\n" + transaction_view
     return evidence, "사용자 질문:\n"
 
 
@@ -256,9 +260,12 @@ def build_messages(
     total_rows: int,
     question: str,
     images: list[tuple[str, bytes]],
+    transaction_view: str | None = None,
 ) -> list[dict[str, Any]]:
     safe_context = sanitize_context_for_model(context)
-    evidence, question_label = build_text_parts(context=safe_context, rows=rows, total_rows=total_rows)
+    evidence, question_label = build_text_parts(
+        context=safe_context, rows=rows, total_rows=total_rows, transaction_view=transaction_view
+    )
     content: list[dict[str, Any]] = [{"type": "text", "text": evidence}]
     for mime, data in images:
         encoded = base64.b64encode(data).decode("ascii")

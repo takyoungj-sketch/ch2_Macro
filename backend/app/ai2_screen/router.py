@@ -21,7 +21,7 @@ from . import log
 from .evidence import with_built_labels
 from .prompt import build_messages
 from .provider import MODEL, call
-from .rows import fetch_built_rows_with_lookup, model_row_lookup
+from .rows import fetch_built_rows_with_ids, model_row_lookup
 from .schemas import (
     Ai2AskResponse,
     Ai2ContextEnvelope,
@@ -31,6 +31,9 @@ from .schemas import (
     Ai2Usage,
     Ai2VerificationItem,
 )
+from .transaction_view import INVALID as TRANSACTION_VIEW_INVALID
+from .transaction_view import MAX_BYTES as TRANSACTION_VIEW_MAX_BYTES
+from .transaction_view import TransactionView, build_transaction_view_text, parse_transaction_view
 from .usage import UsageRecord, estimate_tokens, usage_cost_krw
 from .verify import verify_answer
 
@@ -58,10 +61,16 @@ async def ask(
     context_json: Annotated[str, Form()],
     query_scope_json: Annotated[str, Form()] = "{}",
     images: Annotated[list[UploadFile], File()] = [],
+    transaction_view: Annotated[UploadFile | None, File()] = None,
     db: Session = Depends(get_built_db),
 ) -> Ai2AskResponse:
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
     envelope = _parse_context(context_json, query_scope_json)
+    view = parse_transaction_view(
+        None if transaction_view is None else await transaction_view.read(TRANSACTION_VIEW_MAX_BYTES + 1)
+    )
+    envelope.transaction_view = view if isinstance(view, TransactionView) else None
+    envelope.transaction_view_invalid = view is TRANSACTION_VIEW_INVALID
     context = envelope.context
     if context.app != "built" or context.panel != "RegressionCard":
         raise HTTPException(400, "현재 1차 AI2는 복합 회귀 화면만 지원합니다.")
@@ -69,9 +78,15 @@ async def ask(
     _validate_query_scope(envelope.query_scope)
     image_data = await _read_images(images)
     seed_text = json.dumps(envelope.query_scope, ensure_ascii=False, sort_keys=True)
-    rows, total_rows, row_lookup = fetch_built_rows_with_lookup(
+    rows, total_rows, row_lookup, id_to_row_no = fetch_built_rows_with_ids(
         db, query_scope=envelope.query_scope, seed_text=seed_text
     )
+    view_text = build_transaction_view_text(
+        TRANSACTION_VIEW_INVALID if envelope.transaction_view_invalid else envelope.transaction_view,
+        id_to_row_no=id_to_row_no,
+        rows=rows,
+    )
+    del id_to_row_no
     log_sensitive_values = _lookup_sensitive_values(row_lookup)
     evidence_context = with_built_labels(context.model_dump(mode="json"), envelope.query_scope)
     messages = build_messages(
@@ -80,6 +95,7 @@ async def ask(
         total_rows=total_rows,
         question=question,
         images=image_data,
+        transaction_view=view_text,
     )
     prompt_tokens = estimate_tokens(messages)
     estimated_cost = usage_cost_krw(

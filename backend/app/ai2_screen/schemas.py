@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field
 
 from app.ai.schemas import AiContext
 
+from .transaction_view import TransactionView
+
 
 class Ai2Status(BaseModel):
     enabled: bool
@@ -90,4 +92,7 @@ class Ai2ContextEnvelope(BaseModel):
     context: AiContext
     query_scope: dict[str, Any] = Field(default_factory=dict)
     context_signature: str | None = None
+    # AI2-009 거래목록 모달 상태. 운영 AI의 AiContext가 아니라 AI2 묶음에만 둔다.
+    transaction_view: TransactionView | None = None
+    transaction_view_invalid: bool = False
 

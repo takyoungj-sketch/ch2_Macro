@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import numbers
 import random
 from decimal import Decimal
 from typing import Any
@@ -19,7 +20,7 @@ from .fit import regression_rows
 TRANSACTION_LIMIT = 2_000
 
 _SELECT = """
-    SELECT asset_type, deal_type, trade_year_label, contract_year, contract_month,
+    SELECT id, asset_type, deal_type, trade_year_label, contract_year, contract_month,
            contract_date, zone_type, building_use, building_scale, land_scale,
            age_bucket, price, gross_area, land_area, building_age, road_code,
            road_width_label, is_partial_ownership, partial_ownership_label,
@@ -205,9 +206,20 @@ def fetch_built_rows_with_lookup(
     query_scope: dict[str, Any],
     seed_text: str,
 ) -> tuple[list[dict[str, Any]], int, dict[int, dict[str, Any]]]:
-    """화면 조회 조건의 built 행을 읽는다. 원본 식별자는 SELECT하지 않는다."""
+    """화면 조회 조건의 built 행을 읽는다. 원장 id는 모델 행에 넣지 않는다."""
+    rows, total, lookup, _ = fetch_built_rows_with_ids(db, query_scope=query_scope, seed_text=seed_text)
+    return rows, total, lookup
+
+
+def fetch_built_rows_with_ids(
+    db: Session,
+    *,
+    query_scope: dict[str, Any],
+    seed_text: str,
+) -> tuple[list[dict[str, Any]], int, dict[int, dict[str, Any]], dict[int, int]]:
+    """위와 같고, 서버 안에서만 쓰는 원장 id -> row_no 대응을 함께 돌려준다."""
     if not isinstance(query_scope, dict):
-        return [], 0, {}
+        return [], 0, {}, {}
     if query_scope.get("regression") is not None:
         connection = db.connection() if callable(getattr(db, "connection", None)) else db
         rows = regression_rows(connection, query_scope["regression"])
@@ -280,10 +292,14 @@ def fetch_built_rows_with_lookup(
 def _with_lookup(sampled: list[dict[str, Any]], total: int):
     sanitized: list[dict[str, Any]] = []
     lookup: dict[int, dict[str, Any]] = {}
+    ids: dict[int, int] = {}
     for index, row in enumerate(sampled, start=1):
         sanitized.append(sanitize_row(row, index))
         lookup[index] = _row_lookup(row)
-    return sanitized, total, lookup
+        identifier = row.get("transaction_id", row.get("id"))
+        if isinstance(identifier, numbers.Integral) and not isinstance(identifier, bool):
+            ids[int(identifier)] = index
+    return sanitized, total, lookup, ids
 
 
 def fetch_built_rows(
