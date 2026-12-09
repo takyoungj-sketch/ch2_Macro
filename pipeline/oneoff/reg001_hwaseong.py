@@ -19,6 +19,7 @@ from typing import Any, Iterable
 
 import psycopg2
 from psycopg2 import sql
+from psycopg2.extras import execute_values
 
 PIPELINE_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = PIPELINE_DIR.parent
@@ -80,6 +81,11 @@ LEDGER_TABLES: dict[str, tuple[str, ...]] = {
         "collective_commercial_transactions",
     ),
     "rent_stats": ("rent_transactions",),
+}
+AUXILIARY_TABLES: dict[str, tuple[str, ...]] = {
+    "land_stats": ("land_transaction_trait_link",),
+    "collective_stats": ("commercial_clusters", "builder_master"),
+    "rent_stats": ("rent_building_key_c2_units",),
 }
 CODE_COLUMNS = (
     "sido_code",
@@ -169,6 +175,9 @@ def connect(
     timeout_ms: int,
     user: str | None = None,
 ) -> psycopg2.extensions.connection:
+    host = os.environ.get("CH2_REG001_DB_HOST", "localhost")
+    if host not in {"localhost", "127.0.0.1", "::1"}:
+        raise RuntimeError(f"refusing non-local database host: {host}")
     selected_user = user or (
         os.environ.get("CH2_REG001_APPLY_USER", "postgres")
         if not read_only
@@ -179,7 +188,7 @@ def connect(
         f"-c statement_timeout={timeout_ms}"
     )
     kwargs: dict[str, Any] = {
-        "host": os.environ.get("CH2_REG001_DB_HOST", "localhost"),
+        "host": host,
         "port": int(os.environ.get("CH2_REG001_DB_PORT", "5432")),
         "dbname": dbname,
         "user": selected_user,
@@ -193,8 +202,8 @@ def connect(
 
 
 def begin(conn: psycopg2.extensions.connection, read_only: bool) -> None:
+    conn.set_session(readonly=read_only, autocommit=False)
     with conn.cursor() as cur:
-        cur.execute("BEGIN READ ONLY" if read_only else "BEGIN")
         cur.execute("SHOW transaction_read_only")
         if cur.fetchone()[0] != ("on" if read_only else "off"):
             raise RuntimeError("transaction_read_only guard failed")
@@ -218,7 +227,15 @@ def present_code_columns(columns: set[str]) -> list[str]:
 
 
 def address_sql(columns: set[str]) -> sql.Composed | None:
-    address_columns = [sql.Identifier(f"addr{i}") for i in range(1, 6) if f"addr{i}" in columns]
+    address_columns = [
+        sql.Identifier(f"addr{i}") for i in range(1, 6) if f"addr{i}" in columns
+    ]
+    if not address_columns:
+        address_columns = [
+            sql.Identifier(column)
+            for column in ("legal_address", "road_address")
+            if column in columns
+        ]
     if not address_columns:
         return None
     return sql.SQL("concat_ws(' ', ") + sql.SQL(", ").join(address_columns) + sql.SQL(")")
@@ -230,17 +247,18 @@ def split_label_condition(
     columns: set[str],
     label: str,
 ) -> sql.Composed | None:
+    label_literal = sql.Literal(label)
     if table == "land_transactions" and "raw_id" in columns:
         return sql.SQL(
             "EXISTS (SELECT 1 FROM land_transactions_raw raw "
             "WHERE raw.id = {alias}.raw_id "
-            "AND coalesce(raw.raw_data->>'sigungu_name', '') ILIKE {label})"
-        ).format(alias=sql.Identifier(table_alias), label=sql.Literal(f"%{label}%"))
+            "AND strpos(coalesce(raw.raw_data->>'sigungu_name', ''), {label}) > 0)"
+        ).format(alias=sql.Identifier(table_alias), label=label_literal)
     addr = address_sql(columns)
     if addr is None:
         return None
-    return sql.SQL("{addr} ILIKE {label}").format(
-        addr=addr, label=sql.Literal(f"%{label}%")
+    return sql.SQL("strpos({addr}, {label}) > 0").format(
+        addr=addr, label=label_literal
     )
 
 
@@ -337,6 +355,152 @@ def land_hash_for_row(row: dict[str, Any]) -> str:
     return hash_from_series(row)
 
 
+def _land_hash_updates(
+    conn: psycopg2.extensions.connection,
+) -> list[tuple[int, str, str]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT t.id, t.transaction_hash, btrim(t.beopjungri_code::text),
+                   t.contract_year, t.contract_month, t.contract_date,
+                   t.lot_display, t.area_sqm, t.total_price_10k, t.is_cancelled,
+                   coalesce(raw.raw_data->>'sigungu_name', '')
+            FROM land_transactions t
+            LEFT JOIN land_transactions_raw raw ON raw.id = t.raw_id
+            WHERE btrim(t.beopjungri_code::text) LIKE '415901%'
+            """
+        )
+        rows = cur.fetchall()
+    updates: list[tuple[int, str, str]] = []
+    for (
+        row_id,
+        _old_hash,
+        old_code,
+        year,
+        month,
+        contract_date,
+        lot_display,
+        area_sqm,
+        total_price,
+        is_cancelled,
+        sigungu_name,
+    ) in rows:
+        label = "병점" if "병점" in sigungu_name else "동탄" if "동탄" in sigungu_name else None
+        new_code = target_code_for_label(old_code, label)
+        if not new_code:
+            continue
+        digest = land_hash_for_row(
+            {
+                "beopjungri_code": new_code,
+                "contract_year": year,
+                "contract_month": month,
+                "contract_date": contract_date,
+                "lot_display": lot_display,
+                "area_sqm": area_sqm,
+                "total_price_10k": total_price,
+                "is_cancelled": is_cancelled,
+            }
+        )
+        updates.append((int(row_id), str(_old_hash).strip(), digest))
+    return updates
+
+
+def update_land_hashes(conn: psycopg2.extensions.connection) -> int:
+    updates = _land_hash_updates(conn)
+    if not updates:
+        return 0
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TEMP TABLE reg001_land_hash_updates (
+                id bigint PRIMARY KEY,
+                old_transaction_hash text NOT NULL,
+                transaction_hash text NOT NULL
+            ) ON COMMIT DROP
+            """
+        )
+        execute_values(
+            cur,
+            """
+            INSERT INTO reg001_land_hash_updates
+                (id, old_transaction_hash, transaction_hash)
+            VALUES %s
+            """,
+            updates,
+        )
+        cur.execute(
+            """
+            SELECT count(*)
+            FROM land_transactions AS t
+            JOIN reg001_land_hash_updates AS u
+              ON btrim(t.transaction_hash::text) = btrim(u.transaction_hash::text)
+             AND t.id <> u.id
+            """
+        )
+        external = int(cur.fetchone()[0])
+        cur.execute(
+            """
+            SELECT coalesce(sum(n - 1), 0)
+            FROM (
+                SELECT transaction_hash, count(*) AS n
+                FROM reg001_land_hash_updates
+                GROUP BY transaction_hash
+                HAVING count(*) > 1
+            ) AS duplicates
+            """
+        )
+        internal = int(cur.fetchone()[0])
+        if external or internal:
+            raise RuntimeError(
+                "land hash collision before apply: "
+                f"external={external} internal={internal}"
+            )
+        cur.execute(
+            """
+            UPDATE land_transactions AS t
+            SET transaction_hash = u.transaction_hash
+            FROM reg001_land_hash_updates AS u
+            WHERE t.id = u.id
+            """
+        )
+        if cur.rowcount != len(updates):
+            raise RuntimeError(
+                f"land hash update count mismatch: expected={len(updates)} "
+                f"actual={cur.rowcount}"
+            )
+    return len(updates)
+
+
+def update_trait_link_hashes(conn: psycopg2.extensions.connection) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE land_transaction_trait_link AS link
+               SET transaction_hash = u.transaction_hash
+              FROM reg001_land_hash_updates AS u
+             WHERE btrim(link.transaction_hash::text) =
+                   btrim(u.old_transaction_hash::text)
+            """
+        )
+        return cur.rowcount
+
+
+def trait_link_orphan_count(conn: psycopg2.extensions.connection) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT count(*)
+            FROM land_transaction_trait_link AS link
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM land_transactions AS tx
+                WHERE tx.transaction_hash = link.transaction_hash
+            )
+            """
+        )
+        return int(cur.fetchone()[0])
+
+
 def ledger_metrics(
     conn: psycopg2.extensions.connection,
     table: str,
@@ -409,6 +573,41 @@ def ledger_metrics(
                 )
                 result["hash_duplicate_excess"] = int(cur.fetchone()[0])
         return result
+
+
+def auxiliary_metrics(
+    conn: psycopg2.extensions.connection,
+    table: str,
+    columns: set[str],
+) -> dict[str, Any]:
+    code_column = (
+        "ledger_beopjungri_code"
+        if "ledger_beopjungri_code" in columns
+        else "beopjungri_code"
+        if "beopjungri_code" in columns
+        else None
+    )
+    if code_column is None:
+        return {"code_column": None, "code_counts": {}, "old_41590_dong": 0}
+    ident = sql.Identifier(table)
+    code_ident = sql.Identifier(code_column)
+    with conn.cursor() as cur:
+        cur.execute(
+            sql.SQL(
+                "SELECT btrim({code}::text), count(*) FROM {table} "
+                "WHERE btrim({code}::text) LIKE '4159%' "
+                "GROUP BY 1 ORDER BY 1"
+            ).format(code=code_ident, table=ident)
+        )
+        code_counts = {code: int(count) for code, count in cur.fetchall()}
+    result: dict[str, Any] = {
+        "code_column": code_column,
+        "code_counts": code_counts,
+        "old_41590_dong": sum(
+            count for code, count in code_counts.items() if code.startswith("415901")
+        ),
+    }
+    return result
 
 
 def change_counts(
@@ -492,6 +691,13 @@ def collect_snapshot(
                     "metrics": ledger_metrics(conn, table, columns),
                     "changes": change_counts(conn, table, columns),
                 }
+            db_result["auxiliary"] = {}
+            for table in AUXILIARY_TABLES.get(dbname, ()):
+                columns = table_columns(conn, table)
+                db_result["auxiliary"][table] = {
+                    "region_code_columns": present_code_columns(columns),
+                    "metrics": auxiliary_metrics(conn, table, columns),
+                }
             if dbname == "land_stats":
                 db_result["land_hash_check"] = fetch_land_hash_collisions(
                     conn, timeout_ms=timeout_ms
@@ -536,16 +742,73 @@ def print_report(snapshot: dict[str, Any]) -> None:
         )
 
 
-def ensure_apply_guards(manifest: Path, baseline: Path) -> None:
+def validate_manifest(manifest: Path, *, verify_sha: bool = False) -> None:
+    lines = manifest.read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0].split("|") != [
+        "db",
+        "bytes",
+        "sha256",
+        "pg_restore_list_items",
+        "path",
+    ]:
+        raise RuntimeError("MANIFEST header is invalid")
+    rows = [line.split("|") for line in lines[1:] if line.strip()]
+    if len(rows) != len(DB_NAMES):
+        raise RuntimeError(
+            f"MANIFEST must contain exactly {len(DB_NAMES)} database rows"
+        )
+    seen: set[str] = set()
+    for row in rows:
+        if len(row) != 5:
+            raise RuntimeError(f"MANIFEST row is invalid: {row}")
+        dbname, size_text, digest, item_text, dump_path = row
+        if dbname not in DB_NAMES or dbname in seen:
+            raise RuntimeError(f"MANIFEST database row is invalid: {dbname}")
+        seen.add(dbname)
+        path = Path(dump_path)
+        if not path.is_file():
+            raise RuntimeError(f"MANIFEST dump is missing: {path}")
+        if path.stat().st_size != int(size_text):
+            raise RuntimeError(
+                f"MANIFEST size mismatch: {path} "
+                f"{path.stat().st_size} != {size_text}"
+            )
+        if int(item_text) <= 0 or len(digest) != 64:
+            raise RuntimeError(f"MANIFEST metadata is invalid: {dbname}")
+        if verify_sha:
+            import hashlib
+
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+            if actual != digest:
+                raise RuntimeError(f"MANIFEST SHA mismatch: {path}")
+    if seen != set(DB_NAMES):
+        raise RuntimeError(f"MANIFEST databases mismatch: {sorted(seen)}")
+
+
+def ensure_apply_guards(
+    manifest: Path,
+    baseline: Path,
+    *,
+    verify_sha: bool = False,
+) -> None:
     missing = [str(path) for path in (manifest, baseline) if not path.is_file()]
     if missing:
         raise RuntimeError(f"--apply requires existing MANIFEST.txt and baseline: {missing}")
+    validate_manifest(manifest, verify_sha=verify_sha)
+    baseline_data = json.loads(baseline.read_text(encoding="utf-8"))
+    if set(baseline_data.get("databases", {})) != set(DB_NAMES):
+        raise RuntimeError("baseline must contain all four databases")
 
 
 def apply_region_codes(
     conn: psycopg2.extensions.connection,
     master: dict[str, MasterCode],
-) -> None:
+) -> dict[str, int]:
+    result = {
+        "region_codes_upsert": 0,
+        "region_codes_deactivated": 0,
+        "region_code_history_inserted": 0,
+    }
     with conn.cursor() as cur:
         for code in sorted(NEW_CODES):
             rec = master[code]
@@ -563,7 +826,13 @@ def apply_region_codes(
                     eupmyeondong_name=EXCLUDED.eupmyeondong_name,
                     beopjungri_name=EXCLUDED.beopjungri_name,
                     is_active=TRUE,
-                    updated_at=NOW()
+                updated_at=NOW()
+                WHERE region_codes.sido_name IS DISTINCT FROM EXCLUDED.sido_name
+                   OR region_codes.sigungu_name IS DISTINCT FROM EXCLUDED.sigungu_name
+                   OR region_codes.eupmyeondong_code IS DISTINCT FROM EXCLUDED.eupmyeondong_code
+                   OR region_codes.eupmyeondong_name IS DISTINCT FROM EXCLUDED.eupmyeondong_name
+                   OR region_codes.beopjungri_name IS DISTINCT FROM EXCLUDED.beopjungri_name
+                   OR region_codes.is_active IS DISTINCT FROM TRUE
                 """,
                 (
                     rec.sido_code,
@@ -576,14 +845,17 @@ def apply_region_codes(
                     rec.beopjungri_name,
                 ),
             )
+            result["region_codes_upsert"] += cur.rowcount
         cur.execute(
             """
             UPDATE region_codes
             SET is_active=FALSE, updated_at=NOW()
             WHERE beopjungri_code = ANY(%s)
+              AND is_active IS DISTINCT FROM FALSE
             """,
             (list(OLD_DONGS),),
         )
+        result["region_codes_deactivated"] = cur.rowcount
         if "region_code_history" in existing_tables(conn):
             for old, new in sorted(ONE_TO_ONE.items()):
                 cur.execute(
@@ -601,12 +873,14 @@ def apply_region_codes(
                     (
                         old,
                         new,
-                        EFFECTIVE_FROM,
+                        date(2000, 1, 1),
                         "REG-001 2026-07 master; Cursor oneoff",
                         old,
                         new,
                     ),
                 )
+                result["region_code_history_inserted"] += cur.rowcount
+    return result
 
 
 def existing_tables(conn: psycopg2.extensions.connection) -> set[str]:
@@ -621,22 +895,26 @@ def existing_tables(conn: psycopg2.extensions.connection) -> set[str]:
         return {row[0] for row in cur.fetchall()}
 
 
-def update_ledger(
+def build_update_ledger_statement(
     conn: psycopg2.extensions.connection,
     table: str,
     columns: set[str],
-) -> None:
+) -> tuple[sql.Composed | None, list[Any]]:
     code_col = sql.Identifier("beopjungri_code")
     case_parts: dict[str, list[sql.Composed]] = {column: [] for column in present_code_columns(columns)}
     params: list[Any] = []
-    for old, new in sorted(ONE_TO_ONE.items()):
-        targets = {
-            "beopjungri_code": new,
-            "eupmyeondong_code": new[:8],
-            "sigungu_code": new[:5],
-            "sido_code": new[:2],
-        }
-        for column, target in targets.items():
+    split_conditions = {
+        "byeongjeom": split_label_condition("t", table, columns, "병점"),
+        "dongtan": split_label_condition("t", table, columns, "동탄"),
+    }
+    for column in case_parts:
+        for old, new in sorted(ONE_TO_ONE.items()):
+            target = {
+                "beopjungri_code": new,
+                "eupmyeondong_code": new[:8],
+                "sigungu_code": new[:5],
+                "sido_code": new[:2],
+            }[column]
             if column in case_parts:
                 case_parts[column].append(
                     sql.SQL("WHEN btrim({code_col}::text) = %s THEN %s").format(
@@ -644,34 +922,30 @@ def update_ledger(
                     )
                 )
                 params.extend([old, target])
-
-    split_conditions = {
-        "byeongjeom": split_label_condition("t", table, columns, "병점"),
-        "dongtan": split_label_condition("t", table, columns, "동탄"),
-    }
-    for column, target_b, target_d in (
-        ("beopjungri_code", "4159510300", "4159710100"),
-        ("eupmyeondong_code", "41595103", "41597101"),
-        ("sigungu_code", "41595", "41597"),
-        ("sido_code", "41", "41"),
-    ):
-        if column not in case_parts or any(value is None for value in split_conditions.values()):
-            continue
-        case_parts[column].append(
-            sql.SQL(
-                "WHEN btrim({code_col}::text)='4159011800' AND {byeongjeom} THEN %s"
-            ).format(code_col=code_col, byeongjeom=split_conditions["byeongjeom"])
-        )
-        params.append(target_b)
-        case_parts[column].append(
-            sql.SQL(
-                "WHEN btrim({code_col}::text)='4159011800' AND {dongtan} THEN %s"
-            ).format(code_col=code_col, dongtan=split_conditions["dongtan"])
-        )
-        params.append(target_d)
+        split_targets = {
+            "beopjungri_code": ("4159510300", "4159710100"),
+            "eupmyeondong_code": ("41595103", "41597101"),
+            "sigungu_code": ("41595", "41597"),
+            "sido_code": ("41", "41"),
+        }
+        targets = split_targets.get(column)
+        if targets and all(value is not None for value in split_conditions.values()):
+            target_b, target_d = targets
+            case_parts[column].append(
+                sql.SQL(
+                    "WHEN btrim({code_col}::text)='4159011800' AND {byeongjeom} THEN %s"
+                ).format(code_col=code_col, byeongjeom=split_conditions["byeongjeom"])
+            )
+            params.append(target_b)
+            case_parts[column].append(
+                sql.SQL(
+                    "WHEN btrim({code_col}::text)='4159011800' AND {dongtan} THEN %s"
+                ).format(code_col=code_col, dongtan=split_conditions["dongtan"])
+            )
+            params.append(target_d)
 
     if not case_parts or not any(case_parts.values()):
-        return
+        return None, []
     assignments = []
     for column, cases in case_parts.items():
         if not cases:
@@ -701,15 +975,109 @@ def update_ledger(
         dongtan=split_conditions["dongtan"] or sql.SQL("FALSE"),
     )
     params.append(list(ONE_TO_ONE))
+    return (
+        sql.SQL("UPDATE {table} AS t SET {assignments} WHERE {where}").format(
+            table=sql.Identifier(table),
+            assignments=sql.SQL(", ").join(assignments),
+            where=where,
+        ),
+        params,
+    )
+
+
+def update_ledger(
+    conn: psycopg2.extensions.connection,
+    table: str,
+    columns: set[str],
+) -> int:
+    statement, params = build_update_ledger_statement(conn, table, columns)
+    if statement is None:
+        return 0
     with conn.cursor() as cur:
-        cur.execute(
-            sql.SQL("UPDATE {table} AS t SET {assignments} WHERE {where}").format(
-                table=sql.Identifier(table),
-                assignments=sql.SQL(", ").join(assignments),
-                where=where,
-            ),
-            params,
+        cur.execute(statement, params)
+        return cur.rowcount
+
+
+def update_trait_link_codes(
+    conn: psycopg2.extensions.connection,
+    table: str,
+    columns: set[str],
+) -> dict[str, int]:
+    if "ledger_beopjungri_code" not in columns or "transaction_hash" not in columns:
+        return {"direct": 0, "linked_active": 0}
+    with conn.cursor() as cur:
+        direct_cases = sql.SQL(" ").join(
+            sql.SQL("WHEN btrim(ledger_beopjungri_code::text) = %s THEN %s")
+            for _old, _new in sorted(ONE_TO_ONE.items())
         )
+        direct_params: list[Any] = []
+        for old, new in sorted(ONE_TO_ONE.items()):
+            direct_params.extend([old, new])
+        cur.execute(
+            sql.SQL(
+                """
+                UPDATE {table}
+                   SET ledger_beopjungri_code = CASE {cases}
+                       ELSE ledger_beopjungri_code END
+                 WHERE btrim(ledger_beopjungri_code::text) = ANY(%s)
+                """
+            ).format(table=sql.Identifier(table), cases=direct_cases),
+            [*direct_params, list(ONE_TO_ONE)],
+        )
+        direct = cur.rowcount
+        cur.execute(
+            """
+            UPDATE land_transaction_trait_link AS link
+               SET ledger_beopjungri_code = btrim(tx.beopjungri_code::text)
+              FROM land_transactions AS tx
+             WHERE link.transaction_hash = tx.transaction_hash
+               AND btrim(link.ledger_beopjungri_code::text) = '4159011800'
+               AND btrim(tx.beopjungri_code::text) IN ('4159510300', '4159710100')
+            """
+        )
+        linked_active = cur.rowcount
+    return {"direct": direct, "linked_active": linked_active}
+
+
+def update_auxiliary_table(
+    conn: psycopg2.extensions.connection,
+    table: str,
+    columns: set[str],
+) -> dict[str, int]:
+    if not columns:
+        return {"rows": 0, "unresolved_active": 0}
+    if table == "land_transaction_trait_link":
+        result = update_trait_link_codes(conn, table, columns)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT count(*)
+                FROM land_transaction_trait_link
+                WHERE btrim(ledger_beopjungri_code::text) LIKE '415901%'
+                """
+            )
+            unresolved = int(cur.fetchone()[0])
+        return {
+            **result,
+            "rows": sum(result.values()),
+            "unresolved_active": unresolved,
+        }
+    rows = update_ledger(conn, table, columns)
+    code_column = "beopjungri_code" if "beopjungri_code" in columns else ""
+    unresolved = 0
+    if code_column:
+        with conn.cursor() as cur:
+            cur.execute(
+                sql.SQL(
+                    "SELECT count(*) FROM {table} "
+                    "WHERE btrim({column}::text) = '4159011800'"
+                ).format(
+                    table=sql.Identifier(table),
+                    column=sql.Identifier(code_column),
+                )
+            )
+            unresolved = int(cur.fetchone()[0])
+    return {"rows": rows, "unresolved_active": unresolved}
 
 
 def apply_all(
@@ -718,31 +1086,57 @@ def apply_all(
     manifest: Path,
     baseline: Path,
     timeout_ms: int,
+    verify_sha: bool = False,
 ) -> None:
-    ensure_apply_guards(manifest, baseline)
+    ensure_apply_guards(manifest, baseline, verify_sha=verify_sha)
     master = parse_master(master_path)
     validate_mapping(master)
     baseline_data = json.loads(baseline.read_text(encoding="utf-8"))
     for dbname in DB_NAMES:
-        conn = connect(dbname, read_only=False, timeout_ms=timeout_ms)
+        conn: psycopg2.extensions.connection | None = None
+        report: dict[str, Any] = {}
         try:
+            conn = connect(dbname, read_only=False, timeout_ms=timeout_ms)
             begin(conn, read_only=False)
-            apply_region_codes(conn, master)
+            if dbname == "land_stats":
+                report["land_transaction_trait_link.orphaned_before"] = (
+                    trait_link_orphan_count(conn)
+                )
+            report.update(apply_region_codes(conn, master))
             for table in LEDGER_TABLES[dbname]:
-                update_ledger(conn, table, table_columns(conn, table))
-            validate_after_apply(conn, dbname, baseline_data)
+                hash_count = 0
+                if dbname == "land_stats" and table == "land_transactions":
+                    hash_count = update_land_hashes(conn)
+                report[f"{table}.hash_updates"] = hash_count
+                if dbname == "land_stats" and table == "land_transactions" and hash_count:
+                    report["land_transaction_trait_link.hash_updates"] = (
+                        update_trait_link_hashes(conn)
+                    )
+                report[f"{table}.ledger_updates"] = update_ledger(
+                    conn, table, table_columns(conn, table)
+                )
+            for table in AUXILIARY_TABLES.get(dbname, ()):
+                columns = table_columns(conn, table)
+                aux = update_auxiliary_table(conn, table, columns)
+                report[f"{table}.auxiliary"] = aux
+            validate_after_apply(conn, dbname, baseline_data, report)
             conn.commit()
-        except Exception:
-            conn.rollback()
+            print(f"COMMIT {dbname} {json.dumps(report, ensure_ascii=False, sort_keys=True)}")
+        except Exception as exc:
+            if conn is not None:
+                conn.rollback()
+            print(f"ROLLBACK {dbname} reason={type(exc).__name__}: {exc}")
             raise
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
 
 def validate_after_apply(
     conn: psycopg2.extensions.connection,
     dbname: str,
     baseline: dict[str, Any],
+    report: dict[str, Any] | None = None,
 ) -> None:
     """Validate R3 inside the same transaction before allowing COMMIT."""
     for table in LEDGER_TABLES[dbname]:
@@ -760,11 +1154,93 @@ def validate_after_apply(
                 f"R3 old 41590 dong rows remain: {dbname}.{table}="
                 f"{current['old_41590_dong']}"
             )
+        before_entry = baseline["databases"][dbname]["tables"][table]
+        expected = dict(before_entry["metrics"]["code_counts"])
+        for old, new in ONE_TO_ONE.items():
+            moved = expected.pop(old, 0)
+            if moved:
+                expected[new] = expected.get(new, 0) + moved
+        split_old = expected.pop("4159011800", 0)
+        split = before_entry["changes"]["active_4159011800_split"]
+        if split_old != sum(int(split.get(key) or 0) for key in ("byeongjeom", "dongtan")):
+            raise RuntimeError(
+                f"R3 split count mismatch: {dbname}.{table} "
+                f"{split_old} != {split}"
+            )
+        for key, code in (("byeongjeom", "4159510300"), ("dongtan", "4159710100")):
+            expected[code] = expected.get(code, 0) + int(split.get(key) or 0)
+        if current["code_counts"] != expected:
+            raise RuntimeError(
+                f"R3 code counts changed unexpectedly: {dbname}.{table}"
+            )
         if "hash_duplicate_excess" in current and current["hash_duplicate_excess"] != 0:
             raise RuntimeError(
                 f"R3 transaction hash duplicates remain: {dbname}.{table}="
                 f"{current['hash_duplicate_excess']}"
             )
+    hash_rows = int((report or {}).get("land_transactions.hash_updates", 0))
+    if dbname == "land_stats" and hash_rows:
+        trait_report = (report or {}).get("land_transaction_trait_link.auxiliary", {})
+        if int(trait_report.get("unresolved_active", 0)) != 0:
+            raise RuntimeError(
+                "R3 land trait links still reference old 41590 dong codes: "
+                f"{trait_report['unresolved_active']}"
+            )
+        orphaned_links = trait_link_orphan_count(conn)
+        orphaned_before = int(
+            (report or {}).get(
+                "land_transaction_trait_link.orphaned_before", orphaned_links
+            )
+        )
+        if orphaned_links != orphaned_before:
+            raise RuntimeError(
+                "R3 orphaned land trait links changed after hash update: "
+                f"{orphaned_before} -> {orphaned_links}"
+            )
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT t.id, t.transaction_hash, t.beopjungri_code,
+                       t.contract_year, t.contract_month, t.contract_date,
+                       t.lot_display, t.area_sqm, t.total_price_10k,
+                       t.is_cancelled
+                FROM land_transactions t
+                JOIN reg001_land_hash_updates u ON u.id = t.id
+                """
+            )
+            rows = cur.fetchall()
+        if len(rows) != hash_rows:
+            raise RuntimeError(
+                f"R3 land hash row count mismatch: {len(rows)} != {hash_rows}"
+            )
+        mismatches = 0
+        for (
+            _row_id,
+            stored,
+            code,
+            year,
+            month,
+            contract_date,
+            lot_display,
+            area_sqm,
+            total_price,
+            is_cancelled,
+        ) in rows:
+            expected_hash = land_hash_for_row(
+                {
+                    "beopjungri_code": str(code).strip(),
+                    "contract_year": year,
+                    "contract_month": month,
+                    "contract_date": contract_date,
+                    "lot_display": lot_display,
+                    "area_sqm": area_sqm,
+                    "total_price_10k": total_price,
+                    "is_cancelled": is_cancelled,
+                }
+            )
+            mismatches += int(str(stored).strip() != expected_hash)
+        if mismatches:
+            raise RuntimeError(f"R3 land stored hash mismatch: {mismatches}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -774,7 +1250,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true", help="apply guarded DB changes")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_BACKUP_MANIFEST)
     parser.add_argument("--master", type=Path, default=DEFAULT_MASTER)
-    parser.add_argument("--timeout-ms", type=int, default=30000)
+    parser.add_argument("--timeout-ms", type=int, default=0)
+    parser.add_argument("--verify-sha", action="store_true")
     parser.add_argument("--read-user", default=None)
     args = parser.parse_args(argv)
     if args.apply and (args.dry_run or args.baseline):
@@ -787,6 +1264,7 @@ def main(argv: list[str] | None = None) -> int:
             manifest=args.manifest,
             baseline=DEFAULT_BASELINE if args.baseline is None else args.baseline,
             timeout_ms=args.timeout_ms,
+            verify_sha=args.verify_sha,
         )
         return 0
 

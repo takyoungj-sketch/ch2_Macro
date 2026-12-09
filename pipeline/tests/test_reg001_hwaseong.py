@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import psycopg2
 from oneoff.reg001_hwaseong import (
     DEFAULT_BASELINE,
     DEFAULT_MASTER,
     NEW_CODES,
     OLD_DONGS,
     ONE_TO_ONE,
+    build_update_ledger_statement,
+    connect,
     ensure_apply_guards,
     land_hash_for_row,
     parse_master,
@@ -39,7 +44,8 @@ class Reg001HwaseongTests(unittest.TestCase):
                 ensure_apply_guards(root / "MANIFEST.txt", root / "baseline.json")
             (root / "MANIFEST.txt").write_text("manifest\n", encoding="utf-8")
             (root / "baseline.json").write_text("{}\n", encoding="utf-8")
-            ensure_apply_guards(root / "MANIFEST.txt", root / "baseline.json")
+            with self.assertRaisesRegex(RuntimeError, "MANIFEST header"):
+                ensure_apply_guards(root / "MANIFEST.txt", root / "baseline.json")
 
     def test_apply_default_baseline_is_outside_product_repo(self) -> None:
         self.assertEqual(
@@ -66,6 +72,75 @@ class Reg001HwaseongTests(unittest.TestCase):
             "is_cancelled": False,
         }
         self.assertEqual(land_hash_for_row(row), hash_from_series(row))
+
+    def test_update_sql_mogrify_is_column_major_and_label_safe(self) -> None:
+        port = os.environ.get("REG001_TEST_PORT")
+        if not port:
+            self.skipTest("REG001_TEST_PORT is not set")
+        conn = psycopg2.connect(
+            host="127.0.0.1",
+            port=int(port),
+            dbname="postgres",
+            user="postgres",
+        )
+        try:
+            statement, params = build_update_ledger_statement(
+                conn,
+                "built_transactions",
+                {
+                    "sido_code",
+                    "sigungu_code",
+                    "eupmyeondong_code",
+                    "beopjungri_code",
+                    "addr1",
+                    "addr2",
+                    "addr3",
+                    "addr4",
+                    "addr5",
+                    "mapping_notes",
+                },
+            )
+            self.assertIsNotNone(statement)
+            assert statement is not None
+            rendered = conn.cursor().mogrify(
+                statement.as_string(conn), params
+            ).decode("utf-8")
+            self.assertIn("strpos", rendered)
+            self.assertNotIn("%병점%", rendered)
+            self.assertIn(
+                '"sido_code"=CASE WHEN btrim("beopjungri_code"::text) = '
+                "'4159011600' THEN '41'",
+                rendered,
+            )
+            self.assertIn(
+                '"sigungu_code"=CASE WHEN btrim("beopjungri_code"::text) = '
+                "'4159011600' THEN '41595'",
+                rendered,
+            )
+            self.assertIn(
+                '"eupmyeondong_code"=CASE WHEN btrim("beopjungri_code"::text) = '
+                "'4159011600' THEN '41595101'",
+                rendered,
+            )
+            self.assertIn(
+                '"beopjungri_code"=CASE WHEN btrim("beopjungri_code"::text) = '
+                "'4159011600' THEN '4159510100'",
+                rendered,
+            )
+            self.assertEqual(params[0:2], ["4159011600", "41"])
+            self.assertEqual(params[48:50], ["41", "41"])
+            self.assertEqual(params[50:52], ["4159011600", "41595"])
+        finally:
+            conn.close()
+
+    def test_connect_rejects_non_local_host(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"CH2_REG001_DB_HOST": "db.example.invalid"},
+            clear=False,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "non-local database host"):
+                connect("land_stats", read_only=True, timeout_ms=0)
 
 
 if __name__ == "__main__":
