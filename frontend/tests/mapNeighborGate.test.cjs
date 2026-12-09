@@ -16,7 +16,7 @@ function load(relative) {
   return loaded.exports;
 }
 
-const { neighborGateState, neighborAddDecision, canonAdminCode, mixParam } = load("../src/utils/mapNeighborGate.ts");
+const { neighborGateState, neighborAddDecision, canonAdminCode, mixParam, addMenuScopeMatches } = load("../src/utils/mapNeighborGate.ts");
 const { shouldShowNeighborStatus } = load("../../shared/region-picker/mapHubStatus.ts");
 
 const DONG = "4311312200";
@@ -63,6 +63,41 @@ test("법정동·리 레벨의 동 코드는 10자리를 유지한다", () => {
 test("혼합 파라미터는 법정동·리 레벨에만 붙는다", () => {
   assert.deepEqual(mixParam("beopjungri"), { mix: "1" });
   for (const level of ["sido", "sigungu", "eupmyeondong"]) assert.deepEqual(mixParam(level), {});
+});
+
+// confirmAddRegion 순서를 그대로 따른다: 키·레벨 비교 → (법정동·리) 확인 시점 상태로 neighborAddDecision.
+function confirmOutcome(opened, now, gate, isNeighbor) {
+  if (!addMenuScopeMatches(opened, now)) return "closed";
+  if (now.level !== "beopjungri") return "add";
+  return neighborAddDecision(gate, isNeighbor).allowed ? "add" : "rejected";
+}
+
+const WOLGOK = "4311331034";
+const GUAM = "4311231032";
+
+test("메뉴를 연 뒤 선택 키·레벨이 바뀌면 추가하지 않는다", () => {
+  const opened = { selectionKey: WOLGOK, level: "beopjungri" };
+  assert.equal(addMenuScopeMatches(opened, { selectionKey: WOLGOK, level: "beopjungri" }), true);
+  assert.equal(addMenuScopeMatches(opened, { selectionKey: GUAM, level: "beopjungri" }), false);
+  assert.equal(addMenuScopeMatches(opened, { selectionKey: WOLGOK, level: "eupmyeondong" }), false);
+  assert.equal(addMenuScopeMatches(opened, { selectionKey: `${WOLGOK},${GUAM}`, level: "beopjungri" }), false);
+  // Codex 재현: 구암리로 바뀐 뒤 이웃이 준비돼 있어도 남은 메뉴로는 추가하지 않는다
+  for (const gate of ["loading", "error", "out_of_range", "ready"]) {
+    assert.equal(confirmOutcome(opened, { selectionKey: GUAM, level: "beopjungri" }, gate, true), "closed");
+  }
+  // 읍면동 레벨도 같은 경로
+  const emd = { selectionKey: "43113310", level: "eupmyeondong" };
+  assert.equal(confirmOutcome(emd, { selectionKey: "43112310", level: "eupmyeondong" }, "ready", true), "closed");
+  assert.equal(confirmOutcome(emd, emd, "ready", true), "add");
+});
+
+test("같은 키에서 확인 시점 상태가 준비가 아니면 추가하지 않는다", () => {
+  const scope = { selectionKey: WOLGOK, level: "beopjungri" };
+  for (const gate of ["loading", "error", "out_of_range"]) {
+    assert.equal(confirmOutcome(scope, scope, gate, true), "rejected");
+  }
+  assert.equal(confirmOutcome(scope, scope, "ready", false), "rejected");
+  assert.equal(confirmOutcome(scope, scope, "ready", true), "add");
 });
 
 test("인접 후보 안내는 준비 상태·후보 있음·한도 미만에서만", () => {

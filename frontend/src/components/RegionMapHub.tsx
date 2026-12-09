@@ -31,6 +31,7 @@ import {
 } from "../utils/mapRegionScope";
 import {
   NEIGHBOR_GATE_MESSAGES,
+  addMenuScopeMatches,
   canonAdminCode,
   neighborAddDecision,
   neighborGateState,
@@ -55,6 +56,9 @@ type ContextMenuState = {
   y: number;
   code: string;
   label: string;
+  /** 메뉴를 연 시점의 선택 키·레벨 — 확인 때 지금과 다르면 추가하지 않는다. */
+  selectionKey: string;
+  level: string;
 };
 
 /** 동일 레벨 행정구역 — 경계 접촉·미세 겹침을 인접으로 인정 */
@@ -289,6 +293,8 @@ export default function RegionMapHub({
   useEffect(() => {
     // 선택 바뀌면 fit용으로 context 1회 → fit 후 viewport 로 전환
     setViewBbox(null);
+    // 이전 선택에서 연 추가 메뉴는 닫는다.
+    setContextMenu(null);
   }, [selectionKey, mapScope.level]);
 
   const configQ = useQuery({
@@ -731,6 +737,8 @@ export default function RegionMapHub({
         y: pos.y,
         code,
         label,
+        selectionKey,
+        level: mapScope.level,
       });
     },
     [
@@ -744,6 +752,7 @@ export default function RegionMapHub({
       refetchNeighbors,
       selectedCanonSet,
       selectedSet,
+      selectionKey,
     ],
   );
 
@@ -784,7 +793,19 @@ export default function RegionMapHub({
     const { code } = contextMenu;
     setContextMenu(null);
 
+    // 메뉴를 연 뒤 선택·레벨이 바뀌었으면 추가하지 않고 닫기만 한다.
+    if (!addMenuScopeMatches(contextMenu, { selectionKey, level: mapScope.level })) return;
+
     if (mapScope.level === "beopjungri") {
+      // 확인 시점의 이웃 상태로 다시 판정한다.
+      const inNeighborGraph =
+        neighborSelectableSet.has(code) ||
+        neighborSelectableSet.has(canonAdminCode(mapScope.level, code));
+      const decision = neighborAddDecision(gateState, inNeighborGraph);
+      if (!decision.allowed) {
+        setMapError(decision.message);
+        return;
+      }
       const subCount = paidSubSigunguSelectionsCount(tierSelection);
       if (subCount >= MAX_PAID_LEAF_BEOPJUNGRI_PICK) {
         setMapError(`시군구 미만 선택은 최대 ${MAX_PAID_LEAF_BEOPJUNGRI_PICK}곳까지입니다.`);
@@ -814,11 +835,14 @@ export default function RegionMapHub({
   }, [
     addPickedBeopjungri,
     contextMenu,
+    gateState,
     mapScope.level,
     mergePickedEupmyeondongCodes,
     mergePickedSigunguCodes,
     mergePickedSidoCodes,
+    neighborSelectableSet,
     regions,
+    selectionKey,
     tierSelection,
   ]);
 

@@ -37,6 +37,14 @@ export function neighborAddDecision(
   }
 }
 
+/** 추가 메뉴를 연 시점의 선택 범위. */
+export type AddMenuScope = { selectionKey: string; level: string | null | undefined };
+
+/** 메뉴를 연 뒤 선택이나 레벨이 바뀌었으면 false — 그 메뉴로는 추가하지 않는다. */
+export function addMenuScopeMatches(opened: AddMenuScope, now: AddMenuScope): boolean {
+  return opened.selectionKey === now.selectionKey && (opened.level ?? null) === (now.level ?? null);
+}
+
 /** Selection 그래프 비교용 — 읍면동 레벨은 8자리, 법정동·리 레벨은 받은 코드 그대로. */
 export function canonAdminCode(level: string | null | undefined, code: string): string {
   const c = code.trim();
