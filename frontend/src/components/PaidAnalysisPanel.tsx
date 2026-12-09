@@ -7,7 +7,12 @@ import {
   fetchRegions,
   fetchUpperStats,
 } from "../api/client";
-import { MATRIX_MODE_LABEL, type MatrixMode } from "../constants/jimokGroup";
+import {
+  MATRIX_VIEW_OPTIONS,
+  normalizeRowAxis,
+  type MatrixMode,
+  type MatrixRowAxis,
+} from "../constants/jimokGroup";
 import { REGIONS_CATALOG_QUERY_KEY } from "../constants/regionsCatalog";
 import {
   buildFreeStatsExplain,
@@ -62,6 +67,10 @@ export default function PaidAnalysisPanel() {
 
   const matrixMode: MatrixMode =
     (result?.request.matrix_mode ?? paidRequest.matrix_mode) === "group" ? "group" : "category";
+  /** 행 축: 실행된 요청이 기준. 응답 request 에 row_axis 가 없으면 용도지역. */
+  const rowAxis: MatrixRowAxis = normalizeRowAxis(
+    result ? result.request.row_axis : paidRequest.row_axis,
+  );
   const filtersChanged = result !== null
     && paidFilterSignature(result.request) !== paidFilterSignature(
       buildPaidPayload(paidRequest, [], paidRoadExcluded, paidAreaExcluded, paidDealTypeExcluded)
@@ -106,7 +115,7 @@ export default function PaidAnalysisPanel() {
     prevRegionScopeKey.current = regionScopeKey;
     if (prev === null || prev === regionScopeKey) return;
     trendRequestId.current += 1;
-    setPaidRequest({ matrix_mode: "category" });
+    setPaidRequest({ matrix_mode: "category", row_axis: undefined });
     setTrendModal(null);
     setTrendRequest(null);
     setTrendLoading(false);
@@ -246,17 +255,22 @@ export default function PaidAnalysisPanel() {
     [result]
   );
 
-  const switchMatrixMode = useCallback(
-    (mode: MatrixMode) => {
-      if (mode === matrixMode) return;
+  const switchMatrixView = useCallback(
+    (nextRowAxis: MatrixRowAxis, mode: MatrixMode) => {
+      if (mode === matrixMode && nextRowAxis === rowAxis) return;
       closeTrend();
-      setPaidRequest({ matrix_mode: mode });
+      // 기본(용도지역)은 키를 두지 않아 요청 본문이 예전과 같다.
+      setPaidRequest({
+        matrix_mode: mode,
+        row_axis: nextRowAxis === "zone_group" ? "zone_group" : undefined,
+      });
       if (codesForPaidMatrix.length > 0 && status === "success") {
         void runPaidFilteredAnalysis(codesForPaidMatrix);
       }
     },
     [
       matrixMode,
+      rowAxis,
       setPaidRequest,
       codesForPaidMatrix,
       status,
@@ -447,19 +461,20 @@ export default function PaidAnalysisPanel() {
 
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
             <span className="font-medium text-slate-700">매트릭스</span>
-            {(["category", "group"] as const).map((mode) => (
+            {MATRIX_VIEW_OPTIONS.map((opt) => (
               <button
-                key={mode}
+                key={`${opt.rowAxis}:${opt.mode}`}
                 type="button"
-                onClick={() => switchMatrixMode(mode)}
+                onClick={() => switchMatrixView(opt.rowAxis, opt.mode)}
                 disabled={isLoading}
+                aria-pressed={matrixMode === opt.mode && rowAxis === opt.rowAxis}
                 className={
-                  matrixMode === mode
+                  matrixMode === opt.mode && rowAxis === opt.rowAxis
                     ? "rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-white"
                     : "rounded border border-slate-300 bg-white px-2 py-0.5 hover:bg-slate-50 disabled:opacity-40"
                 }
               >
-                {MATRIX_MODE_LABEL[mode]}
+                {opt.label}
               </button>
             ))}
           </div>
@@ -470,6 +485,9 @@ export default function PaidAnalysisPanel() {
             byZone={result.by_zone}
             byLandCategory={result.by_land_category}
             landAxisLabel={matrixMode === "group" ? "지목군" : "지목"}
+            rowAxisLabel={rowAxis === "zone_group" ? "용도군" : "용도지역"}
+            zoneGroups={rowAxis === "zone_group" ? result.zone_groups : null}
+            zoneGroupComposition={rowAxis === "zone_group" ? result.zone_group_composition : null}
             showEmbeddedLegend={false}
             onPaidMatrixCellClick={openMatrixTrend}
             suppressEscapeClose={trendModal != null}
@@ -485,6 +503,12 @@ export default function PaidAnalysisPanel() {
         zoneType={trendModal?.zoneType ?? ""}
         landCategory={trendModal?.landCategory ?? ""}
         matrixMode={trendRequest?.matrix_mode}
+        rowAxis={normalizeRowAxis(trendRequest?.row_axis)}
+        zoneComposition={
+          (result?.matrix ?? []).find(
+            (cell) => cell.zone_type === trendModal?.zoneType && cell.land_category === trendModal?.landCategory,
+          )?.zone_composition ?? null
+        }
         rows={trendRows}
         filterRequest={trendRequest}
         aiRegionLabel={aiRegionLabel}

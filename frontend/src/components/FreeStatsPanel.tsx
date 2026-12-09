@@ -7,7 +7,12 @@ import {
   fetchRegions,
   fetchUpperStats,
 } from "../api/client";
-import { MATRIX_MODE_LABEL, type MatrixMode } from "../constants/jimokGroup";
+import {
+  MATRIX_VIEW_OPTIONS,
+  normalizeRowAxis,
+  type MatrixMode,
+  type MatrixRowAxis,
+} from "../constants/jimokGroup";
 import {
   basicStatsActionLabel,
   rollingStatsCaption,
@@ -51,6 +56,8 @@ export default function FreeStatsPanel() {
   const { tierSelection } = useAppStore();
 
   const [matrixMode, setMatrixMode] = useState<MatrixMode>("category");
+  /** 행 축: zone=용도지역(기본·마트), zone_group=용도군(원장 재집계) */
+  const [rowAxis, setRowAxis] = useState<MatrixRowAxis>("zone");
   const [trendModal, setTrendModal] = useState<{
     zoneType: string;
     landCategory: string;
@@ -87,6 +94,7 @@ export default function FreeStatsPanel() {
     prevRegionScopeKey.current = regionScopeKey;
     if (prev === null || prev === regionScopeKey) return;
     setMatrixMode("category");
+    setRowAxis("zone");
     setTrendModal(null);
     setTrendRequest(null);
     setTrendLoading(false);
@@ -125,9 +133,10 @@ export default function FreeStatsPanel() {
           paidBasicStatsKick,
           freeStatsWindowYears,
           matrixMode,
+          rowAxis,
         ]
       : useBulk
-      ? ["freeStatsBulkV2", bulkKey, paidBasicStatsKick, freeStatsWindowYears, matrixMode]
+      ? ["freeStatsBulkV2", bulkKey, paidBasicStatsKick, freeStatsWindowYears, matrixMode, rowAxis]
       : [
           "freeStatsV2",
           resolvedCodes[0] ?? "",
@@ -135,12 +144,14 @@ export default function FreeStatsPanel() {
           viewMode,
           freeStatsWindowYears,
           matrixMode,
+          rowAxis,
         ],
     queryFn: async () => {
       if (useUpper) {
         const up = await fetchUpperStats(upperSingle!.level, upperSingle!.code, {
           window_years: freeStatsWindowYears,
           matrix_mode: matrixMode,
+          row_axis: rowAxis,
         });
         return upperToFreeStatsShape(up);
       }
@@ -148,11 +159,13 @@ export default function FreeStatsPanel() {
         return fetchFreeStatsBulk(resolvedCodes, {
           window_years: freeStatsWindowYears,
           matrix_mode: matrixMode,
+          row_axis: rowAxis,
         });
       }
       return fetchFreeStats(resolvedCodes[0]!, {
         window_years: freeStatsWindowYears,
         matrix_mode: matrixMode,
+        row_axis: rowAxis,
       });
     },
     enabled,
@@ -245,6 +258,10 @@ export default function FreeStatsPanel() {
         zone_type: zoneType,
         land_category: landCategory,
         matrix_mode: statsData.matrix_mode ?? matrixMode,
+        // 용도군 칸만 행 축을 싣는다(기본 칸 요청 본문은 예전과 같음).
+        ...(normalizeRowAxis(statsData.row_axis) === "zone_group"
+          ? { row_axis: "zone_group" as const }
+          : {}),
       };
 
       setTrendModal({ zoneType, landCategory });
@@ -389,18 +406,22 @@ export default function FreeStatsPanel() {
 
       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
         <span className="font-medium text-slate-700">매트릭스</span>
-        {(["category", "group"] as const).map((mode) => (
+        {MATRIX_VIEW_OPTIONS.map((opt) => (
           <button
-            key={mode}
+            key={`${opt.rowAxis}:${opt.mode}`}
             type="button"
-            onClick={() => setMatrixMode(mode)}
+            onClick={() => {
+              setMatrixMode(opt.mode);
+              setRowAxis(opt.rowAxis);
+            }}
+            aria-pressed={matrixMode === opt.mode && rowAxis === opt.rowAxis}
             className={
-              matrixMode === mode
+              matrixMode === opt.mode && rowAxis === opt.rowAxis
                 ? "rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-white"
                 : "rounded border border-slate-300 bg-white px-2 py-0.5 hover:bg-slate-50"
             }
           >
-            {MATRIX_MODE_LABEL[mode]}
+            {opt.label}
           </button>
         ))}
       </div>
@@ -411,6 +432,11 @@ export default function FreeStatsPanel() {
         byZone={data.by_zone}
         byLandCategory={data.by_land_category}
         landAxisLabel={matrixMode === "group" ? "지목군" : "지목"}
+        rowAxisLabel={normalizeRowAxis(data.row_axis) === "zone_group" ? "용도군" : "용도지역"}
+        zoneGroups={normalizeRowAxis(data.row_axis) === "zone_group" ? data.zone_groups : null}
+        zoneGroupComposition={
+          normalizeRowAxis(data.row_axis) === "zone_group" ? data.zone_group_composition : null
+        }
         showEmbeddedLegend={false}
         onPaidMatrixCellClick={isPaidBasic ? openMatrixTrend : undefined}
         suppressEscapeClose={trendModal != null}
@@ -424,6 +450,12 @@ export default function FreeStatsPanel() {
         zoneType={trendModal?.zoneType ?? ""}
         landCategory={trendModal?.landCategory ?? ""}
         matrixMode={trendRequest?.matrix_mode}
+        rowAxis={normalizeRowAxis(trendRequest?.row_axis)}
+        zoneComposition={
+          (data.matrix ?? []).find(
+            (cell) => cell.zone_type === trendModal?.zoneType && cell.land_category === trendModal?.landCategory,
+          )?.zone_composition ?? null
+        }
         rows={trendRows}
         filterRequest={trendRequest}
         aiRegionLabel={aiRegion.label || data.beopjungri_name}

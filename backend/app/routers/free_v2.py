@@ -41,11 +41,17 @@ from app.schemas import (
     StatsResult,
     YearlyTradeStat,
 )
-from app.stats_utils import compute_stats
+from app.stats_utils import compute_stats, stats_dict_from_sql_aggregates
 from app.v2_stats_windows import (
     UI_WINDOW_YEARS,
     period_bounds_for_window,
     stats_ui_reference_date,
+)
+from app.zone_group import (
+    is_zone_group,
+    zone_group_label,
+    zone_group_sql,
+    zone_groups_payload,
 )
 
 router = APIRouter(prefix="/free/v2", tags=["무료 통계 V2"])
@@ -342,6 +348,189 @@ def _combined_bundle_v2_from_transactions(
     return total, by_zone, by_land_category, matrix_list
 
 
+_ZG_AGG = """COUNT(*)::bigint AS n,
+      AVG(px)::float8 AS mean_v,
+      STDDEV_SAMP(px)::float8 AS std_v,
+      MIN(px)::float8 AS min_v,
+      percentile_cont(0.25) WITHIN GROUP (ORDER BY px) AS p25_v,
+      percentile_cont(0.5) WITHIN GROUP (ORDER BY px) AS med_v,
+      percentile_cont(0.75) WITHIN GROUP (ORDER BY px) AS p75_v,
+      MAX(px)::float8 AS max_v"""
+
+
+def _zg_stats(item: dict) -> StatsResult:
+    return _stats_dict_to_result(
+        stats_dict_from_sql_aggregates(
+            int(item.get("n") or 0),
+            item.get("mean_v"),
+            item.get("std_v"),
+            item.get("min_v"),
+            item.get("p25_v"),
+            item.get("med_v"),
+            item.get("p75_v"),
+            item.get("max_v"),
+        )
+    )
+
+
+def zone_group_bundle_from_ledger(
+    run,
+    *,
+    region_pred: str,
+    params: dict,
+    period_start: date,
+    period_end: date,
+    matrix_mode: str = "category",
+) -> tuple[StatsResult, dict[str, StatsResult], dict[str, StatsResult], list[MatrixCell], dict]:
+    """IMP-016 용도군 행 축 기본통계 — 원장에서 한 번에 재집계한다.
+
+    마트에는 칸 요약값만 있어 군으로 합칠 수 없으므로(중앙값·사분위수) 단건·bulk·상위 지역 모두
+    이 함수로 온다. 거래 조건은 기존 원장 재집계(`_combined_bundle_v2_from_transactions`)와 같다.
+    통계는 SQL 집계(AVG·STDDEV_SAMP·percentile_cont)로 내며 `compute_stats` 와 같은 정의다.
+
+    `run(sql, params)` 는 지역 조건 바인딩 방식에 맞는 실행 함수(expanding IN 등).
+    돌려주는 마지막 값은 응답에 그대로 넣는 용도군 필드다.
+    """
+    land_expr = (
+        "COALESCE(jimok_group_code, 'other')"
+        if matrix_mode_to_col_axis(matrix_mode) == "group"
+        else "land_category_resolved"
+    )
+    sql = f"""
+        WITH base AS MATERIALIZED (
+          SELECT {zone_group_sql('zone_type_resolved')} AS zg,
+                 COALESCE(NULLIF(BTRIM(zone_type_resolved::text), ''), '미지정') AS zr,
+                 COALESCE(NULLIF(BTRIM(({land_expr})::text), ''), 'UNKNOWN') AS lc,
+                 unit_price_per_sqm::float8 AS px
+          FROM land_transactions_resolved
+          WHERE is_valid = TRUE
+            AND is_cancelled = FALSE
+            AND unit_price_per_sqm IS NOT NULL
+            AND contract_date IS NOT NULL
+            AND contract_date >= :ps
+            AND contract_date <= :pe
+            AND {region_pred}
+        )
+        SELECT
+          (SELECT COALESCE(json_agg(row_to_json(x)), '[]'::json)
+           FROM (
+             SELECT GROUPING(zg) AS g_zg, GROUPING(lc) AS g_lc, zg, lc, {_ZG_AGG}
+             FROM base
+             GROUP BY GROUPING SETS ((), (zg), (lc), (zg, lc))
+           ) x) AS stats_json,
+          (SELECT COALESCE(json_agg(row_to_json(x)), '[]'::json)
+           FROM (
+             SELECT zg, lc, zr, COUNT(*)::bigint AS n
+             FROM base
+             GROUP BY 1, 2, 3
+           ) x) AS comp_json
+    """
+    row = run(sql, {"ps": period_start, "pe": period_end, **params}).mappings().one()
+    stats_items = row["stats_json"] or []
+    comp_items = row["comp_json"] or []
+    if isinstance(stats_items, str):
+        import json
+
+        stats_items = json.loads(stats_items)
+        comp_items = json.loads(comp_items) if isinstance(comp_items, str) else comp_items
+
+    total: StatsResult | None = None
+    by_zone: dict[str, StatsResult] = {}
+    by_land_category: dict[str, StatsResult] = {}
+    matrix_list: list[MatrixCell] = []
+    for item in stats_items:
+        g_zg, g_lc = int(item.get("g_zg") or 0), int(item.get("g_lc") or 0)
+        st = _zg_stats(item)
+        if g_zg and g_lc:
+            total = st
+        elif g_lc:
+            by_zone[zone_group_label(str(item["zg"]))] = st
+        elif g_zg:
+            by_land_category[str(item["lc"])] = st
+        else:
+            matrix_list.append(
+                MatrixCell(
+                    zone_type=zone_group_label(str(item["zg"])),
+                    land_category=str(item["lc"]),
+                    stats=st,
+                )
+            )
+    if total is None or total.count <= 0:
+        raise HTTPException(
+            status_code=404,
+            detail="선택 기간·지역에 합산 가능한 거래 단가 데이터가 없습니다.",
+        )
+
+    comp_by_cell: dict[tuple[str, str], dict[str, int]] = {}
+    comp_by_row: dict[str, dict[str, int]] = {}
+    for item in comp_items:
+        zt = zone_group_label(str(item["zg"]))
+        lc = str(item["lc"])
+        zr = str(item["zr"])
+        n = int(item.get("n") or 0)
+        cell = comp_by_cell.setdefault((zt, lc), {})
+        cell[zr] = cell.get(zr, 0) + n
+        rowc = comp_by_row.setdefault(zt, {})
+        rowc[zr] = rowc.get(zr, 0) + n
+
+    by_zone = dict(sorted(by_zone.items()))
+    by_land_category = dict(sorted(by_land_category.items()))
+    matrix_list.sort(key=lambda c: (c.zone_type, c.land_category))
+    # 구성 건수를 붙인다. 지목군 라벨 교체가 칸을 새로 만들므로 교체 뒤 다시 옮긴다.
+    matrix_list = [
+        c.model_copy(
+            update={"zone_composition": dict(comp_by_cell.get((c.zone_type, c.land_category), {}))}
+        )
+        for c in matrix_list
+    ]
+    by_land_category, relabeled = _relabel_land_axis(
+        by_land_category, matrix_list, matrix_mode=matrix_mode
+    )
+    if relabeled is not matrix_list:
+        matrix_list = [
+            c.model_copy(update={"zone_composition": orig.zone_composition})
+            for c, orig in zip(relabeled, matrix_list)
+        ]
+    extras = {
+        "row_axis": "zone_group",
+        "zone_groups": zone_groups_payload(),
+        "zone_group_composition": comp_by_row,
+    }
+    return total, by_zone, by_land_category, matrix_list, extras
+
+
+def _zone_group_bundle_for_codes(
+    db: Session,
+    codes: list[str],
+    period_start: date,
+    period_end: date,
+    *,
+    matrix_mode: str,
+):
+    """법정동·리 목록(단건·bulk) → 용도군 원장 재집계."""
+    ledger = _ledger_codes(db, codes)
+    if not ledger:
+        raise HTTPException(
+            status_code=404,
+            detail="선택 기간·지역에 합산 가능한 거래 단가 데이터가 없습니다.",
+        )
+    region_pred, region_params = beopjungri_eq_or_in(
+        ledger,
+        column="beopjungri_code",
+        eq_key="region_code",
+        in_key="codes",
+        expand_flag="_expand_codes",
+    )
+    return zone_group_bundle_from_ledger(
+        lambda sql, params: execute_expanding(db, sql, params),
+        region_pred=region_pred,
+        params=region_params,
+        period_start=period_start,
+        period_end=period_end,
+        matrix_mode=matrix_mode,
+    )
+
+
 def _yearly_totals_contract_bounds(period_start: date, period_end: date) -> tuple[date, date]:
     """
     상단 연도별 총계표용 contract_date 조회 하한·상한.
@@ -561,6 +750,10 @@ def get_basic_stats_v2(
         "category",
         description="category=용도×지목(기본), group=용도×지목군",
     ),
+    row_axis: Optional[Literal["zone", "zone_group"]] = Query(
+        None,
+        description="행 축: 생략·zone=용도지역(마트), zone_group=용도군(원장 재집계)",
+    ),
 ):
     _ensure_v2_table(db)
     if as_of_month is not None and as_of_month.day != 1:
@@ -590,6 +783,32 @@ def get_basic_stats_v2(
         col_axis=col_axis,
     )
     ps, pe = period_bounds_for_window(as_of, window_years)
+
+    if is_zone_group(row_axis):
+        # 마트는 칸 요약값만 있어 군으로 합칠 수 없다 → 원장 재집계.
+        total, by_zone, by_land_category, matrix, zg_extras = _zone_group_bundle_for_codes(
+            db, [code_trim], ps, pe, matrix_mode=matrix_mode
+        )
+        by_year, by_year_calendar_reference = _by_year_pair(db, [code_trim], ps, pe)
+        return FreeStatsV2Response(
+            beopjungri_code=code_trim,
+            beopjungri_name=str(region.beopjungri_name),
+            as_of_month=as_of,
+            stats_reference_date=stats_ui_reference_date(as_of),
+            period_start=ps,
+            period_end=pe,
+            window_years=window_years,
+            total=total,
+            by_year=by_year,
+            by_year_calendar_reference=by_year_calendar_reference,
+            by_zone=by_zone,
+            by_land_category=by_land_category,
+            matrix=matrix,
+            matrix_mode=matrix_mode,
+            stats_excluded_codes=[],
+            analysis_base_key=None,
+            **zg_extras,
+        )
 
     rows = db.execute(
         text(
@@ -712,9 +931,15 @@ def get_basic_stats_v2_bulk(
     ps, pe = period_bounds_for_window(as_of, payload.window_years)
 
     title = _build_region_title(db, kept)
-    total, by_zone, by_land_category, matrix = _combined_bundle_v2_from_transactions(
-        db, kept, ps, pe, matrix_mode=payload.matrix_mode
-    )
+    zg_extras: dict = {}
+    if is_zone_group(payload.row_axis):
+        total, by_zone, by_land_category, matrix, zg_extras = _zone_group_bundle_for_codes(
+            db, kept, ps, pe, matrix_mode=payload.matrix_mode
+        )
+    else:
+        total, by_zone, by_land_category, matrix = _combined_bundle_v2_from_transactions(
+            db, kept, ps, pe, matrix_mode=payload.matrix_mode
+        )
     by_year, by_year_calendar_reference = _by_year_pair(db, kept, ps, pe)
 
     return FreeStatsV2Response(
@@ -734,6 +959,7 @@ def get_basic_stats_v2_bulk(
         matrix_mode=payload.matrix_mode,
         stats_excluded_codes=stats_excluded_codes,
         analysis_base_key=None,
+        **zg_extras,
     )
 
 

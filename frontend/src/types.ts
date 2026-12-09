@@ -16,6 +16,26 @@ export interface MatrixCell {
   zone_type: string;
   land_category: string;
   stats: StatsResult;
+  /** 용도군 행 축에서만: 칸을 이룬 용도지역(약칭)별 건수. 합 = stats.count */
+  zone_composition?: Record<string, number>;
+}
+
+/** 매트릭스 행 축: zone=용도지역(기본), zone_group=용도군(원장 재집계) */
+export type MatrixRowAxis = "zone" | "zone_group";
+
+/** 용도군 하나(순서 = 목록 순서). 정의는 서버 `zone_group.py` 한 곳. */
+export interface ZoneGroupInfo {
+  key: string;
+  label: string;
+  zones: string[];
+}
+
+/** 용도군 행 축 응답에만 붙는 필드 */
+export interface ZoneGroupResponseFields {
+  row_axis?: MatrixRowAxis;
+  zone_groups?: ZoneGroupInfo[];
+  /** 행(군 라벨)별 용도지역(약칭) 건수 */
+  zone_group_composition?: Record<string, Record<string, number>>;
 }
 
 export interface YearlyTradeStat {
@@ -34,7 +54,7 @@ export interface YearlyTradeStat {
  */
 export type RegionLevel = "sido" | "sigungu" | "eupmyeondong" | "city";
 
-export interface UpperStatsV2Response {
+export interface UpperStatsV2Response extends ZoneGroupResponseFields {
   region_level: RegionLevel;
   region_code: string;
   region_name: string;
@@ -64,7 +84,7 @@ export function normalizeFreeStatsWindowYears(v: unknown): FreeStatsWindowYears 
   return 5;
 }
 
-export interface FreeStatsV2Response {
+export interface FreeStatsV2Response extends ZoneGroupResponseFields {
   beopjungri_code: string;
   beopjungri_name: string;
   /** 기준 스냅샷 월(YYYY-MM-01) */
@@ -140,9 +160,11 @@ export interface PaidAnalysisRequest {
   rolling_stats_reference_date?: string | null;
   /** category=지목, group=지목군(원장 재집계) */
   matrix_mode?: "category" | "group";
+  /** 행 축. 생략=용도지역. zone_group=용도군(원장 재집계) */
+  row_axis?: MatrixRowAxis;
 }
 
-export interface PaidAnalysisResponse {
+export interface PaidAnalysisResponse extends ZoneGroupResponseFields {
   request: PaidAnalysisRequest;
   total: StatsResult;
   /** 필터 적용 후 연도별 요약(상단 표); 없으면 기본통계 by_year 에서 선택 연도만 필터 */
@@ -305,6 +327,8 @@ export interface MatrixCellTransactionItem {
   lot_display?: string | null;
   /** 원장 지목 — 지목군 모드 거래목록 열 */
   land_category?: string | null;
+  /** 원장 용도지역 — 용도군 모드 거래목록 열(그 모드 응답에만) */
+  zone_type?: string | null;
   partial_ownership_label?: string | null;
   deal_type?: string | null;
   area_sqm?: number | null;

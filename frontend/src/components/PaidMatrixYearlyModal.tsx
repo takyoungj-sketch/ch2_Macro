@@ -40,6 +40,7 @@ import { useAppStore } from "../store";
 import MatrixCellHistogramChart from "./MatrixCellHistogramChart";
 import LandTraitConsentModal from "./LandTraitConsentModal";
 import LandMatrixTabsGuide from "./LandMatrixTabsGuide";
+import { formatZoneComposition } from "./MatrixStatsTable";
 import MatrixCellTransactionTable from "./MatrixCellTransactionTable";
 import MatrixCellTransactionAggregate from "./MatrixCellTransactionAggregate";
 import MatrixYearlyTrendChart from "./MatrixYearlyTrendChart";
@@ -112,6 +113,10 @@ interface Props {
   landCategory: string;
   /** category=지목, group=지목군 — 헤더 표시용 */
   matrixMode?: "category" | "group";
+  /** 행 축: zone=용도지역(기본), zone_group=용도군 — 장기 탭 숨김·용도지역 열 표시 */
+  rowAxis?: "zone" | "zone_group";
+  /** 용도군 칸의 구성 용도지역 건수 (매트릭스 칸 값) */
+  zoneComposition?: Record<string, number> | null;
   rows: MatrixYearlyStat[];
   /** matrix-yearly 호출과 동일한 필터 본문 (분포·원데이터 API 재사용) */
   filterRequest: MatrixYearlyRequest | null;
@@ -179,6 +184,8 @@ export default function PaidMatrixYearlyModal({
   zoneType,
   landCategory,
   matrixMode = "category",
+  rowAxis = "zone",
+  zoneComposition = null,
   rows,
   filterRequest,
   scopeNote,
@@ -238,6 +245,11 @@ export default function PaidMatrixYearlyModal({
   useEffect(() => {
     if (!landRegressionOn && panel === "regression") setPanel("trend");
   }, [landRegressionOn, panel]);
+  const zoneGroupRows = rowAxis === "zone_group";
+  useEffect(() => {
+    // 장기 추세는 연간 마트(용도지역)만 있어 용도군 칸에서는 쓰지 않는다.
+    if (zoneGroupRows && panel === "longTerm") setPanel("trend");
+  }, [zoneGroupRows, panel]);
   useEffect(() => {
     if (ledgerOn) return;
     setTraitEnrich(false);
@@ -526,8 +538,9 @@ export default function PaidMatrixYearlyModal({
       { id: "regression", label: "회귀 분석" },
       { id: "longTerm", label: "장기 추세" },
     ];
-    return landRegressionOn ? tabs : tabs.filter((t) => t.id !== "regression");
-  }, [isRolling, landRegressionOn]);
+    const visible = zoneGroupRows ? tabs.filter((t) => t.id !== "longTerm") : tabs;
+    return landRegressionOn ? visible : visible.filter((t) => t.id !== "regression");
+  }, [isRolling, landRegressionOn, zoneGroupRows]);
 
   const ltPriceLabel = ltMetric === "median" ? "중앙값" : "평균";
   const rollPriceLabel = rollMetric === "median" ? "중앙값" : "평균";
@@ -628,7 +641,8 @@ export default function PaidMatrixYearlyModal({
       headerActions={!narrow && canDetail ? <LandMatrixTabsGuide /> : null}
       subtitle={
         <>
-          용도 <span className="font-semibold text-slate-700">{zoneType}</span> ·{" "}
+          {zoneGroupRows ? "용도군" : "용도"}{" "}
+          <span className="font-semibold text-slate-700">{zoneType}</span> ·{" "}
           {matrixMode === "group" ? "지목군" : "지목"}{" "}
           <span className="font-semibold text-slate-700">{landCategory}</span>
           {filterRequest && (
@@ -638,9 +652,20 @@ export default function PaidMatrixYearlyModal({
                 : `분석 기준: ${analysisPeriod} · ${filterRequest.exclude_outlier ? `IQR ${filterRequest.outlier_iqr_multiplier}` : "IQR 미적용"}`}
             </span>
           )}
-          {matrixMode === "group" ? (
+          {matrixMode === "group" && !zoneGroupRows ? (
             <span className="block text-xs mt-1 text-slate-400">
               용도 × 지목군 모드 — 구성 지목 거래를 원장에서 재집계합니다.
+            </span>
+          ) : null}
+          {zoneGroupRows ? (
+            <span className="block text-xs mt-1 text-slate-400" data-testid="zone-group-modal-note">
+              용도군 모드 — 구성 용도지역
+              {matrixMode === "group" ? "·지목" : ""} 거래를 원장에서 재집계합니다.
+              {formatZoneComposition(zoneComposition) ? (
+                <span className="block text-slate-600">
+                  구성: {formatZoneComposition(zoneComposition)}
+                </span>
+              ) : null}
             </span>
           ) : null}
           {scopeNote ? (
@@ -1295,6 +1320,7 @@ export default function PaidMatrixYearlyModal({
                       items={txData.items}
                       truncated={txData.total > txData.items.length}
                       showLandCategory={matrixMode === "group"}
+                      showZoneType={zoneGroupRows}
                       showTraitEnrich={traitEnrichOn && Boolean(txData.trait_enrich_applied)}
                       externalSelectFilters={txExternalFilters}
                       externalFilterToken={txExternalFilterToken}

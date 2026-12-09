@@ -57,6 +57,7 @@ export type LandTxSortKey =
   | "eupmyeondong"
   | "ri"
   | "lot"
+  | "zone_type"
   | "land_category"
   | "area"
   | "price"
@@ -83,6 +84,8 @@ export function landTxSortValue(r: MatrixCellTransactionItem, key: LandTxSortKey
       return admin.ri ?? "";
     case "lot":
       return r.lot_display?.trim() ?? "";
+    case "zone_type":
+      return r.zone_type?.trim() ?? "";
     case "land_category":
       return r.land_category?.trim() ?? "";
     case "area":
