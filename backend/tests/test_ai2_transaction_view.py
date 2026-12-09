@@ -75,16 +75,45 @@ def _messages(view_text):
                           rows=_rows(), total_rows=3, question="질문", images=[], transaction_view=view_text)
 
 
-def test_absent_view_keeps_messages_byte_identical_and_block_is_only_appended():
+OLD_SCOPE = ". 포함되지 않음: 거래목록 집계·배분·유사물건."
+NEW_SCOPE = ". 포함되지 않음: 거래목록 집계·배분."
+
+
+def _only_scope_and_block_differ(view_text):
+    """fix1 기준: 블록 있음 = 기준에서 문장 한 곳(·유사물건 제거) + 블록 추가, 그 밖 0."""
+    base = _messages(None)
+    after = _messages(view_text)
+    assert after[0]["content"] == SYSTEM_PROMPT == base[0]["content"]
+    before_text = base[1]["content"][0]["text"]
+    assert before_text.count(OLD_SCOPE) == 1
+    expected = before_text.replace(OLD_SCOPE, NEW_SCOPE, 1) + "\n\n" + view_text
+    assert after[1]["content"][0]["text"] == expected
+    assert after[1]["content"][1:] == base[1]["content"][1:]
+
+
+def test_absent_view_keeps_messages_byte_identical():
     base = _messages(None)
     assert json.dumps(_messages(None), ensure_ascii=False) == json.dumps(base, ensure_ascii=False)
     assert build_transaction_view_text(None, id_to_row_no={}, rows=[]) is None
-    text = _text(_done_view())
-    after = _messages(text)
-    assert after[0]["content"] == SYSTEM_PROMPT == base[0]["content"]
-    evidence = after[1]["content"][0]["text"]
-    assert evidence == base[1]["content"][0]["text"] + "\n\n" + text
-    assert after[1]["content"][1:] == base[1]["content"][1:]
+    assert OLD_SCOPE in base[1]["content"][0]["text"]
+
+
+def test_done_block_changes_only_scope_sentence_and_appends_block():
+    _only_scope_and_block_differ(_text(_done_view()))
+
+
+def test_not_calculated_block_also_drops_similarity_from_scope_sentence():
+    text = _text(_done_view(similarity=None))
+    assert '"유사물건":{"상태":"미계산"}' in text
+    _only_scope_and_block_differ(text)
+
+
+def test_invalid_line_keeps_scope_sentence():
+    text = build_transaction_view_text(INVALID, id_to_row_no={}, rows=_rows())
+    base = _messages(None)[1]["content"][0]["text"]
+    after = _messages(text)[1]["content"][0]["text"]
+    assert after == base + "\n\n" + text
+    assert OLD_SCOPE in after and NEW_SCOPE not in after
 
 
 def test_done_block_maps_ids_to_row_numbers_and_keeps_scores_distances_and_road_state():

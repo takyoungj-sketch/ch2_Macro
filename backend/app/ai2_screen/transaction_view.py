@@ -112,6 +112,7 @@ class TransactionView(_View):
 
 
 INVALID = object()
+INVALID_TEXT = "거래목록 화면 상태: 형식이 올바르지 않아 받지 않음."
 
 
 def parse_transaction_view(raw: bytes | str | None) -> TransactionView | object | None:
@@ -184,7 +185,7 @@ def build_transaction_view_text(
     if view is None:
         return None
     if view is INVALID or not isinstance(view, TransactionView):
-        return "거래목록 화면 상태: 형식이 올바르지 않아 받지 않음."
+        return INVALID_TEXT
 
     def row_no(identifier: int | None) -> int | None:
         return None if identifier is None else id_to_row_no.get(identifier)
