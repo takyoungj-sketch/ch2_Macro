@@ -219,7 +219,7 @@ def _rank_ranges(ranks: list[int]) -> str:
 
 
 def _score_runs(scores: list[int | None]) -> str:
-    """연달아 같은 점수는 85×3처럼 묶는다. 점수가 없으면 '점수 없음'."""
+    """연달아 같은 점수는 85×3처럼 묶는다. 점수가 없으면 '없음'(괄호 '(점수 …)' 안에 들어간다)."""
     runs: list[str] = []
     index = 0
     while index < len(scores):
@@ -227,7 +227,7 @@ def _score_runs(scores: list[int | None]) -> str:
         while end + 1 < len(scores) and scores[end + 1] == scores[index]:
             end += 1
         count = end - index + 1
-        token = "점수 없음" if scores[index] is None else str(scores[index])
+        token = "없음" if scores[index] is None else str(scores[index])
         runs.append(token if count == 1 else f"{token}×{count}")
         index = end + 1
     return "·".join(runs)
