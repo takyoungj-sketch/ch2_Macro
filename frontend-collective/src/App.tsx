@@ -103,6 +103,12 @@ type AnalysisScope = {
 const RESIDENTIAL_REGION_KEY = "ch2.collective.residential.region";
 const EMPTY_BUILDINGS: BuildingStatsRow[] = [];
 
+/** COL2-004 fix1: 집합2 지도 이동용 주소. 빈 문자열과 서버의 주소 없음 표시 "—" 는 주소가 아니다. */
+function combinedMapAddress(value: string | null | undefined): string | null {
+  const text = (value ?? "").trim();
+  return text && text !== "—" ? text : null;
+}
+
 async function combinedRegionOptions(residential: Promise<RegionOption[]>, commercial: Promise<RegionOption[]>) {
   const [buildings, shops] = await Promise.all([residential, commercial]);
   const options = new Map<string, RegionOption>();
@@ -945,7 +951,26 @@ export default function App({ combinedPreview = false }: { combinedPreview?: boo
               }}
               commercial={mapUsesCommercial}
               selectedBuildings={
-                selected && scope
+                selected && scope && combinedPreview
+                  ? (() => {
+                      // COL2-004 fix1: 집합2는 주소가 없으면(빈 값·"—") 지오코드·이동·안내 없이 둔다.
+                      const jibunAddress =
+                        combinedMapAddress(selected.jibun_address) ?? combinedMapAddress(selected.address);
+                      const roadAddress = combinedMapAddress(selected.road_address);
+                      return jibunAddress || roadAddress
+                        ? [
+                            {
+                              buildingKey: selected.building_key,
+                              label: buildingDisplayName(selected),
+                              jibunAddress,
+                              roadAddress,
+                              addr1: scope.addr1,
+                              addr2: scope.addr2,
+                            },
+                          ]
+                        : [];
+                    })()
+                  : selected && scope
                   ? [
                       {
                         buildingKey: selected.building_key,

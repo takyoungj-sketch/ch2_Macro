@@ -92,29 +92,25 @@ export async function fetchMapBoundaries(opts: {
   return data;
 }
 
-// COL2-004: 주거 화면은 같은 인자를 App·지도·분석단위 훅이 각각 요청한다. 한 번만 보내고
-// 결과를 함께 쓴다. 보관 시간은 호출처 react-query staleTime(30초)과 같고, 실패는 남기지 않는다.
+// COL2-004: 주거 화면은 같은 인자를 App·지도·분석단위 훅이 각각 요청한다. 같은 URL 요청이
+// 진행 중일 때만 Promise 를 함께 쓰고, 끝나면(성공·실패 모두) 바로 지운다(fix1: 성공 뒤 보관 없음 —
+// 반복 호출은 서버 캐시가 맡는다. 응답을 더 들고 있으면 서버 캐시 만료 뒤에도 옛 코드가 남는다).
 // 비주거(commercial) 요청은 그대로 둔다.
-const RESOLVE_REUSE_MS = 30_000;
-const resolveShared = new Map<string, { until: number; request: Promise<CollectiveMapResolveCodesResponse> }>();
+const resolveInFlight = new Map<string, Promise<CollectiveMapResolveCodesResponse>>();
 
 function shareResolveRequest(
   key: string,
   send: () => Promise<CollectiveMapResolveCodesResponse>,
 ): Promise<CollectiveMapResolveCodesResponse> {
-  const now = Date.now();
-  for (const [k, v] of resolveShared) {
-    if (v.until <= now) resolveShared.delete(k);
-  }
-  const hit = resolveShared.get(key);
-  if (hit) return hit.request;
-  const entry = { until: Number.POSITIVE_INFINITY, request: send() };
-  resolveShared.set(key, entry);
-  entry.request.then(
-    () => { entry.until = Date.now() + RESOLVE_REUSE_MS; },
-    () => { resolveShared.delete(key); },
-  );
-  return entry.request;
+  const pending = resolveInFlight.get(key);
+  if (pending) return pending;
+  const request = send();
+  resolveInFlight.set(key, request);
+  const release = () => {
+    if (resolveInFlight.get(key) === request) resolveInFlight.delete(key);
+  };
+  request.then(release, release);
+  return request;
 }
 
 export async function fetchCollectiveMapResolveCodes(opts: {
