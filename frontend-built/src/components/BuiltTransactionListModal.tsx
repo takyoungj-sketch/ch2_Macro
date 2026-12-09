@@ -174,6 +174,8 @@ export default function BuiltTransactionListModal({
       total,
       loaded: items.length,
       truncated,
+      currentIds: new Set(items.map((row) => row.id)),
+      listIdentity,
       selectedRowId,
       reviewedRowIds,
       reviewedOnly,
@@ -181,7 +183,7 @@ export default function BuiltTransactionListModal({
       similarity: similarityState,
       current: { subject: current.subject, filters: current.filters, weights: current.weights ?? {} },
     }));
-  }, [onAi2ViewChange, open, txQ.data, total, items, truncated, selectedRowId, reviewedRowIds, reviewedOnly,
+  }, [onAi2ViewChange, open, txQ.data, total, items, listIdentity, truncated, selectedRowId, reviewedRowIds, reviewedOnly,
     similarityMinScore, similarityState]);
 
   useEffect(() => () => onAi2ViewChange?.(null), [onAi2ViewChange]);

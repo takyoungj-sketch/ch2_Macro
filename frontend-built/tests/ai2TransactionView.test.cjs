@@ -48,7 +48,8 @@ function done() {
 function view(state, extra = {}) {
   const current = buildSimilarityRequest(state.draft, [], state.filters, state.weights);
   return buildAi2TransactionView({
-    total: 90, loaded: 90, truncated: false, selectedRowId: 987654301, reviewedRowIds: new Set([987654302]),
+    total: 90, loaded: 90, truncated: false, currentIds: new Set(rows.map((row) => row.id)),
+    listIdentity: state.listIdentity, selectedRowId: 987654301, reviewedRowIds: new Set([987654302]),
     reviewedOnly: false, minScore: null, similarity: state,
     current: { subject: current.subject, filters: current.filters, weights: current.weights ?? {} }, ...extra,
   });
@@ -110,4 +111,38 @@ test("modal publishes null when closed and the AI2 button sends the view", () =>
   const app = fs.readFileSync(path.resolve(__dirname, "../src/App.tsx"), "utf8");
   assert.match(app, /onAi2ViewChange=\{setAi2TransactionView\}/);
   assert.match(app, /transactionView=\{ai2TransactionView\}/);
+});
+
+// AI2-009 fix2: 목록이 바뀐 렌더(리듀서 반영 전·후)에서 이전 점수·대상 입력·이전 목록 선택/검토가 실리지 않는다.
+test("list change publishes stale(list) and drops previous selection and review at every render step", () => {
+  const newList = { currentIds: new Set([111, 112]), listIdentity: "list-b" };
+  const before = done();
+  assert.equal(view(before).similarity.status, "done");
+  const steps = [
+    ["first render, reducer not yet updated", before],
+    ["after listChanged", similarityReducer(before, { type: "listChanged", identity: "list-b" })],
+  ];
+  for (const [name, state] of steps) {
+    const sent = view(state, newList);
+    assert.deepEqual(sent.similarity, { status: "stale", stale_reasons: ["list"] }, name);
+    assert.equal(sent.selected_id, null, name);
+    assert.deepEqual(sent.reviewed_ids, [], name);
+    assert.equal(sent.selected_outside_list, true, name);
+    assert.equal(sent.reviewed_outside_list_count, 1, name);
+    const text = JSON.stringify(sent);
+    for (const old of ["987654301", "987654302", "\"land_area\":110", "\"similarity\":91"]) {
+      assert.equal(text.includes(old), false, `${name}: ${old}`);
+    }
+  }
+  // 처음 열 때(이전 결과 없음) identity만 다르면 미계산.
+  assert.deepEqual(view(initialSimilarityState(""), newList).similarity, { status: "not_calculated", stale_reasons: [] });
+  // 같은 목록이면 선택·검토 그대로, 바깥 건수 0.
+  const same = view(before);
+  assert.equal(same.selected_id, 987654301);
+  assert.deepEqual([same.selected_outside_list, same.reviewed_outside_list_count], [false, 0]);
+});
+
+test("modal passes current ids and list identity to the view builder", () => {
+  const modal = fs.readFileSync(path.resolve(__dirname, "../src/components/BuiltTransactionListModal.tsx"), "utf8");
+  assert.match(modal, /currentIds: new Set\(items\.map\(\(row\) => row\.id\)\),\s*listIdentity,/);
 });

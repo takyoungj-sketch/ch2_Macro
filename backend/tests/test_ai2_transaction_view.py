@@ -10,6 +10,7 @@ from app.ai2_screen.prompt import SYSTEM_PROMPT, build_messages
 from app.ai2_screen.rows import sanitize_row
 from app.ai2_screen.transaction_view import (
     INVALID,
+    INVALID_TEXT,
     MAX_IDS,
     build_transaction_view_text,
     parse_transaction_view,
@@ -45,7 +46,7 @@ def _done_view(**overrides):
         "reviewed_only": False, "min_score": None,
         "similarity": {
             "status": "done", "stale_reasons": [],
-            "subject": {"land_area": 120.5, "gross_area": 0, "assessed_land_price": None, "age": 12,
+            "subject": {"land_area": 120.5, "gross_area": 300, "assessed_land_price": None, "age": 0,
                         "zone_type": "일반상업", "road_width_label": "12m미만", "building_use": "제2종근린생활",
                         "structure_group": "RC", "road_name_input": True},
             "variables_used": ["land_area", "zone", "road_name"],
@@ -129,7 +130,8 @@ def test_done_block_maps_ids_to_row_numbers_and_keeps_scores_distances_and_road_
     assert "검토 1건" in block["범위_불완전"]
     sim = block["유사물건"]
     assert sim["상태"] == "완료"
-    assert sim["대상_입력"]["gross_area(㎡)"] == 0 and sim["대상_입력"]["assessed_land_price(원/㎡)"] == "미입력"
+    assert sim["대상_입력"]["age(년)"] == 0 and sim["대상_입력"]["assessed_land_price(원/㎡)"] == "미입력"
+    assert sim["대상_입력"]["gross_area(㎡)"] == 300 and "형식_오류" not in sim["대상_입력"]
     assert sim["대상_입력"]["road_name"] == "입력 있음(값 미전달)"
     assert sim["조건"]["gross_ratio"] == "적용 안 함(대상 값 미입력)"
     assert sim["대응된_거래_수"] == 3 and sim["대응_안_된_거래_수"] == 1
@@ -311,3 +313,138 @@ def test_general_member_cannot_send_transaction_view(monkeypatch):
     monkeypatch.setattr(ai2_router, "call", lambda **_: calls.append(True))
     assert _ask(TestClient(_route_app()), _done_view()).status_code == 403
     assert calls == []
+
+
+# ---- AI2-009 fix2 ----
+FAKE_ADDR = "가상시 가상구 합성로 987-65 합성빌딩"
+FAKE_NUM = "876543210987"
+
+
+def _capture_route(monkeypatch):
+    import app.ai2_screen.router as ai2_router
+    from app.ai2_screen.provider import ProviderResult
+    from app.ai2_screen.usage import UsageRecord
+    from app.built.db import get_built_db
+    from app.config import settings
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("FEATURE_AI2_SCREEN", "admin")
+    monkeypatch.setattr(settings, "openai_api_key", "test-key")
+    monkeypatch.setattr(ai2_router, "fetch_built_rows_with_ids", lambda db, **_: (_rows(), 3, {}, _id_map()))
+    seen, logged = [], []
+    monkeypatch.setattr(ai2_router, "call", lambda **kwargs: seen.append(kwargs["messages"]) or ProviderResult(
+        usage=UsageRecord(), elapsed_ms=1, text="답"))
+    monkeypatch.setattr(ai2_router.log, "monthly_spend", lambda: 0.0)
+    monkeypatch.setattr(ai2_router.log, "record", lambda **kwargs: logged.append(kwargs))
+    monkeypatch.setattr(settings, "qa_audit_token", "test-ai2-token")
+    app = _route_app()
+    app.dependency_overrides[get_built_db] = lambda: None
+    return TestClient(app), seen, logged
+
+
+_BASE_FORM = {"question": "질문", "context_json": json.dumps({"app": "built", "panel": "RegressionCard",
+                                                             "facts": {"primary": {"n": 3}}}),
+              "query_scope_json": "{}"}
+_HEADERS = {"X-Qa-Audit-Token": "test-ai2-token"}
+
+
+@pytest.mark.parametrize("shape", ["form_field", "part_without_filename", "two_file_parts", "form_field_json"])
+def test_non_file_or_repeated_view_part_is_one_fixed_line_and_never_echoed(monkeypatch, caplog, shape):
+    client, seen, logged = _capture_route(monkeypatch)
+    raw = json.dumps({"address": FAKE_ADDR}, ensure_ascii=False)
+    data, files = dict(_BASE_FORM), None
+    if shape == "form_field":
+        data["transaction_view"] = FAKE_ADDR
+    elif shape == "form_field_json":
+        data["transaction_view"] = json.dumps(_done_view(), ensure_ascii=False) + FAKE_ADDR
+    elif shape == "part_without_filename":
+        files = {"transaction_view": (None, raw.encode(), "application/json")}
+    else:
+        files = [("transaction_view", ("a.json", raw.encode(), "application/json")),
+                 ("transaction_view", ("b.json", json.dumps(_done_view()).encode(), "application/json"))]
+    with caplog.at_level("DEBUG"):
+        response = client.post("/api/lab/ai2/ask", data=data, files=files, headers=_HEADERS)
+    assert response.status_code == 200, response.status_code
+    sent = json.dumps(seen[0], ensure_ascii=False)
+    assert INVALID_TEXT in sent and "유사물건 점수" not in sent
+    captured = [response.text, sent, json.dumps(logged, ensure_ascii=False, default=str), caplog.text]
+    assert all(FAKE_ADDR not in part and "987-65" not in part for part in captured)
+
+
+def test_normal_file_part_still_builds_block(monkeypatch):
+    client, seen, _ = _capture_route(monkeypatch)
+    response = _ask(client, _done_view(), headers=_HEADERS)
+    assert response.status_code == 200
+    assert "유사물건 점수" in json.dumps(seen[0], ensure_ascii=False)
+
+
+def test_other_parts_keep_existing_422(monkeypatch):
+    client, seen, _ = _capture_route(monkeypatch)
+    response = client.post("/api/lab/ai2/ask", data={"question": "질문"}, headers=_HEADERS)
+    assert response.status_code == 422 and not seen
+
+
+def _raw_view_text(view):
+    """json.dumps가 NaN·Infinity 토큰을 내므로 브라우저 밖 합성 요청과 같은 바이트를 만든다."""
+    return build_transaction_view_text(parse_transaction_view(json.dumps(view, ensure_ascii=False)),
+                                       id_to_row_no=_id_map(), rows=_rows())
+
+
+@pytest.mark.parametrize("field", ["land_area", "gross_area", "assessed_land_price", "age"])
+@pytest.mark.parametrize("bad", [FAKE_NUM, int(FAKE_NUM), True, float("nan"), float("inf"), -float("inf"), -5,
+                                 "12.5", [1], {"v": 1}], ids=["numeric_string", "out_of_range", "bool", "nan", "inf",
+                                                              "neg_inf", "negative", "string", "list", "object"])
+def test_subject_number_outside_engine_rules_is_dropped_with_fact_line(field, bad):
+    view = _done_view()
+    view["similarity"]["subject"][field] = bad
+    text = _raw_view_text(view)
+    subject = json.loads(text.split("거래목록 화면 상태: ", 1)[1].split("\n", 1)[0])["유사물건"]["대상_입력"]
+    assert subject["형식_오류"] == "대상 입력 일부 형식 오류로 미전달"
+    assert not any(key.startswith(field + "(") for key in subject)
+    assert FAKE_NUM not in text and "NaN" not in text and "Infinity" not in text
+    assert subject["zone_type"] == "일반상업"
+
+
+def test_subject_numbers_within_engine_rules_pass_unchanged():
+    view = _done_view()
+    view["similarity"]["subject"].update({"land_area": 1_000_000, "gross_area": 0.5, "assessed_land_price": 1_000_000_000,
+                                          "age": 150})
+    subject = json.loads(_raw_view_text(view).split("거래목록 화면 상태: ", 1)[1].split("\n", 1)[0])["유사물건"]["대상_입력"]
+    assert subject["land_area(㎡)"] == 1_000_000 and subject["gross_area(㎡)"] == 0.5
+    assert subject["assessed_land_price(원/㎡)"] == 1_000_000_000 and subject["age(년)"] == 150
+    assert "형식_오류" not in subject
+
+
+@pytest.mark.parametrize("patch", [
+    lambda v: v["similarity"]["items"][0].update(coverage="0.5"),
+    lambda v: v["similarity"]["items"][0].update(coverage=1.5),
+    lambda v: v["similarity"]["items"][0].update(coverage=True),
+    lambda v: v["similarity"]["items"][0].update(coverage=float("nan")),
+    lambda v: v["similarity"]["items"][0].update(similarity="91"),
+    lambda v: v["similarity"]["items"][0].update(similarity=101),
+    lambda v: v["similarity"]["items"][0].update(similarity=True),
+    lambda v: v["similarity"]["items"][0]["distances"].update(land_area=FAKE_NUM),
+    lambda v: v["similarity"]["items"][0]["distances"].update(land_area=float("inf")),
+    lambda v: v["similarity"]["items"][0]["distances"].update(land_area=2),
+    lambda v: v["similarity"]["weights_applied"].update(land_area=FAKE_NUM),
+    lambda v: v["similarity"]["counts"].update(normal="3"),
+    lambda v: v.update(list_total=FAKE_NUM),
+    lambda v: v.update(reviewed_outside_list_count=True),
+], ids=["cov_str", "cov_range", "cov_bool", "cov_nan", "sim_str", "sim_range", "sim_bool", "dist_str", "dist_inf",
+        "dist_range", "weight_str", "count_str", "list_total_str", "outside_bool"])
+def test_score_and_count_numbers_are_strict_json_numbers(patch):
+    view = _done_view()
+    patch(view)
+    text = _raw_view_text(view)
+    assert text == INVALID_TEXT
+    assert FAKE_NUM not in text
+
+
+def test_selection_and_review_outside_current_list_are_counts_only():
+    view = _done_view(selected_id=None, reviewed_ids=[LEDGER_IDS[1]], selected_outside_list=True,
+                      reviewed_outside_list_count=2)
+    block = json.loads(_text(view).split("거래목록 화면 상태: ", 1)[1].split("\n", 1)[0])
+    assert block["selected_row_no"] == "없음"
+    assert block["reviewed_by_user_row_nos"] == [2]
+    assert block["현재_목록에_없는_선택_검토"] == "선택 1건, 검토 2건(현재 거래목록에 없어 행 번호 미전달)"
+    assert "현재_목록에_없는_선택_검토" not in _text(_done_view())

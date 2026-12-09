@@ -10,9 +10,10 @@ import json
 import math
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, TypeAdapter, ValidationError
 
 from app.built.similarity.constants import ROAD_GRADES, STRUCTURE_CODES, USE_GROUPS
+from app.built.similarity.schemas import SimilaritySubject
 
 MAX_IDS = 5_000
 MAX_BYTES = 4 * 1024 * 1024
@@ -44,7 +45,14 @@ _STATUS_LABELS = {
 _STALE_LABELS = {"subject": "대상 입력 변경", "weights": "비중 변경", "filters": "조건 변경", "list": "거래목록 변경"}
 _FILTER_REASON = {"user_off": "사용자가 끔", "not_input": "대상 값 미입력"}
 
-Finite = Annotated[float, Field(allow_inf_nan=False)]
+# 점수표 수치: JSON 숫자만(문자열·불리언·NaN·Infinity 거부), 엔진 척도 0~1.
+Unit = Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]
+# 대상 수치: 유사도 엔진 입력 검사(SimilaritySubject 필드 정의)를 그대로 쓴다. 값을 복사하지 않는다.
+SUBJECT_NUMBER_FIELDS = ("land_area", "gross_area", "assessed_land_price", "age")
+_SUBJECT_NUMBER_CHECK = {
+    name: TypeAdapter(SimilaritySubject.model_fields[name].annotation) for name in SUBJECT_NUMBER_FIELDS
+}
+SUBJECT_NUMBER_INVALID_TEXT = "대상 입력 일부 형식 오류로 미전달"
 Label = Annotated[str, Field(max_length=60)]
 
 
@@ -53,10 +61,11 @@ class _View(BaseModel):
 
 
 class SubjectView(_View):
-    land_area: Finite | None = None
-    gross_area: Finite | None = None
-    assessed_land_price: Finite | None = None
-    age: Finite | None = None
+    # 받은 그대로 두고 _subject_number()가 엔진 규칙으로 검사한다(형식 오류 칸은 블록에서 뺀다).
+    land_area: Any = None
+    gross_area: Any = None
+    assessed_land_price: Any = None
+    age: Any = None
     zone_type: Label | None = None
     road_width_label: Label | None = None
     building_use: Label | None = None
@@ -81,9 +90,9 @@ class ItemView(_View):
     id: StrictInt
     group: Literal["normal", "low_coverage", "excluded"]
     similarity: StrictInt | None = Field(default=None, ge=0, le=100)
-    coverage: Finite = Field(ge=0, le=1)
+    coverage: Unit
     reasons: Annotated[list[Annotated[str, Field(max_length=200)]], Field(max_length=20)] = []
-    distances: Annotated[dict[str, Finite], Field(max_length=20)] = {}
+    distances: Annotated[dict[str, Unit], Field(max_length=20)] = {}
 
 
 class SimilarityView(_View):
@@ -91,7 +100,7 @@ class SimilarityView(_View):
     stale_reasons: Annotated[list[Literal["subject", "weights", "filters", "list"]], Field(max_length=4)] = []
     subject: SubjectView | None = None
     variables_used: Annotated[list[Label], Field(max_length=20)] = []
-    weights_applied: Annotated[dict[str, Finite], Field(max_length=20)] = {}
+    weights_applied: Annotated[dict[str, Unit], Field(max_length=20)] = {}
     weights_ignored: Annotated[list[Label], Field(max_length=20)] = []
     weights_customized: StrictBool = False
     filters_applied: Annotated[dict[str, FilterView], Field(max_length=10)] = {}
@@ -106,6 +115,8 @@ class TransactionView(_View):
     list_truncated: StrictBool
     selected_id: StrictInt | None = None
     reviewed_ids: Annotated[list[StrictInt], Field(max_length=MAX_IDS)] = []
+    selected_outside_list: StrictBool = False
+    reviewed_outside_list_count: StrictInt = Field(default=0, ge=0, le=MAX_IDS)
     reviewed_only: StrictBool = False
     min_score: StrictInt | None = Field(default=None, ge=0, le=100)
     similarity: SimilarityView | None = None
@@ -115,8 +126,10 @@ INVALID = object()
 INVALID_TEXT = "거래목록 화면 상태: 형식이 올바르지 않아 받지 않음."
 
 
-def parse_transaction_view(raw: bytes | str | None) -> TransactionView | object | None:
+def parse_transaction_view(raw: bytes | str | object | None) -> TransactionView | object | None:
     """없으면 None, 형식이 틀리면 INVALID. 예외 문장에 받은 값을 싣지 않는다."""
+    if raw is INVALID:
+        return INVALID
     if raw is None or raw in (b"", ""):
         return None
     if len(raw) > MAX_BYTES:
@@ -138,6 +151,17 @@ def _round(value: float) -> float:
     return round(float(value), 4)
 
 
+_INVALID_NUMBER = object()
+
+
+def _subject_number(name: str, value: Any) -> Any:
+    """엔진과 같은 규칙으로 통과한 값, 미입력이면 None, 아니면 _INVALID_NUMBER."""
+    try:
+        return _SUBJECT_NUMBER_CHECK[name].validate_python(value)
+    except ValidationError:
+        return _INVALID_NUMBER
+
+
 def _subject(subject: SubjectView | None, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     if subject is None:
         return None
@@ -152,17 +176,23 @@ def _subject(subject: SubjectView | None, rows: list[dict[str, Any]]) -> dict[st
         return value if value in allowed else "목록 밖 값(미전달)"
 
     numbers = {
-        "land_area(㎡)": subject.land_area,
-        "gross_area(㎡)": subject.gross_area,
-        "assessed_land_price(원/㎡)": subject.assessed_land_price,
-        "age(년)": subject.age,
+        "land_area(㎡)": _subject_number("land_area", subject.land_area),
+        "gross_area(㎡)": _subject_number("gross_area", subject.gross_area),
+        "assessed_land_price(원/㎡)": _subject_number("assessed_land_price", subject.assessed_land_price),
+        "age(년)": _subject_number("age", subject.age),
     }
-    out: dict[str, Any] = {key: "미입력" if value is None else _num(value) for key, value in numbers.items()}
+    out: dict[str, Any] = {
+        key: "미입력" if value is None else _num(value)
+        for key, value in numbers.items()
+        if value is not _INVALID_NUMBER
+    }
     out["zone_type"] = label(subject.zone_type, zones)
     out["road_width"] = label(subject.road_width_label, ROAD_GRADES)
     out["building_use"] = label(subject.building_use, uses)
     out["structure_group"] = label(subject.structure_group, STRUCTURE_CODES)
     out["road_name"] = "입력 있음(값 미전달)" if subject.road_name_input else "미입력"
+    if any(value is _INVALID_NUMBER for value in numbers.values()):
+        out["형식_오류"] = SUBJECT_NUMBER_INVALID_TEXT
     return out
 
 
@@ -217,6 +247,13 @@ def build_transaction_view_text(
         "reviewed_by_user_count": len(reviewed),
         "reviewed_only_view": view.reviewed_only,
     }
+    outside = []
+    if view.selected_outside_list:
+        outside.append("선택 1건")
+    if view.reviewed_outside_list_count:
+        outside.append(f"검토 {view.reviewed_outside_list_count}건")
+    if outside:
+        block["현재_목록에_없는_선택_검토"] = ", ".join(outside) + "(현재 거래목록에 없어 행 번호 미전달)"
     unmatched_parts = []
     if view.selected_id is not None and selected_row is None:
         unmatched_parts.append("선택 1건")

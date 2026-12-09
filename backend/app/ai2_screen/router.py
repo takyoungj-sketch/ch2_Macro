@@ -9,6 +9,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.admin_auth import require_admin_access
 from app.ai.structured_context import signatures_match, structured_bundle
@@ -61,14 +62,11 @@ async def ask(
     context_json: Annotated[str, Form()],
     query_scope_json: Annotated[str, Form()] = "{}",
     images: Annotated[list[UploadFile], File()] = [],
-    transaction_view: Annotated[UploadFile | None, File()] = None,
     db: Session = Depends(get_built_db),
 ) -> Ai2AskResponse:
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
     envelope = _parse_context(context_json, query_scope_json)
-    view = parse_transaction_view(
-        None if transaction_view is None else await transaction_view.read(TRANSACTION_VIEW_MAX_BYTES + 1)
-    )
+    view = parse_transaction_view(await _read_transaction_view(request))
     envelope.transaction_view = view if isinstance(view, TransactionView) else None
     envelope.transaction_view_invalid = view is TRANSACTION_VIEW_INVALID
     context = envelope.context
@@ -190,6 +188,20 @@ async def ask(
         ),
         row_lookup=answer_row_lookup,
     )
+
+
+async def _read_transaction_view(request: Request) -> bytes | object | None:
+    """`transaction_view` 파트는 FastAPI 타입 검증에 맡기지 않는다(422 응답에 원문이 되풀이되므로).
+
+    JSON 파일 파트 한 개만 받는다. 텍스트 파트·파일명 없는 파트·여러 개면 형식 오류(INVALID)로,
+    받은 값은 응답·로그에 싣지 않는다. 폼은 FastAPI가 이미 읽어 둔 것을 다시 쓴다.
+    """
+    parts = (await request.form()).getlist("transaction_view")
+    if not parts:
+        return None
+    if len(parts) != 1 or not isinstance(parts[0], StarletteUploadFile):
+        return TRANSACTION_VIEW_INVALID
+    return await parts[0].read(TRANSACTION_VIEW_MAX_BYTES + 1)
 
 
 def _parse_context(context_json: str, query_scope_json: str) -> Ai2ContextEnvelope:
