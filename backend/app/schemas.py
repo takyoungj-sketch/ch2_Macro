@@ -4,10 +4,71 @@ from __future__ import annotations
 
 import math
 from datetime import date, datetime
-from typing import Annotated, Any, Literal, Optional
+from typing import Annotated, Any, ClassVar, Literal, Optional
 
-from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from app.regression_contracts import RegressionAnalysisContext
+
+
+# ---------------------------------------------------------------------------
+# IMP-016 용도군 행 축 — 기본값(용도지역)일 때 응답·캐시 키를 기준과 같게 둔다
+# ---------------------------------------------------------------------------
+RowAxis = Literal["zone", "zone_group"]
+
+
+class _OmitNoneFields(BaseModel):
+    """`omit_if_none` 에 적은 필드가 None 이면 직렬화에서 키를 뺀다.
+
+    용도군 모드에서만 채우는 새 필드가 기본 응답·요청 되돌림·캐시 키에 `null` 로
+    끼어들지 않게 한다(기존 응답 바이트 동일 유지).
+    """
+
+    omit_if_none: ClassVar[tuple[str, ...]] = ()
+
+    @model_serializer(mode="wrap")
+    def _omit_none_fields(self, handler):
+        data = handler(self)
+        if isinstance(data, dict):
+            for key in self.omit_if_none:
+                if key in data and data[key] is None:
+                    del data[key]
+        return data
+
+
+def _row_axis_or_none(v: object) -> Optional[str]:
+    """'zone'·빈 값은 None(기본)으로, 'zone_group' 만 남긴다."""
+    if v is None:
+        return None
+    t = str(v).strip().lower()
+    if t in ("", "zone"):
+        return None
+    if t == "zone_group":
+        return "zone_group"
+    raise ValueError("row_axis 는 zone 또는 zone_group 이어야 합니다.")
+
+
+RowAxisField = Annotated[
+    Optional[RowAxis],
+    Field(
+        None,
+        description="매트릭스 행 축: 생략·zone=용도지역(기본), zone_group=용도군(원장 재집계)",
+    ),
+]
+
+
+class ZoneGroupInfo(BaseModel):
+    """용도군 하나: 순서는 목록 순서."""
+
+    key: str
+    label: str
+    zones: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -82,10 +143,29 @@ class YearlyTradeStat(BaseModel):
     population_year_end: Optional[int] = None  # 연도별 연말 인구 합(region_codes 산하·population_stats; 상위통계 시 구·시 확장 합산)
 
 
-class MatrixCell(BaseModel):
+class MatrixCell(_OmitNoneFields):
     zone_type: str
     land_category: str
     stats: StatsResult
+    # 용도군 모드에서만: 칸을 이룬 용도지역(약칭)별 건수. 합 = stats.count.
+    zone_composition: Optional[dict[str, int]] = None
+
+    omit_if_none: ClassVar[tuple[str, ...]] = ("zone_composition",)
+
+
+class _ZoneGroupResponseFields(_OmitNoneFields):
+    """용도군 모드 응답에만 싣는 필드(기본 모드 응답에는 키가 없다)."""
+
+    row_axis: Optional[RowAxis] = None
+    zone_groups: Optional[list[ZoneGroupInfo]] = None
+    # 행(군 라벨)별 용도지역(약칭) 건수. 행 합 = 그 군 칸 건수 합.
+    zone_group_composition: Optional[dict[str, dict[str, int]]] = None
+
+    omit_if_none: ClassVar[tuple[str, ...]] = (
+        "row_axis",
+        "zone_groups",
+        "zone_group_composition",
+    )
 
 
 class FreeStatsResponse(BaseModel):
@@ -133,6 +213,12 @@ class FreeStatsV2BulkRequest(BaseModel):
         "category",
         description="category=용도×지목(기본), group=용도×지목군",
     )
+    row_axis: RowAxisField = None
+
+    @field_validator("row_axis", mode="before")
+    @classmethod
+    def _coerce_row_axis(cls, v):
+        return _row_axis_or_none(v)
 
     @field_validator("window_years", mode="before")
     @classmethod
@@ -161,7 +247,7 @@ class FreeStatsV2BulkRequest(BaseModel):
         return self
 
 
-class FreeStatsV2Response(BaseModel):
+class FreeStatsV2Response(_ZoneGroupResponseFields):
     """V2 기본 통계 응답: 기준월·날짜 구간·롤링 연수가 명시된다."""
 
     beopjungri_code: str
@@ -211,7 +297,7 @@ class FreeStatsV2Response(BaseModel):
 RegionLevel = Literal["sido", "sigungu", "eupmyeondong", "city"]
 
 
-class UpperStatsV2Response(BaseModel):
+class UpperStatsV2Response(_ZoneGroupResponseFields):
     """
     상위 행정구역(시도·시군구·읍면동) 사전집계 단건 응답.
 
@@ -329,7 +415,7 @@ class PaidAreaSqmBounds(BaseModel):
         return self
 
 
-class PaidFilters(PaidAreaSqmBounds):
+class PaidFilters(PaidAreaSqmBounds, _OmitNoneFields):
     """유료 분석 공통 필터 (동적 쿼리 WHERE 조건과 동일)."""
 
     year_from: Optional[int] = Field(None, description="연도 시작(포함), years 미사용 시")
@@ -379,7 +465,7 @@ class PaidFilters(PaidAreaSqmBounds):
     model_config = {"extra": "forbid"}
 
 
-class PaidAnalysisRequest(PaidAreaSqmBounds):
+class PaidAnalysisRequest(PaidAreaSqmBounds, _OmitNoneFields):
     """
     유료 전용 분석 요청.
 
@@ -422,12 +508,20 @@ class PaidAnalysisRequest(PaidAreaSqmBounds):
         "category",
         description="매트릭스 열축: category=지목, group=지목군(원장 jimok_group 재집계)",
     )
+    row_axis: RowAxisField = None
+
+    omit_if_none: ClassVar[tuple[str, ...]] = ("row_axis",)
+
+    @field_validator("row_axis", mode="before")
+    @classmethod
+    def _coerce_row_axis(cls, v):
+        return _row_axis_or_none(v)
 
     # 다른 PaidFilters · RegionSelectionUnit 와 동일 정책: 프론트 필드명 오타가 조용히 무시되지 않게 422 반환.
     model_config = {"extra": "forbid"}
 
 
-class PaidAnalysisResponse(BaseModel):
+class PaidAnalysisResponse(_ZoneGroupResponseFields):
     request: PaidAnalysisRequest
     total: StatsResult
     """요청 연도별 건수·총액·면적 요약 (필터 조건과 동일, 상단 표용)."""
@@ -489,6 +583,14 @@ class MatrixYearlyRequest(PaidFilters):
         "category",
         description="category=지목 셀, group=지목군 셀(원장 jimok_group 재집계)",
     )
+    row_axis: RowAxisField = None
+
+    omit_if_none: ClassVar[tuple[str, ...]] = ("row_axis",)
+
+    @field_validator("row_axis", mode="before")
+    @classmethod
+    def _coerce_row_axis(cls, v):
+        return _row_axis_or_none(v)
 
 
 class MatrixYearlyResponse(BaseModel):
@@ -624,7 +726,7 @@ class MatrixCellHistogramResponse(BaseModel):
     bins: list[HistogramBin] = []
 
 
-class MatrixCellTransactionItem(BaseModel):
+class MatrixCellTransactionItem(_OmitNoneFields):
     id: int
     contract_year: int
     contract_month: int
@@ -652,6 +754,10 @@ class MatrixCellTransactionItem(BaseModel):
     trait_unverified: Optional[bool] = None
     # 일치·표기 정규화일 때만. 목록 칸의 공개 번지를 바꾸지 않고 호버에만 쓴다.
     recovered_lot: Optional[str] = None
+    # 용도군 모드에서만: 원장 용도지역(zone_type_resolved). 기본 모드 응답에는 키가 없다.
+    zone_type: Optional[str] = None
+
+    omit_if_none: ClassVar[tuple[str, ...]] = ("zone_type",)
 
 
 class MatrixCellTransactionsRequest(MatrixYearlyRequest):

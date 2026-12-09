@@ -49,15 +49,30 @@ const LAND_CATEGORY_COL: ColDef = {
   filterType: "select",
 };
 
+/** 용도군 모드: 원장 용도지역 열 (지목군 모드의 원래 지목 열과 같은 방식) */
+const ZONE_TYPE_COL: ColDef = {
+  key: "zone_type",
+  label: "용도지역",
+  filterType: "select",
+};
+
 const TRAIT_COLS: ColDef[] = [
   { key: "official_price", label: "공시지가", align: "right", filterType: "sort-only" },
 ];
 
-function buildCols(showLandCategory: boolean, showTraitEnrich: boolean): ColDef[] {
+function buildCols(
+  showLandCategory: boolean,
+  showTraitEnrich: boolean,
+  showZoneType = false,
+): ColDef[] {
   const next = [...BASE_COLS];
   if (showLandCategory) {
     const idx = next.findIndex((c) => c.key === "lot");
     next.splice(idx + 1, 0, LAND_CATEGORY_COL);
+  }
+  if (showZoneType) {
+    const idx = next.findIndex((c) => c.key === "lot");
+    next.splice(idx + 1, 0, ZONE_TYPE_COL);
   }
   if (showTraitEnrich) next.push(...TRAIT_COLS);
   return next;
@@ -77,6 +92,8 @@ function getSelectDisplayValue(r: MatrixCellTransactionItem, key: LandTxSortKey)
       return admin.ri?.trim() || "—";
     case "land_category":
       return r.land_category?.trim() || "—";
+    case "zone_type":
+      return r.zone_type?.trim() || "—";
     case "road":
       return r.road_condition?.trim() || "—";
     case "partial":
@@ -256,6 +273,7 @@ export default function MatrixCellTransactionTable({
   items,
   truncated,
   showLandCategory = false,
+  showZoneType = false,
   showTraitEnrich = false,
   externalSelectFilters,
   externalFilterToken = 0,
@@ -264,6 +282,8 @@ export default function MatrixCellTransactionTable({
   truncated?: boolean;
   /** 지목군 모드에서 원장 지목 열 표시 */
   showLandCategory?: boolean;
+  /** 용도군 모드에서 원장 용도지역 열 표시 */
+  showZoneType?: boolean;
   /** 토지특성 대장 보강 열 */
   showTraitEnrich?: boolean;
   /** 집계 탭 드릴다운 — 컬럼 포함 필터 */
@@ -272,8 +292,8 @@ export default function MatrixCellTransactionTable({
   externalFilterToken?: number;
 }) {
   const cols = useMemo(
-    () => buildCols(showLandCategory, showTraitEnrich),
-    [showLandCategory, showTraitEnrich],
+    () => buildCols(showLandCategory, showTraitEnrich, showZoneType),
+    [showLandCategory, showTraitEnrich, showZoneType],
   );
   const selectCols = useMemo(
     () => cols.filter((c) => c.filterType === "select"),
@@ -303,7 +323,7 @@ export default function MatrixCellTransactionTable({
     setTextFilters({});
     setPage(1);
     setOpenFilterCol(null);
-  }, [showLandCategory, showTraitEnrich]);
+  }, [showLandCategory, showTraitEnrich, showZoneType]);
 
   useEffect(() => {
     if (!externalFilterToken) return;
@@ -732,6 +752,14 @@ export default function MatrixCellTransactionTable({
                         {formatLandTxCell(r.lot_display)}
                       </span>
                     </td>
+                    {showZoneType && (
+                      <td
+                        className="border border-slate-200 px-2 py-1 max-w-[72px] truncate whitespace-nowrap"
+                        title={r.zone_type?.trim() || undefined}
+                      >
+                        {formatLandTxCell(r.zone_type)}
+                      </td>
+                    )}
                     {showLandCategory && (
                       <td
                         className="border border-slate-200 px-2 py-1 max-w-[72px] truncate whitespace-nowrap"

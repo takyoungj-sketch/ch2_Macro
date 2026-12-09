@@ -15,7 +15,7 @@ import io
 import json
 import logging
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
@@ -365,6 +365,7 @@ def _matrix_cell_merged_where(body: MatrixYearlyRequest, db: Session) -> tuple[s
         body.land_category.strip(),
         matrix_mode=getattr(body, "matrix_mode", None) or "category",
         basic_stats_cell=body.basic_stats_cell,
+        row_axis=getattr(body, "row_axis", None),
     )
     merged_params = dict(params)
     merged_params.update(mtx_par)
@@ -379,18 +380,28 @@ def _matrix_dimension_sql(
     *,
     matrix_mode: str = "category",
     basic_stats_cell: bool = False,
+    row_axis: str | None = None,
 ) -> tuple[str, dict]:
-    """매트릭스 헤더 표시용 키(미지정/기타)와 DB 행 연결."""
+    """매트릭스 헤더 표시용 키(미지정/기타)와 DB 행 연결.
+
+    용도군 행(`row_axis=zone_group`)이면 칸 조건은 "그 군의 용도지역 목록에 포함"이다.
+    기타군은 다른 군 어디에도 없는 값(빈 값·NULL 포함)이다.
+    """
     from app.jimok_group import matrix_mode_to_col_axis, normalize_group_key
+    from app.zone_group import is_zone_group, normalize_zone_group_key, zone_group_sql
 
     param: dict = {}
     zs: list[str] = []
 
     zd = (zone_display or "").strip()
-    zone_sql, param["mtx_zone"] = _matrix_label_match(
-        f"{alias}.zone_type_resolved", zd, "mtx_zone", "미지정", basic_stats_cell
-    )
-    zs.append(zone_sql)
+    if is_zone_group(row_axis):
+        param["mtx_zone"] = normalize_zone_group_key(zd)
+        zs.append(f"{zone_group_sql(f'{alias}.zone_type_resolved')} = :mtx_zone")
+    else:
+        zone_sql, param["mtx_zone"] = _matrix_label_match(
+            f"{alias}.zone_type_resolved", zd, "mtx_zone", "미지정", basic_stats_cell
+        )
+        zs.append(zone_sql)
 
     ld = (land_display or "").strip()
     if matrix_mode_to_col_axis(matrix_mode) == "group":
@@ -874,8 +885,15 @@ def _analyze_core_materialized_rows(
     )
 
     from app.jimok_group import display_land_key
+    from app.zone_group import (
+        composition_label,
+        is_zone_group,
+        zone_group_key,
+        zone_group_label,
+    )
 
     matrix_mode = getattr(req, "matrix_mode", None) or "category"
+    grouped_rows = is_zone_group(getattr(req, "row_axis", None))
     query = _select_full_query(" AND ".join(parts), matrix_mode=matrix_mode)
     rows = _paid_execute(db, query, dict(params)).fetchall()
 
@@ -885,6 +903,8 @@ def _analyze_core_materialized_rows(
     all_prices: list[float] = []
     by_region: dict[str, list[float]] = defaultdict(list)
     matrix_prices: dict[tuple[str, str], list[float]] = defaultdict(list)
+    # 용도군 모드: 칸 행과 같은 순서로 원래 용도지역을 둔다(이상치 제외 뒤 구성 건수).
+    matrix_zones: dict[tuple[str, str], list[str]] = defaultdict(list)
     year_bucket: dict[int, list[tuple[float, float, float]]] = defaultdict(list)
 
     for r in rows:
@@ -896,9 +916,13 @@ def _analyze_core_materialized_rows(
         zraw = "" if r.zone_type is None else str(r.zone_type).strip()
         lraw = "" if r.land_category is None else str(r.land_category).strip()
         zt = zraw if zraw else "미지정"
+        if grouped_rows:
+            zt = zone_group_label(zone_group_key(zraw))
         lc_raw = lraw if lraw else "기타"
         lc = display_land_key(lc_raw, matrix_mode=matrix_mode) or "기타"
         matrix_prices[(zt, lc)].append(p)
+        if grouped_rows:
+            matrix_zones[(zt, lc)].append(composition_label(zraw))
         try:
             cy = int(r.contract_year)
         except (TypeError, ValueError):
@@ -927,6 +951,22 @@ def _analyze_core_materialized_rows(
         )
         for (z, c), ps in matrix_prices.items()
     ]
+    zone_extras: dict = {}
+    if grouped_rows:
+        comp_by_cell: dict[tuple[str, str], dict[str, int]] = {}
+        for key, ps in matrix_prices.items():
+            zones_here = matrix_zones[key]
+            if req.exclude_outlier:
+                keep = outlier_keep_mask(ps, iqr_multiplier=k)
+                zones_here = [zr for zr, ok in zip(zones_here, keep) if ok]
+            comp_by_cell[key] = dict(Counter(zones_here))
+        matrix = [
+            cell.model_copy(
+                update={"zone_composition": comp_by_cell[(cell.zone_type, cell.land_category)]}
+            )
+            for cell in matrix
+        ]
+        zone_extras = _zone_group_response_extras(comp_by_cell)
 
     return PaidAnalysisResponse(
         request=req,
@@ -941,7 +981,24 @@ def _analyze_core_materialized_rows(
         by_road_condition={},
         matrix=matrix,
         response_ms=0,
+        **zone_extras,
     )
+
+
+def _zone_group_response_extras(
+    comp_by_cell: dict[tuple[str, str], dict[str, int]],
+) -> dict:
+    """용도군 모드 응답 공통 필드: 군 목록 + 행(군 라벨)별 용도지역 건수."""
+    from app.zone_group import zone_groups_payload
+
+    rows: dict[str, Counter] = defaultdict(Counter)
+    for (zt, _lc), comp in comp_by_cell.items():
+        rows[zt].update(comp)
+    return {
+        "row_axis": "zone_group",
+        "zone_groups": zone_groups_payload(),
+        "zone_group_composition": {zt: dict(c) for zt, c in rows.items()},
+    }
 
 
 def _analyze_core_sql_aggregate(
@@ -975,12 +1032,36 @@ def _analyze_core_sql_aggregate(
     )
     from app.jimok_group import display_land_key
     from app.region_canonical import canonical_select_expr
+    from app.zone_group import is_zone_group, zone_group_label, zone_group_sql
 
     where_sql = " AND ".join(parts)
     apx = _AGG_ON_PX
     matrix_mode = getattr(req, "matrix_mode", None) or "category"
     land_expr = _matrix_land_select_expr(matrix_mode=matrix_mode)
     code_expr = canonical_select_expr("lt")
+    grouped_rows = is_zone_group(getattr(req, "row_axis", None))
+    # 용도군 모드: 행 = 군 키, 원래 용도지역은 구성 건수용으로 따로 둔다.
+    zone_select = (
+        f"{zone_group_sql('lt.zone_type_resolved')} AS zone_type,\n"
+        "            lt.zone_type_resolved AS zone_raw"
+        if grouped_rows
+        else "lt.zone_type_resolved  AS zone_type"
+    )
+    composition_sql = (
+        """,
+          (SELECT COALESCE(json_agg(row_to_json(x)), '[]'::json)
+           FROM (
+             SELECT
+               zone_type AS zt,
+               COALESCE(NULLIF(BTRIM(land_category::text), ''), '기타') AS lc,
+               COALESCE(NULLIF(BTRIM(zone_raw::text), ''), '미지정') AS zr,
+               COUNT(*)::bigint AS n
+             FROM base
+             GROUP BY 1, 2, 3
+           ) x) AS composition_json"""
+        if grouped_rows
+        else ""
+    )
 
     wm_mb = max(32, min(512, int(settings.paid_analyze_work_mem_mb)))
     db.execute(text(f"SET LOCAL work_mem = '{wm_mb}MB'"))
@@ -990,7 +1071,7 @@ def _analyze_core_sql_aggregate(
         WITH base AS MATERIALIZED (
           SELECT
             ({code_expr}) AS bc,
-            lt.zone_type_resolved  AS zone_type,
+            {zone_select},
             {land_expr} AS land_category,
             lt.unit_price_per_sqm::float8 AS px
           FROM land_transactions_resolved lt
@@ -1023,7 +1104,7 @@ def _analyze_core_sql_aggregate(
              FROM land_transactions_resolved lt
              WHERE {where_sql}
              GROUP BY lt.contract_year
-           ) x) AS by_year_json
+           ) x) AS by_year_json{composition_sql}
         """
     )
 
@@ -1047,6 +1128,8 @@ def _analyze_core_sql_aggregate(
         if not isinstance(item, dict):
             continue
         zt = (item.get("zt") or "미지정").strip() or "미지정"
+        if grouped_rows:
+            zt = zone_group_label(zt)
         lc_raw = (item.get("lc") or "기타").strip() or "기타"
         lc = display_land_key(lc_raw, matrix_mode=matrix_mode) or "기타"
         matrix.append(
@@ -1056,6 +1139,30 @@ def _analyze_core_sql_aggregate(
                 stats=_stats_result_from_agg_row(item),
             )
         )
+
+    zone_extras: dict = {}
+    if grouped_rows:
+        comp_by_cell: dict[tuple[str, str], dict[str, int]] = defaultdict(dict)
+        for item in _json_list_maybe(bundle["composition_json"]):
+            if not isinstance(item, dict):
+                continue
+            zt = zone_group_label((item.get("zt") or "").strip())
+            lc_raw = (item.get("lc") or "기타").strip() or "기타"
+            lc = display_land_key(lc_raw, matrix_mode=matrix_mode) or "기타"
+            zr = (item.get("zr") or "미지정").strip() or "미지정"
+            cell = comp_by_cell[(zt, lc)]
+            cell[zr] = cell.get(zr, 0) + int(item.get("n") or 0)
+        matrix = [
+            cell.model_copy(
+                update={
+                    "zone_composition": dict(
+                        comp_by_cell.get((cell.zone_type, cell.land_category), {})
+                    )
+                }
+            )
+            for cell in matrix
+        ]
+        zone_extras = _zone_group_response_extras(dict(comp_by_cell))
 
     by_year_items = _json_list_maybe(bundle["by_year_json"])
     ycols = _ordered_analysis_years(req)
@@ -1076,6 +1183,7 @@ def _analyze_core_sql_aggregate(
         by_road_condition={},
         matrix=matrix,
         response_ms=0,
+        **zone_extras,
     )
 
 
@@ -1233,6 +1341,9 @@ def analyze(
         response_ms=elapsed_ms,
         as_of_month=as_of,
         stats_reference_date=ref,
+        row_axis=payload.row_axis,
+        zone_groups=payload.zone_groups,
+        zone_group_composition=payload.zone_group_composition,
     )
 
     dumped = cached_req.model_dump()
@@ -1868,7 +1979,16 @@ def _fetch_matrix_cell_filtered_transactions(
     merged_where, merged_params = _matrix_cell_merged_where(body, db)
     from app.land_trait_link import item_fields
     from app.region_canonical import canonical_select_expr, region_codes_join_on_canonical
+    from app.zone_group import is_zone_group
 
+    # 용도군 모드: 거래 목록에 원래 용도지역 열을 둔다(기본 모드 행에는 키 없음).
+    with_zone = is_zone_group(getattr(body, "row_axis", None))
+    zone_sql = (
+        ",\n               NULLIF(TRIM(BOTH FROM COALESCE(lt.zone_type_resolved::text, '')), '')"
+        " AS zone_type"
+        if with_zone
+        else ""
+    )
     code_expr = canonical_select_expr("lt")
     join_sql = region_codes_join_on_canonical("lt", "rc", active_only=False)
     trait_sql = ""
@@ -1901,6 +2021,7 @@ def _fetch_matrix_cell_filtered_transactions(
                lt.total_price_10k::float8 AS total_price_10k,
                lt.unit_price_per_sqm::float8 AS unit_price_per_sqm,
                TRIM(BOTH FROM COALESCE(lt.road_condition::text, '')) AS road_condition
+               {zone_sql}
                {trait_sql}
         FROM land_transactions_resolved lt
         {join_sql}
@@ -1947,6 +2068,8 @@ def _fetch_matrix_cell_filtered_transactions(
                 "road_condition": rd or None,
             }
         )
+        if with_zone:
+            candidates[-1]["zone_type"] = (m.get("zone_type") or "").strip() or "미지정"
         if trait_enrich:
             candidates[-1].update(
                 item_fields(
@@ -2000,11 +2123,14 @@ def _matrix_cell_transactions_csv_bytes(
     *,
     include_land_category: bool = False,
     include_trait: bool = False,
+    include_zone_type: bool = False,
 ) -> bytes:
     buf = io.StringIO()
     buf.write("\ufeff")
     writer = csv.writer(buf, lineterminator="\n")
     header = ["계약일", "시군구", "읍면동", "동리명", "지번"]
+    if include_zone_type:
+        header.append("용도지역")
     if include_land_category:
         header.append("지목")
     header.extend(["면적(㎡)", "금액(만원)", "단가(만원/㎡)", "도로", "지분", "유형"])
@@ -2021,6 +2147,8 @@ def _matrix_cell_transactions_csv_bytes(
             c.get("beopjungri_name") or "",
             c.get("lot_display") or "",
         ]
+        if include_zone_type:
+            row.append(c.get("zone_type") or "")
         if include_land_category:
             row.append(c.get("land_category") or "")
         row.extend(
@@ -2092,6 +2220,7 @@ def matrix_cell_transactions(
             total_price_10k=c["total_price_10k"],
             unit_price_per_sqm=c["unit_price_per_sqm"],
             road_condition=c["road_condition"],
+            zone_type=c.get("zone_type"),
             **{key: c[key] for key in TRAIT_ITEM_KEYS if key in c},
         )
         for c in page
@@ -2140,12 +2269,16 @@ def matrix_cell_transactions_export(
             ),
         )
     from app.jimok_group import matrix_mode_to_col_axis
+    from app.zone_group import is_zone_group
 
     include_jimok = matrix_mode_to_col_axis(
         getattr(body, "matrix_mode", None) or "category"
     ) == "group"
     payload = _matrix_cell_transactions_csv_bytes(
-        filtered, include_land_category=include_jimok, include_trait=applied
+        filtered,
+        include_land_category=include_jimok,
+        include_trait=applied,
+        include_zone_type=is_zone_group(getattr(body, "row_axis", None)),
     )
     filename = _matrix_cell_export_filename(body)
     return Response(

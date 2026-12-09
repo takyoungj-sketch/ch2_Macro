@@ -180,6 +180,7 @@ const defaultPaidRequest: PaidAnalysisRequest = {
   outlier_iqr_multiplier: 3,
   base_cache_key: null,
   matrix_mode: "category",
+  // row_axis: 기본(용도지역)은 키를 두지 않는다. 용도군일 때만 "zone_group".
 };
 
 function tierOnlyBeopjungri(codes: readonly string[]): TierCodes {
@@ -802,7 +803,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       const defaults = defaultPaidFilterState(s.freeStatsWindowYears);
       return {
         ...defaults,
-        paidRequest: { ...defaults.paidRequest, matrix_mode: s.paidRequest.matrix_mode },
+        paidRequest: {
+          ...defaults.paidRequest,
+          matrix_mode: s.paidRequest.matrix_mode,
+          ...(s.paidRequest.row_axis === "zone_group" ? { row_axis: "zone_group" as const } : {}),
+        },
       };
     }),
 }));

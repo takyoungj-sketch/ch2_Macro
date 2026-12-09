@@ -5,7 +5,7 @@ import {
   matrixTheadPrimaryClass,
 } from "../constants/displayUi";
 import { buildMatrixLegendExplain, buildMatrixTableExplain } from "../constants/landStatsExplain";
-import type { AnalysisExplain, MatrixCell, StatsResult } from "../types";
+import type { AnalysisExplain, MatrixCell, StatsResult, ZoneGroupInfo } from "../types";
 import { StatsGlossaryHelp } from "@ch2/stats-glossary";
 import {
   meanBandClass,
@@ -179,6 +179,27 @@ interface Props {
   suppressEscapeClose?: boolean;
   /** 모바일 기본통계: PC와 같은 셀 구성, 별도 도구 모음 없이 본문만 표시. */
   basicOnly?: boolean;
+  /** 행 축 표시명 (용도지역 | 용도군) */
+  rowAxisLabel?: string;
+  /** 용도군 행 축: 서버가 준 군 순서·라벨·포함 용도지역 */
+  zoneGroups?: ZoneGroupInfo[] | null;
+  /** 용도군 행 축: 행(군 라벨)별 용도지역 건수 */
+  zoneGroupComposition?: Record<string, Record<string, number>> | null;
+}
+
+/** 구성 건수 표시 "농림 63 · 보관 282" — 군 정의 순서, 없는 값은 뒤에 이름순. */
+export function formatZoneComposition(
+  comp: Record<string, number> | null | undefined,
+  order: readonly string[] = [],
+): string {
+  if (!comp) return "";
+  const keys = Object.keys(comp).filter((k) => (comp[k] ?? 0) > 0);
+  const rank = (k: string) => {
+    const i = order.indexOf(k);
+    return i < 0 ? order.length : i;
+  };
+  keys.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b, "ko-KR"));
+  return keys.map((k) => `${k} ${fmtCount(comp[k])}`).join(" · ");
 }
 
 function cellHl(reliable?: boolean): string {
@@ -251,6 +272,11 @@ interface GridProps {
   meanBands: Map<string, MeanCountBand>;
   onPaidMatrixCellClick?: Props["onPaidMatrixCellClick"];
   scrollClassName?: string;
+  rowAxisLabel: string;
+  /** 용도군 행 축일 때만: 행 머리 아래 구성 표시 */
+  rowComposition?: Map<string, string>;
+  /** 용도군 행 축일 때만: 칸 호버 구성 표시 */
+  cellComposition?: Map<string, string>;
 }
 
 function MatrixStatsTableGrid({
@@ -266,8 +292,16 @@ function MatrixStatsTableGrid({
   meanBands,
   onPaidMatrixCellClick,
   scrollClassName = "max-h-[min(72vh,56rem)] overflow-auto border border-slate-200 rounded-lg overscroll-contain",
+  rowAxisLabel,
+  rowComposition,
+  cellComposition,
 }: GridProps) {
   const thMain = matrixTheadPrimaryClass(MATRIX_TABLE_TONE);
+  /** 용도군 행 축: 칸 호버에 그 칸의 구성 건수를 덧붙인다(기본 모드는 그대로). */
+  const withComp = (base: string, zone: string, category: string): string => {
+    const comp = cellComposition?.get(`${zone}|||${category}`);
+    return comp ? `${base} · 구성: ${comp}` : base;
+  };
 
   return (
     <div className={scrollClassName}>
@@ -294,7 +328,7 @@ function MatrixStatsTableGrid({
               )}
             >
               <span className="block leading-tight">
-                용도지역
+                {rowAxisLabel}
                 <br />
                 \{landAxisLabel}
               </span>
@@ -345,11 +379,24 @@ function MatrixStatsTableGrid({
                       "sticky left-0 z-10 bg-sky-100 px-1 py-1 align-middle text-center text-sm font-semibold text-sky-950",
                       cellZoneCol()
                     )}
-                    title={`${zone} ${fmtCount(zoneCount)}건 · 평균 ${fmtMeanMan(zoneMean)}`}
+                    title={[
+                      `${zone} ${fmtCount(zoneCount)}건 · 평균 ${fmtMeanMan(zoneMean)}`,
+                      rowComposition?.get(zone) ? `구성: ${rowComposition.get(zone)}` : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
                   >
                     <div className="line-clamp-2 break-all text-center">{zone}</div>
                     <div className="mt-0.5 matrix-head-count">{fmtCount(zoneCount)}건</div>
                     <div className="matrix-head-mean">{fmtMeanMan(zoneMean)}</div>
+                    {rowComposition?.get(zone) ? (
+                      <div
+                        className="mt-0.5 text-[10px] font-normal leading-snug text-slate-600 break-keep"
+                        data-testid="zone-group-composition"
+                      >
+                        {rowComposition.get(zone)}
+                      </div>
+                    ) : null}
                   </th>
                   {landCategories.map((category, ci) => {
                     const stats = lookup.get(`${zone}|||${category}`);
@@ -375,11 +422,13 @@ function MatrixStatsTableGrid({
                             insight.role &&
                               "cursor-pointer hover:bg-sky-50/50 outline-none focus-visible:ring-1 ring-sky-400"
                           )}
-                          title={
+                          title={withComp(
                             deal
                               ? `거래수: ${fmtCount(stats!.count)}${insight.role ? " · 클릭: 연도별 추이" : ""}`
-                              : "거래수"
-                          }
+                              : "거래수",
+                            zone,
+                            category,
+                          )}
                         >
                           {deal ? fmtCount(stats!.count) : "-"}
                         </td>
@@ -393,9 +442,11 @@ function MatrixStatsTableGrid({
                             insight.role &&
                               "cursor-pointer hover:bg-sky-50/50 outline-none focus-visible:ring-1 ring-sky-400"
                           )}
-                          title={
-                            deal ? `최소: ${fmtD1(stats!.min)} · 클릭: 연도별 추이` : "최소"
-                          }
+                          title={withComp(
+                            deal ? `최소: ${fmtD1(stats!.min)} · 클릭: 연도별 추이` : "최소",
+                            zone,
+                            category,
+                          )}
                         >
                           {deal ? fmtD1(stats!.min) : "-"}
                         </td>
@@ -430,7 +481,7 @@ function MatrixStatsTableGrid({
                             insight.role &&
                               "cursor-pointer hover:bg-sky-50/50 outline-none focus-visible:ring-1 ring-sky-400"
                           )}
-                          title={
+                          title={withComp(
                             deal
                               ? [
                                   `평균: ${fmtD1(stats!.mean)}`,
@@ -439,8 +490,10 @@ function MatrixStatsTableGrid({
                                 ]
                                   .filter(Boolean)
                                   .join(" · ")
-                              : "평균"
-                          }
+                              : "평균",
+                            zone,
+                            category,
+                          )}
                         >
                           {deal ? fmtD1(stats!.mean) : "-"}
                         </td>
@@ -454,9 +507,11 @@ function MatrixStatsTableGrid({
                             insight.role &&
                               "cursor-pointer hover:bg-sky-50/50 outline-none focus-visible:ring-1 ring-sky-400"
                           )}
-                          title={
-                            deal ? `25%: ${fmtD1(stats!.p25)} · 클릭: 연도별 추이` : "25%"
-                          }
+                          title={withComp(
+                            deal ? `25%: ${fmtD1(stats!.p25)} · 클릭: 연도별 추이` : "25%",
+                            zone,
+                            category,
+                          )}
                         >
                           {deal ? fmtD1(stats!.p25) : "-"}
                         </td>
@@ -487,9 +542,11 @@ function MatrixStatsTableGrid({
                           insight.role &&
                             "cursor-pointer hover:bg-sky-50/50 outline-none focus-visible:ring-1 ring-sky-400"
                         )}
-                        title={
-                          deal ? `중위: ${fmtD1(stats!.median)} · 클릭: 연도별 추이` : "중위값"
-                        }
+                        title={withComp(
+                          deal ? `중위: ${fmtD1(stats!.median)} · 클릭: 연도별 추이` : "중위값",
+                          zone,
+                          category,
+                        )}
                       >
                         {deal ? fmtD1(stats!.median) : "-"}
                       </td>
@@ -519,11 +576,13 @@ function MatrixStatsTableGrid({
                             insight.role &&
                               "cursor-pointer hover:bg-sky-50/50 outline-none focus-visible:ring-1 ring-sky-400"
                           )}
-                          title={
+                          title={withComp(
                             deal
                               ? `표준편차: ${fmtD1(stats!.std)} · 클릭: 연도별 추이`
-                              : "표준편차"
-                          }
+                              : "표준편차",
+                            zone,
+                            category,
+                          )}
                         >
                           {deal ? fmtD1(stats!.std) : "-"}
                         </td>
@@ -537,9 +596,11 @@ function MatrixStatsTableGrid({
                             insight.role &&
                               "cursor-pointer hover:bg-sky-50/50 outline-none focus-visible:ring-1 ring-sky-400"
                           )}
-                          title={
-                            deal ? `75%: ${fmtD1(stats!.p75)} · 클릭: 연도별 추이` : "75%"
-                          }
+                          title={withComp(
+                            deal ? `75%: ${fmtD1(stats!.p75)} · 클릭: 연도별 추이` : "75%",
+                            zone,
+                            category,
+                          )}
                         >
                           {deal ? fmtD1(stats!.p75) : "-"}
                         </td>
@@ -572,11 +633,13 @@ function MatrixStatsTableGrid({
                             insight.role &&
                               "cursor-pointer hover:bg-sky-50/50 outline-none focus-visible:ring-1 ring-sky-400"
                           )}
-                          title={
+                          title={withComp(
                             deal
                               ? `95% 신뢰구간: ${fmtCiRange(stats!.ci_lower, stats!.ci_upper)} · 클릭: 연도별 추이`
-                              : "신뢰구간"
-                          }
+                              : "신뢰구간",
+                            zone,
+                            category,
+                          )}
                         >
                           {deal ? ciTxt : "-"}
                         </td>
@@ -590,9 +653,11 @@ function MatrixStatsTableGrid({
                             insight.role &&
                               "cursor-pointer hover:bg-sky-50/50 outline-none focus-visible:ring-1 ring-sky-400"
                           )}
-                          title={
-                            deal ? `최대: ${fmtD1(stats!.max)} · 클릭: 연도별 추이` : "최대"
-                          }
+                          title={withComp(
+                            deal ? `최대: ${fmtD1(stats!.max)} · 클릭: 연도별 추이` : "최대",
+                            zone,
+                            category,
+                          )}
                         >
                           {deal ? fmtD1(stats!.max) : "-"}
                         </td>
@@ -657,12 +722,15 @@ export default function MatrixStatsTable({
   onPaidMatrixCellClick,
   suppressEscapeClose: _suppressEscapeClose = false,
   basicOnly = false,
+  rowAxisLabel = "용도지역",
+  zoneGroups = null,
+  zoneGroupComposition = null,
 }: Props) {
   const [fullscreen, setFullscreen] = useState(false);
   const [fullscreenSize] = useState(defaultFullscreenSize);
 
   const cells = matrix ?? [];
-  const defaultTitle = `용도지역 × ${landAxisLabel} 분석표`;
+  const defaultTitle = `${rowAxisLabel} × ${landAxisLabel} 분석표`;
   const showHeadingRow = (title ?? "").trim().length > 0 || showEmbeddedLegend;
   const headingText = (title ?? "").trim() || defaultTitle;
 
@@ -676,18 +744,59 @@ export default function MatrixStatsTable({
     [cells]
   );
 
-  const zones = useMemo(
-    () =>
-      sortLabels(
-        Array.from(new Set(cells.map((cell) => cell.zone_type))),
-        byZone,
-        (label) =>
-          cells
-            .filter((cell) => cell.zone_type === label)
-            .reduce((sum, cell) => sum + (cell.stats?.count ?? 0), 0)
-      ),
-    [cells, byZone]
-  );
+  const zones = useMemo(() => {
+    const present = Array.from(new Set(cells.map((cell) => cell.zone_type)));
+    if (zoneGroups && zoneGroups.length > 0) {
+      // 용도군 행 축: 서버가 준 군 순서. 표에 없는 라벨은 뒤에.
+      const order = zoneGroups.map((g) => g.label);
+      const rank = (z: string) => {
+        const i = order.indexOf(z);
+        return i < 0 ? order.length : i;
+      };
+      return present.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b, "ko-KR"));
+    }
+    return sortLabels(present, byZone, (label) =>
+      cells
+        .filter((cell) => cell.zone_type === label)
+        .reduce((sum, cell) => sum + (cell.stats?.count ?? 0), 0)
+    );
+  }, [cells, byZone, zoneGroups]);
+
+  const zoneOrderOf = useMemo(() => {
+    const m = new Map<string, string[]>();
+    for (const g of zoneGroups ?? []) m.set(g.label, g.zones);
+    return m;
+  }, [zoneGroups]);
+
+  const rowComposition = useMemo(() => {
+    if (!zoneGroups || zoneGroups.length === 0) return undefined;
+    const m = new Map<string, string>();
+    for (const zone of zones) {
+      let comp = zoneGroupComposition?.[zone];
+      if (!comp) {
+        // 응답에 행 구성이 없으면 칸 구성을 더한다.
+        const acc: Record<string, number> = {};
+        for (const cell of cells) {
+          if (cell.zone_type !== zone) continue;
+          for (const [k, v] of Object.entries(cell.zone_composition ?? {})) acc[k] = (acc[k] ?? 0) + v;
+        }
+        comp = acc;
+      }
+      const txt = formatZoneComposition(comp, zoneOrderOf.get(zone) ?? []);
+      if (txt) m.set(zone, txt);
+    }
+    return m;
+  }, [zoneGroups, zoneGroupComposition, zones, cells, zoneOrderOf]);
+
+  const cellComposition = useMemo(() => {
+    if (!zoneGroups || zoneGroups.length === 0) return undefined;
+    const m = new Map<string, string>();
+    for (const cell of cells) {
+      const txt = formatZoneComposition(cell.zone_composition, zoneOrderOf.get(cell.zone_type) ?? []);
+      if (txt) m.set(`${cell.zone_type}|||${cell.land_category}`, txt);
+    }
+    return m;
+  }, [zoneGroups, cells, zoneOrderOf]);
 
   const landCategories = useMemo(
     () =>
@@ -738,6 +847,9 @@ export default function MatrixStatsTable({
     landAxisLabel,
     meanBands,
     onPaidMatrixCellClick,
+    rowAxisLabel,
+    rowComposition,
+    cellComposition,
   };
 
   useEffect(() => {

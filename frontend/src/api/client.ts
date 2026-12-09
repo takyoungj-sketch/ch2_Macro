@@ -11,6 +11,7 @@ import type {
   MatrixCellHistogramResponse,
   MatrixCellTransactionsRequest,
   MatrixCellTransactionsResponse,
+  MatrixRowAxis,
   MatrixYearlyRequest,
   MatrixYearlyResponse,
   LongTermTrendRequest,
@@ -58,6 +59,8 @@ export const fetchFreeStats = async (
   opts: {
     window_years: FreeStatsWindowYears | unknown;
     matrix_mode?: "category" | "group";
+    /** zone_group 일 때만 보낸다(기본 요청은 예전과 같음) */
+    row_axis?: MatrixRowAxis;
   }
 ): Promise<FreeStatsV2Response> => {
   const w = normalizeFreeStatsWindowYears(opts.window_years);
@@ -67,6 +70,7 @@ export const fetchFreeStats = async (
   if (opts.matrix_mode && opts.matrix_mode !== "category") {
     qs.set("matrix_mode", opts.matrix_mode);
   }
+  if (opts.row_axis === "zone_group") qs.set("row_axis", "zone_group");
   const { data } = await api.get<FreeStatsV2Response>(
     `/free/v2/stats/${encodeURIComponent(beopjungri_code)}?${qs.toString()}`
   );
@@ -78,6 +82,8 @@ export const fetchFreeStatsBulk = async (
   opts: {
     window_years: FreeStatsWindowYears | unknown;
     matrix_mode?: "category" | "group";
+    /** zone_group 일 때만 보낸다 */
+    row_axis?: MatrixRowAxis;
   }
 ): Promise<FreeStatsV2Response> => {
   const window_years = normalizeFreeStatsWindowYears(opts.window_years);
@@ -87,6 +93,7 @@ export const fetchFreeStatsBulk = async (
     window_years,
     ...(asOf ? { as_of_month: asOf } : {}),
     ...(opts.matrix_mode ? { matrix_mode: opts.matrix_mode } : {}),
+    ...(opts.row_axis === "zone_group" ? { row_axis: "zone_group" } : {}),
   });
   return data;
 };
@@ -232,6 +239,8 @@ export const fetchUpperStats = async (
     zone_type?: string;
     land_category?: string;
     matrix_mode?: "category" | "group";
+    /** zone_group 일 때만 보낸다 */
+    row_axis?: MatrixRowAxis;
   }
 ): Promise<UpperStatsV2Response> => {
   const w = normalizeFreeStatsWindowYears(opts.window_years);
@@ -242,6 +251,7 @@ export const fetchUpperStats = async (
   if (opts.matrix_mode && opts.matrix_mode !== "category") {
     qs.set("matrix_mode", opts.matrix_mode);
   }
+  if (opts.row_axis === "zone_group") qs.set("row_axis", "zone_group");
   if (asOf) qs.set("as_of_month", asOf);
   const { data } = await api.get<UpperStatsV2Response>(
     `/paid/upper-stats/${encodeURIComponent(level)}/${encodeURIComponent(code)}?${qs.toString()}`

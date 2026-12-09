@@ -26,6 +26,8 @@ from app.land_stats_snapshot import preferred_land_stats_month
 from app.population_query import attach_population_year_end_for_upper_level
 from app.region_canonical import expand_to_ledger_codes, resolve_to_canonical
 from app.routers.free import _stats_dict_to_result
+from app.routers.free_v2 import zone_group_bundle_from_ledger
+from app.zone_group import is_zone_group
 from app.schemas import (
     MatrixCell,
     RegionLevel,
@@ -219,6 +221,17 @@ def _region_code_in_catalog(db: Session, level: RegionLevel, code: str) -> bool:
         {"c": code},
     ).fetchone()
     return row is not None
+
+
+def _upper_tx_where(db: Session, *, level: RegionLevel, code: str) -> tuple[str, dict]:
+    """상위 지역 원장 지역 조건 — `_fetch_tx_trips_for_upper` 와 같은 규칙."""
+    if level == "city":
+        sgs = _sigungu_codes_for_city_bucket(db, code)
+        if not sgs:
+            return "FALSE", {}
+        in_clause = ", ".join(f":c{i}" for i in range(len(sgs)))
+        return f"sigungu_code IN ({in_clause})", {f"c{i}": s for i, s in enumerate(sgs)}
+    return _tx_where_for_level(db, level, code)
 
 
 def _fetch_tx_trips_for_upper(
@@ -607,6 +620,10 @@ def get_upper_stats(
         "category",
         description="category=용도×지목(기본), group=용도×지목군",
     ),
+    row_axis: Optional[Literal["zone", "zone_group"]] = Query(
+        None,
+        description="행 축: 생략·zone=용도지역(마트), zone_group=용도군(원장 재집계)",
+    ),
     db: Session = Depends(get_db),
 ) -> UpperStatsV2Response:
     _ensure_upper_table(db)
@@ -626,15 +643,37 @@ def get_upper_stats(
     )
     period_start, period_end = period_bounds_for_window(as_of, window_years)
 
-    rows = _fetch_zone_cat_rows(
-        db,
-        level=level,
-        code=code,
-        as_of=as_of,
-        window_years=window_years,
-        col_axis=col_axis,
+    zg_extras: dict = {}
+    grouped_rows = is_zone_group(row_axis)
+    rows = (
+        []
+        if grouped_rows
+        else _fetch_zone_cat_rows(
+            db,
+            level=level,
+            code=code,
+            as_of=as_of,
+            window_years=window_years,
+            col_axis=col_axis,
+        )
     )
-    if rows:
+    if grouped_rows:
+        # IMP-016: 마트는 칸 요약값만 있어 용도군으로 합칠 수 없다 → 원장 재집계.
+        if not _region_code_in_catalog(db, level, code):
+            raise HTTPException(
+                status_code=404,
+                detail=f"알 수 없는 상위지역: level={level} code={code}",
+            )
+        where, params = _upper_tx_where(db, level=level, code=code)
+        total, by_zone, by_land_category, matrix, zg_extras = zone_group_bundle_from_ledger(
+            lambda sql, p: db.execute(text(sql), p),
+            region_pred=where,
+            params=params,
+            period_start=period_start,
+            period_end=period_end,
+            matrix_mode=matrix_mode,
+        )
+    elif rows:
         total, by_zone, by_land_category, matrix = _parse_preagg_rows(
             rows, matrix_mode=matrix_mode
         )
@@ -693,4 +732,5 @@ def get_upper_stats(
         by_land_category=by_land_category,
         matrix=matrix,
         matrix_mode=matrix_mode,
+        **zg_extras,
     )

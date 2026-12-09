@@ -106,5 +106,9 @@ export function upperToFreeStatsShape(up: UpperStatsV2Response): FreeStatsV2Resp
     stats_excluded_codes: [],
     analysis_base_key: null,
     by_year_calendar_reference: up.by_year_calendar_reference,
+    // 용도군 행 축 응답에만 있는 필드. 기본 응답에는 키를 만들지 않는다.
+    ...(up.row_axis ? { row_axis: up.row_axis } : {}),
+    ...(up.zone_groups ? { zone_groups: up.zone_groups } : {}),
+    ...(up.zone_group_composition ? { zone_group_composition: up.zone_group_composition } : {}),
   };
 }
