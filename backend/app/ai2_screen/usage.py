@@ -50,7 +50,7 @@ def estimate_tokens(messages: list[dict[str, Any]], *, transaction_view: str | N
     block = json.dumps(transaction_view, ensure_ascii=False)[1:-1] if transaction_view else ""
     base_chars = len(encoded) - len(block)
     base_bytes = len(encoded.encode("utf-8")) - len(block.encode("utf-8"))
-    base_floor = max((53 * base_chars + 99) // 100, (base_bytes + 1) // 2)
+    base_floor = max((53 * base_chars + 99) // 100, (23 * base_bytes + 49) // 50)
     block_floor = (9 * len(block) + 9) // 10
     conservative = base_floor + block_floor
     try:
