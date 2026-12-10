@@ -175,6 +175,8 @@ def connect(
     timeout_ms: int,
     user: str | None = None,
 ) -> psycopg2.extensions.connection:
+    if os.environ.get("PGHOSTADDR") or os.environ.get("PGSERVICE"):
+        raise RuntimeError("refusing PGHOSTADDR/PGSERVICE environment overrides")
     host = os.environ.get("CH2_REG001_DB_HOST", "localhost")
     if host not in {"localhost", "127.0.0.1", "::1"}:
         raise RuntimeError(f"refusing non-local database host: {host}")
@@ -254,6 +256,41 @@ def split_label_condition(
             "WHERE raw.id = {alias}.raw_id "
             "AND strpos(coalesce(raw.raw_data->>'sigungu_name', ''), {label}) > 0)"
         ).format(alias=sql.Identifier(table_alias), label=label_literal)
+    if table == "builder_master" and "sigungu_name" in columns:
+        sigungu = sql.SQL(
+            "strpos(coalesce({alias}.sigungu_name, ''), {label}) > 0"
+        ).format(alias=sql.Identifier(table_alias), label=label_literal)
+        other = "동탄" if label == "병점" else "병점"
+        sigungu_other = sql.SQL(
+            "strpos(coalesce({alias}.sigungu_name, ''), {other}) > 0"
+        ).format(
+            alias=sql.Identifier(table_alias),
+            other=sql.Literal(other),
+        )
+        if "legal_address" in columns:
+            legal = sql.SQL(
+                "strpos(coalesce({alias}.legal_address, ''), {label}) > 0"
+            ).format(alias=sql.Identifier(table_alias), label=label_literal)
+            legal_other = sql.SQL(
+                "strpos(coalesce({alias}.legal_address, ''), {other}) > 0"
+            ).format(
+                alias=sql.Identifier(table_alias),
+                other=sql.Literal(other),
+            )
+            return sql.SQL(
+                "(({sigungu} AND NOT ({sigungu_other})) OR "
+                "(NOT ({sigungu}) AND NOT ({sigungu_other}) AND "
+                "{legal} AND NOT ({legal_other})))"
+            ).format(
+                sigungu=sigungu,
+                sigungu_other=sigungu_other,
+                legal=legal,
+                legal_other=legal_other,
+            )
+        return sql.SQL("({sigungu} AND NOT ({sigungu_other}))").format(
+            sigungu=sigungu,
+            sigungu_other=sigungu_other,
+        )
     addr = address_sql(columns)
     if addr is None:
         return None
@@ -606,8 +643,224 @@ def auxiliary_metrics(
         "old_41590_dong": sum(
             count for code, count in code_counts.items() if code.startswith("415901")
         ),
+        "unresolved_active": 0,
+        "label_code_conflicts": 0,
+        "active_4159011800_split": {
+            "byeongjeom": None,
+            "dongtan": None,
+            "unlabelled": None,
+        },
     }
+    if "beopjungri_code" in columns:
+        byeongjeom = split_label_condition("t", table, columns, "병점")
+        dongtan = split_label_condition("t", table, columns, "동탄")
+        with conn.cursor() as cur:
+            cur.execute(
+                sql.SQL(
+                    "SELECT count(*) FROM {table} t "
+                    "WHERE btrim(t.{code}::text) LIKE '415901%'"
+                ).format(table=ident, code=code_ident)
+            )
+            result["unresolved_active"] = int(cur.fetchone()[0])
+            if byeongjeom is not None and dongtan is not None:
+                split = result["active_4159011800_split"]
+                for key, condition in (("byeongjeom", byeongjeom), ("dongtan", dongtan)):
+                    cur.execute(
+                        sql.SQL(
+                            "SELECT count(*) FROM {table} t "
+                            "WHERE btrim(t.{code}::text) = '4159011800' "
+                            "AND {condition}"
+                        ).format(
+                            table=ident,
+                            code=code_ident,
+                            condition=condition,
+                        )
+                    )
+                    split[key] = int(cur.fetchone()[0])
+                cur.execute(
+                    sql.SQL(
+                        "SELECT count(*) FROM {table} t "
+                        "WHERE btrim(t.{code}::text) = '4159011800' "
+                        "AND NOT ({byeongjeom}) AND NOT ({dongtan})"
+                    ).format(
+                        table=ident,
+                        code=code_ident,
+                        byeongjeom=byeongjeom,
+                        dongtan=dongtan,
+                    )
+                )
+                split["unlabelled"] = int(cur.fetchone()[0])
+                cur.execute(
+                    sql.SQL(
+                        "SELECT count(*) FROM {table} t "
+                        "WHERE btrim(t.{code}::text) = '4159011800' "
+                        "AND (({byeongjeom} AND btrim(t.{code}::text) <> '4159510300') "
+                        "OR ({dongtan} AND btrim(t.{code}::text) <> '4159710100'))"
+                    ).format(
+                        table=ident,
+                        code=code_ident,
+                        byeongjeom=byeongjeom,
+                        dongtan=dongtan,
+                    )
+                )
+                result["label_code_conflicts"] = int(cur.fetchone()[0])
+    if (
+        table == "land_transaction_trait_link"
+        and "ledger_beopjungri_code" in columns
+        and "transaction_hash" in columns
+        and "land_transactions" in existing_tables(conn)
+    ):
+        tx_columns = table_columns(conn, "land_transactions")
+        byeongjeom = split_label_condition("tx", "land_transactions", tx_columns, "병점")
+        dongtan = split_label_condition("tx", "land_transactions", tx_columns, "동탄")
+        if byeongjeom is not None and dongtan is not None:
+            link_code = sql.Identifier("ledger_beopjungri_code")
+            split = result["active_4159011800_split"]
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql.SQL(
+                        "SELECT count(*) FROM {table} link "
+                        "LEFT JOIN land_transactions tx "
+                        "ON tx.transaction_hash = link.transaction_hash "
+                        "WHERE btrim(link.{code}::text) = '4159011800' "
+                        "AND {condition}"
+                    ).format(
+                        table=ident,
+                        code=link_code,
+                        condition=byeongjeom,
+                    )
+                )
+                split["byeongjeom"] = int(cur.fetchone()[0])
+                cur.execute(
+                    sql.SQL(
+                        "SELECT count(*) FROM {table} link "
+                        "LEFT JOIN land_transactions tx "
+                        "ON tx.transaction_hash = link.transaction_hash "
+                        "WHERE btrim(link.{code}::text) = '4159011800' "
+                        "AND {condition}"
+                    ).format(
+                        table=ident,
+                        code=link_code,
+                        condition=dongtan,
+                    )
+                )
+                split["dongtan"] = int(cur.fetchone()[0])
+                cur.execute(
+                    sql.SQL(
+                        "SELECT count(*) FROM {table} link "
+                        "LEFT JOIN land_transactions tx "
+                        "ON tx.transaction_hash = link.transaction_hash "
+                        "WHERE btrim(link.{code}::text) = '4159011800' "
+                        "AND NOT ({byeongjeom}) AND NOT ({dongtan})"
+                    ).format(
+                        table=ident,
+                        code=link_code,
+                        byeongjeom=byeongjeom,
+                        dongtan=dongtan,
+                    )
+                )
+                split["unlabelled"] = int(cur.fetchone()[0])
+                cur.execute(
+                    sql.SQL(
+                        "SELECT count(*) FROM {table} link "
+                        "LEFT JOIN land_transactions tx "
+                        "ON tx.transaction_hash = link.transaction_hash "
+                        "WHERE (({byeongjeom} AND btrim(link.{code}::text) <> '4159510300') "
+                        "OR ({dongtan} AND btrim(link.{code}::text) <> '4159710100'))"
+                    ).format(
+                        table=ident,
+                        code=link_code,
+                        byeongjeom=byeongjeom,
+                        dongtan=dongtan,
+                    )
+                )
+                result["label_code_conflicts"] = int(cur.fetchone()[0])
+                cur.execute(
+                    sql.SQL(
+                        "SELECT count(*) FROM {table} "
+                        "WHERE btrim({code}::text) LIKE '415901%%'"
+                    ).format(table=ident, code=link_code)
+                )
+                result["unresolved_active"] = int(cur.fetchone()[0])
     return result
+
+
+def capture_auxiliary_baselines(
+    conn: psycopg2.extensions.connection,
+    dbname: str,
+) -> dict[str, Any]:
+    """Capture non-target auxiliary rows before the guarded update."""
+    captured: dict[str, Any] = {}
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TEMP TABLE reg001_auxiliary_baseline (
+                table_name text NOT NULL,
+                row_ctid tid NOT NULL,
+                row_hash bigint NOT NULL
+            ) ON COMMIT DROP
+            """
+        )
+    for table in AUXILIARY_TABLES.get(dbname, ()):
+        columns = table_columns(conn, table)
+        metrics = auxiliary_metrics(conn, table, columns)
+        code_column = metrics["code_column"]
+        ident = sql.Identifier(table)
+        if code_column:
+            outside_where = sql.SQL(
+                "btrim(t.{code}::text) NOT LIKE '415901%%' "
+                "OR t.{code} IS NULL"
+            ).format(code=sql.Identifier(code_column))
+        else:
+            outside_where = sql.SQL("TRUE")
+        with conn.cursor() as cur:
+            cur.execute(
+                sql.SQL(
+                    "INSERT INTO reg001_auxiliary_baseline(table_name,row_ctid,row_hash) "
+                    "SELECT %s, t.ctid, hashtext(t::text)::bigint "
+                    "FROM {table} t WHERE {outside_where}"
+                ).format(table=ident, outside_where=outside_where),
+                (table,),
+            )
+            cur.execute(
+                """
+                SELECT count(*), coalesce(sum(row_hash), 0)
+                FROM reg001_auxiliary_baseline
+                WHERE table_name = %s
+                """,
+                (table,),
+            )
+            outside_count, outside_checksum = cur.fetchone()
+        captured[table] = {
+            "metrics": metrics,
+            "outside_count": int(outside_count),
+            "outside_checksum_sum_hashtext": int(outside_checksum),
+        }
+    return captured
+
+
+def auxiliary_after_baseline_metrics(
+    conn: psycopg2.extensions.connection,
+    table: str,
+) -> dict[str, int]:
+    ident = sql.Identifier(table)
+    with conn.cursor() as cur:
+        cur.execute(
+            sql.SQL(
+                """
+            SELECT count(*), coalesce(sum(hashtext(t::text)::bigint), 0)
+            FROM reg001_auxiliary_baseline b
+            JOIN {table} t ON t.ctid = b.row_ctid
+            WHERE b.table_name = %s
+            """
+            ).format(table=ident),
+            (table,),
+        )
+        count, checksum = cur.fetchone()
+    return {
+        "outside_count": int(count),
+        "outside_checksum_sum_hashtext": int(checksum),
+    }
 
 
 def change_counts(
@@ -1098,6 +1351,8 @@ def apply_all(
         try:
             conn = connect(dbname, read_only=False, timeout_ms=timeout_ms)
             begin(conn, read_only=False)
+            if AUXILIARY_TABLES.get(dbname):
+                report["auxiliary_before"] = capture_auxiliary_baselines(conn, dbname)
             if dbname == "land_stats":
                 report["land_transaction_trait_link.orphaned_before"] = (
                     trait_link_orphan_count(conn)
@@ -1177,6 +1432,59 @@ def validate_after_apply(
             raise RuntimeError(
                 f"R3 transaction hash duplicates remain: {dbname}.{table}="
                 f"{current['hash_duplicate_excess']}"
+            )
+    for table, before_entry in (report or {}).get("auxiliary_before", {}).items():
+        columns = table_columns(conn, table)
+        current = auxiliary_metrics(conn, table, columns)
+        before = before_entry["metrics"]
+        outside = auxiliary_after_baseline_metrics(conn, table)
+        if outside["outside_count"] != before_entry["outside_count"]:
+            raise RuntimeError(
+                f"R3 auxiliary outside row count changed: {dbname}.{table}"
+            )
+        if (
+            outside["outside_checksum_sum_hashtext"]
+            != before_entry["outside_checksum_sum_hashtext"]
+        ):
+            raise RuntimeError(
+                f"R3 auxiliary outside checksum changed: {dbname}.{table}"
+            )
+        expected = dict(before["code_counts"])
+        for old, new in ONE_TO_ONE.items():
+            moved = expected.pop(old, 0)
+            if moved:
+                expected[new] = expected.get(new, 0) + moved
+        split_old = expected.pop("4159011800", 0)
+        split = before.get("active_4159011800_split", {})
+        split_total = sum(int(split.get(key) or 0) for key in ("byeongjeom", "dongtan"))
+        if split_old != split_total:
+            raise RuntimeError(
+                f"R3 auxiliary split count mismatch: {dbname}.{table}"
+            )
+        expected["4159510300"] = expected.get("4159510300", 0) + int(
+            split.get("byeongjeom") or 0
+        )
+        expected["4159710100"] = expected.get("4159710100", 0) + int(
+            split.get("dongtan") or 0
+        )
+        if current["code_counts"] != expected:
+            raise RuntimeError(
+                f"R3 auxiliary code counts changed unexpectedly: {dbname}.{table}"
+            )
+        expected_unresolved = {
+            "builder_master": 0,
+            "commercial_clusters": 0,
+            "rent_building_key_c2_units": 2,
+        }.get(table)
+        if expected_unresolved is not None and current["unresolved_active"] != expected_unresolved:
+            raise RuntimeError(
+                f"R3 auxiliary unresolved count mismatch: {dbname}.{table}="
+                f"{current['unresolved_active']} expected={expected_unresolved}"
+            )
+        if current["label_code_conflicts"] != 0:
+            raise RuntimeError(
+                f"R3 auxiliary label/code conflicts remain: {dbname}.{table}="
+                f"{current['label_code_conflicts']}"
             )
     hash_rows = int((report or {}).get("land_transactions.hash_updates", 0))
     if dbname == "land_stats" and hash_rows:

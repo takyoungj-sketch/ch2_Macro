@@ -142,6 +142,15 @@ class Reg001HwaseongTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "non-local database host"):
                 connect("land_stats", read_only=True, timeout_ms=0)
 
+    def test_connect_rejects_pg_environment_overrides(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"PGHOSTADDR": "10.0.0.5", "PGSERVICE": "production"},
+            clear=False,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "PGHOSTADDR/PGSERVICE"):
+                connect("land_stats", read_only=True, timeout_ms=0)
+
 
 if __name__ == "__main__":
     unittest.main()

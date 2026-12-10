@@ -93,6 +93,19 @@ def test_frozen_split_list_shape():
     assert list(df.columns) == ["base_key", "asset_type", "emd8", "unit_emd8", "part", "decision", "reason"]
 
 
+def test_reg001_split_mapping_reproduces_existing_units():
+    base = "eaa28d720b51c011c99b7413b658ae975882cbefa5e77ae54f4be0afddb2d995"
+    units = bk.load_split_units(str(bk.SPLIT_UNITS_PATH))
+    mapping, default = units[base]
+    assert mapping["41590117"] == "41590117"
+    assert mapping["41590126"] == "41590126"
+    assert mapping["41595102"] == "41590117"
+    assert mapping["41595109"] == "41590126"
+    assert default == "41590117"
+    assert bk.resolve_split_unit(units[base], "41595102") == "41590117"
+    assert bk.resolve_split_unit(units[base], "41595109") == "41590126"
+
+
 def test_split_disable_env(monkeypatch):
     monkeypatch.setenv("CH2_COLLECTIVE_KEY_SPLIT", "0")
     bk.load_split_units.cache_clear()
