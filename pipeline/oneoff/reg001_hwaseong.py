@@ -87,6 +87,11 @@ AUXILIARY_TABLES: dict[str, tuple[str, ...]] = {
     "collective_stats": ("commercial_clusters", "builder_master"),
     "rent_stats": ("rent_building_key_c2_units",),
 }
+AUXILIARY_UNRESOLVED_EXPECTED = {
+    "builder_master": 0,
+    "commercial_clusters": 0,
+    "rent_building_key_c2_units": 2,
+}
 CODE_COLUMNS = (
     "sido_code",
     "sigungu_code",
@@ -693,9 +698,8 @@ def auxiliary_metrics(
                 cur.execute(
                     sql.SQL(
                         "SELECT count(*) FROM {table} t "
-                        "WHERE btrim(t.{code}::text) = '4159011800' "
-                        "AND (({byeongjeom} AND btrim(t.{code}::text) <> '4159510300') "
-                        "OR ({dongtan} AND btrim(t.{code}::text) <> '4159710100'))"
+                        "WHERE (({byeongjeom} AND btrim(t.{code}::text) = '4159710100') "
+                        "OR ({dongtan} AND btrim(t.{code}::text) = '4159510300'))"
                     ).format(
                         table=ident,
                         code=code_ident,
@@ -704,6 +708,14 @@ def auxiliary_metrics(
                     )
                 )
                 result["label_code_conflicts"] = int(cur.fetchone()[0])
+            else:
+                cur.execute(
+                    sql.SQL(
+                        "SELECT count(*) FROM {table} t "
+                        "WHERE btrim(t.{code}::text) = '4159011800'"
+                    ).format(table=ident, code=code_ident)
+                )
+                result["active_4159011800_split"]["unlabelled"] = int(cur.fetchone()[0])
     if (
         table == "land_transaction_trait_link"
         and "ledger_beopjungri_code" in columns
@@ -765,8 +777,8 @@ def auxiliary_metrics(
                         "SELECT count(*) FROM {table} link "
                         "LEFT JOIN land_transactions tx "
                         "ON tx.transaction_hash = link.transaction_hash "
-                        "WHERE (({byeongjeom} AND btrim(link.{code}::text) <> '4159510300') "
-                        "OR ({dongtan} AND btrim(link.{code}::text) <> '4159710100'))"
+                        "WHERE (({byeongjeom} AND btrim(link.{code}::text) = '4159710100') "
+                        "OR ({dongtan} AND btrim(link.{code}::text) = '4159510300'))"
                     ).format(
                         table=ident,
                         code=link_code,
@@ -861,6 +873,10 @@ def auxiliary_after_baseline_metrics(
         "outside_count": int(count),
         "outside_checksum_sum_hashtext": int(checksum),
     }
+
+
+def auxiliary_split_total(split: dict[str, int | None]) -> int:
+    return sum(int(split.get(key) or 0) for key in ("byeongjeom", "dongtan", "unlabelled"))
 
 
 def change_counts(
@@ -1456,26 +1472,25 @@ def validate_after_apply(
                 expected[new] = expected.get(new, 0) + moved
         split_old = expected.pop("4159011800", 0)
         split = before.get("active_4159011800_split", {})
-        split_total = sum(int(split.get(key) or 0) for key in ("byeongjeom", "dongtan"))
+        split_total = auxiliary_split_total(split)
         if split_old != split_total:
             raise RuntimeError(
                 f"R3 auxiliary split count mismatch: {dbname}.{table}"
             )
-        expected["4159510300"] = expected.get("4159510300", 0) + int(
-            split.get("byeongjeom") or 0
-        )
-        expected["4159710100"] = expected.get("4159710100", 0) + int(
-            split.get("dongtan") or 0
-        )
+        byeongjeom = int(split.get("byeongjeom") or 0)
+        if byeongjeom:
+            expected["4159510300"] = expected.get("4159510300", 0) + byeongjeom
+        dongtan = int(split.get("dongtan") or 0)
+        if dongtan:
+            expected["4159710100"] = expected.get("4159710100", 0) + dongtan
+        unlabelled = int(split.get("unlabelled") or 0)
+        if unlabelled:
+            expected["4159011800"] = expected.get("4159011800", 0) + unlabelled
         if current["code_counts"] != expected:
             raise RuntimeError(
                 f"R3 auxiliary code counts changed unexpectedly: {dbname}.{table}"
             )
-        expected_unresolved = {
-            "builder_master": 0,
-            "commercial_clusters": 0,
-            "rent_building_key_c2_units": 2,
-        }.get(table)
+        expected_unresolved = AUXILIARY_UNRESOLVED_EXPECTED.get(table)
         if expected_unresolved is not None and current["unresolved_active"] != expected_unresolved:
             raise RuntimeError(
                 f"R3 auxiliary unresolved count mismatch: {dbname}.{table}="

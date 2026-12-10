@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import psycopg2
 from oneoff.reg001_hwaseong import (
+    AUXILIARY_UNRESOLVED_EXPECTED,
     DEFAULT_BASELINE,
     DEFAULT_MASTER,
     NEW_CODES,
@@ -15,6 +16,7 @@ from oneoff.reg001_hwaseong import (
     ONE_TO_ONE,
     build_update_ledger_statement,
     connect,
+    auxiliary_split_total,
     ensure_apply_guards,
     land_hash_for_row,
     parse_master,
@@ -150,6 +152,67 @@ class Reg001HwaseongTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "PGHOSTADDR/PGSERVICE"):
                 connect("land_stats", read_only=True, timeout_ms=0)
+
+    def test_auxiliary_split_expectation_allows_unlabelled_rows(self) -> None:
+        self.assertEqual(
+            auxiliary_split_total(
+                {"byeongjeom": None, "dongtan": None, "unlabelled": 2}
+            ),
+            2,
+        )
+        self.assertEqual(AUXILIARY_UNRESOLVED_EXPECTED["builder_master"], 0)
+        self.assertEqual(AUXILIARY_UNRESOLVED_EXPECTED["commercial_clusters"], 0)
+        self.assertEqual(AUXILIARY_UNRESOLVED_EXPECTED["rent_building_key_c2_units"], 2)
+
+    def test_new_code_opposite_label_conflict_regression(self) -> None:
+        port = os.environ.get("REG001_TEST_PORT")
+        if not port:
+            self.skipTest("REG001_TEST_PORT is not set")
+        from oneoff.reg001_hwaseong import auxiliary_metrics, table_columns
+
+        conn = psycopg2.connect(
+            host="127.0.0.1",
+            port=int(port),
+            dbname=os.environ.get("REG001_TEST_DB", "collective_stats"),
+            user="postgres",
+        )
+        try:
+            columns = table_columns(conn, "builder_master")
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id FROM builder_master
+                    WHERE sigungu_name LIKE '%병점%' AND btrim(beopjungri_code::text) LIKE '415901%%'
+                    LIMIT 1
+                    """
+                )
+                byeongjeom_id = cur.fetchone()[0]
+                cur.execute(
+                    """
+                    SELECT id FROM builder_master
+                    WHERE sigungu_name LIKE '%동탄%' AND btrim(beopjungri_code::text) LIKE '415901%%'
+                    LIMIT 1
+                    """
+                )
+                dongtan_id = cur.fetchone()[0]
+                cur.execute(
+                    "UPDATE builder_master SET beopjungri_code = '4159510100' WHERE id = %s",
+                    (byeongjeom_id,),
+                )
+                cur.execute(
+                    "UPDATE builder_master SET beopjungri_code = '4159710200' WHERE id = %s",
+                    (dongtan_id,),
+                )
+            self.assertEqual(auxiliary_metrics(conn, "builder_master", columns)["label_code_conflicts"], 0)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE builder_master SET beopjungri_code = '4159710100' WHERE id = %s",
+                    (byeongjeom_id,),
+                )
+            self.assertEqual(auxiliary_metrics(conn, "builder_master", columns)["label_code_conflicts"], 1)
+        finally:
+            conn.rollback()
+            conn.close()
 
 
 if __name__ == "__main__":
