@@ -103,3 +103,39 @@ test("필터 초기화는 matrix_mode 처럼 행 축을 유지한다", () => {
   state().resetPaidFilters();
   assert.equal("row_axis" in state().paidRequest, false);
 });
+
+test("지목군 범례 상수는 db/037 매핑의 약칭과 같다", () => {
+  const { jimok } = setup();
+  const sql = fs.readFileSync(path.resolve(__dirname, "../../db/037_land_jimok_group_map.sql"), "utf8");
+  const rows = [...sql.matchAll(/\(\s*'([^']+)',\s*'([^']+)',\s*'([^']+)',\s*'([^']+)',\s*\d+\s*\)/g)];
+  assert.ok(rows.length >= 40);
+  const members = {};
+  const seen = new Set();
+  const labels = {};
+  for (const [, key, jimokLabel, code, groupLabel] of rows) {
+    labels[code] = groupLabel;
+    if (seen.has(jimokLabel)) continue;
+    seen.add(jimokLabel);
+    (members[code] ??= []).push(key);
+  }
+  assert.deepEqual(members, jimok.JIMOK_GROUP_MEMBERS);
+  for (const [code, label] of Object.entries(labels)) {
+    assert.equal(jimok.JIMOK_GROUP_ORDER.find((g) => g.code === code)?.label, label);
+  }
+});
+
+test("범례는 군 축마다 한 줄이고 용도군 내용은 응답 zone_groups 에서 온다", () => {
+  const { jimok } = setup();
+  const zoneGroups = [
+    { key: "residential", label: "주거", zones: ["1전", "준주"] },
+    { key: "other", label: "기타", zones: ["기타"] },
+  ];
+  const zoneLine = "용도군 — 주거: 1전·준주 / 기타: 그 밖";
+  assert.deepEqual(jimok.buildMatrixGroupLegend(null, "지목"), []);
+  assert.deepEqual(jimok.buildMatrixGroupLegend(zoneGroups, "지목"), [zoneLine]);
+  const jimokOnly = jimok.buildMatrixGroupLegend(null, "지목군");
+  assert.equal(jimokOnly.length, 1);
+  assert.ok(jimokOnly[0].startsWith("지목군 — 농경지: 전·답·과·양·목 / 산림지: 임 / "));
+  assert.ok(jimokOnly[0].endsWith(" / 기타: 그 밖"));
+  assert.deepEqual(jimok.buildMatrixGroupLegend(zoneGroups, "지목군"), [zoneLine, ...jimokOnly]);
+});
