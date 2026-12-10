@@ -705,12 +705,12 @@ function MatrixFullscreenButton({
   );
 }
 
-/** 표 바깥 아래 범례. 표 너비에는 영향을 주지 않는다. */
+/** 표 바깥 위 범례. 표 너비에는 영향을 주지 않는다. */
 function MatrixGroupLegend({ lines }: { lines: string[] }) {
   if (lines.length === 0) return null;
   return (
     <div
-      className="mt-1.5 shrink-0 space-y-0.5 text-[11px] leading-snug text-slate-500 break-keep"
+      className="shrink-0 space-y-0.5 text-[11px] leading-snug text-slate-500 break-keep"
       data-testid="matrix-group-legend"
     >
       {lines.map((line) => (
@@ -921,6 +921,11 @@ export default function MatrixStatsTable({
           ) : null}
         </div>
       ) : null}
+      {groupLegend.length > 0 ? (
+        <div className="min-w-0 flex-1">
+          <MatrixGroupLegend lines={groupLegend} />
+        </div>
+      ) : null}
       <div className="flex flex-wrap items-center gap-2 shrink-0 ml-auto">
         {showEmbeddedLegend ? (
           <MatrixStatsLegend helpExplain={matrixLegendExplainDefault} />
@@ -938,7 +943,6 @@ export default function MatrixStatsTable({
     <div>
       {toolbar}
       <MatrixStatsTableGrid {...gridProps} />
-      <MatrixGroupLegend lines={groupLegend} />
 
       <DraggableModalShell
         open={fullscreen}
@@ -960,12 +964,12 @@ export default function MatrixStatsTable({
         }
         bodyClassName="flex-1 min-h-0 p-3 overflow-hidden"
       >
-        <div className="flex h-full min-h-0 flex-col">
+        <div className="flex h-full min-h-0 flex-col gap-1.5">
+          <MatrixGroupLegend lines={groupLegend} />
           <MatrixStatsTableGrid
             {...gridProps}
             scrollClassName="min-h-0 flex-1 overflow-auto overscroll-contain rounded-lg border border-slate-200 bg-white shadow-sm"
           />
-          <MatrixGroupLegend lines={groupLegend} />
         </div>
       </DraggableModalShell>
     </div>
