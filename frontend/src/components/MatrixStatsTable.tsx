@@ -13,6 +13,7 @@ import {
   meanEmphasisByColumn,
   type MeanCountBand,
 } from "../utils/matrixMeanEmphasis";
+import { buildMatrixGroupLegend } from "../constants/jimokGroup";
 import AnalysisHelpPanel from "./AnalysisHelpPanel";
 import DraggableModalShell from "./DraggableModalShell";
 
@@ -273,7 +274,7 @@ interface GridProps {
   onPaidMatrixCellClick?: Props["onPaidMatrixCellClick"];
   scrollClassName?: string;
   rowAxisLabel: string;
-  /** 용도군 행 축일 때만: 행 머리 아래 구성 표시 */
+  /** 용도군 행 축일 때만: 행 머리 호버 구성 표시 */
   rowComposition?: Map<string, string>;
   /** 용도군 행 축일 때만: 칸 호버 구성 표시 */
   cellComposition?: Map<string, string>;
@@ -389,14 +390,6 @@ function MatrixStatsTableGrid({
                     <div className="line-clamp-2 break-all text-center">{zone}</div>
                     <div className="mt-0.5 matrix-head-count">{fmtCount(zoneCount)}건</div>
                     <div className="matrix-head-mean">{fmtMeanMan(zoneMean)}</div>
-                    {rowComposition?.get(zone) ? (
-                      <div
-                        className="mt-0.5 text-[10px] font-normal leading-snug text-slate-600 break-keep"
-                        data-testid="zone-group-composition"
-                      >
-                        {rowComposition.get(zone)}
-                      </div>
-                    ) : null}
                   </th>
                   {landCategories.map((category, ci) => {
                     const stats = lookup.get(`${zone}|||${category}`);
@@ -712,6 +705,21 @@ function MatrixFullscreenButton({
   );
 }
 
+/** 표 바깥 아래 범례. 표 너비에는 영향을 주지 않는다. */
+function MatrixGroupLegend({ lines }: { lines: string[] }) {
+  if (lines.length === 0) return null;
+  return (
+    <div
+      className="mt-1.5 shrink-0 space-y-0.5 text-[11px] leading-snug text-slate-500 break-keep"
+      data-testid="matrix-group-legend"
+    >
+      {lines.map((line) => (
+        <p key={line}>{line}</p>
+      ))}
+    </div>
+  );
+}
+
 export default function MatrixStatsTable({
   title,
   matrix,
@@ -852,6 +860,8 @@ export default function MatrixStatsTable({
     cellComposition,
   };
 
+  const groupLegend = buildMatrixGroupLegend(zoneGroups, landAxisLabel);
+
   useEffect(() => {
     if (!fullscreen) return;
     const prevOverflow = document.body.style.overflow;
@@ -928,6 +938,7 @@ export default function MatrixStatsTable({
     <div>
       {toolbar}
       <MatrixStatsTableGrid {...gridProps} />
+      <MatrixGroupLegend lines={groupLegend} />
 
       <DraggableModalShell
         open={fullscreen}
@@ -949,10 +960,13 @@ export default function MatrixStatsTable({
         }
         bodyClassName="flex-1 min-h-0 p-3 overflow-hidden"
       >
-        <MatrixStatsTableGrid
-          {...gridProps}
-          scrollClassName="h-full overflow-auto overscroll-contain rounded-lg border border-slate-200 bg-white shadow-sm"
-        />
+        <div className="flex h-full min-h-0 flex-col">
+          <MatrixStatsTableGrid
+            {...gridProps}
+            scrollClassName="min-h-0 flex-1 overflow-auto overscroll-contain rounded-lg border border-slate-200 bg-white shadow-sm"
+          />
+          <MatrixGroupLegend lines={groupLegend} />
+        </div>
       </DraggableModalShell>
     </div>
   );
