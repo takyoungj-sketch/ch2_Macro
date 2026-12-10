@@ -170,3 +170,185 @@ def test_multibyte_floor_covers_recorded_korean_evidence(monkeypatch):
     messages = [{"role": "user", "content": evidence}]
 
     assert estimate_tokens(messages) >= math.ceil(18_508 * 1.1)
+
+
+def _jsonl_rows(log_dir):
+    logs = list(log_dir.glob("ai2-questions-*.jsonl"))
+    assert len(logs) == 1
+    return [json.loads(line) for line in logs[0].read_text(encoding="utf-8").splitlines()]
+
+
+def _stub_rows(monkeypatch):
+    monkeypatch.setattr(ai2_router, "fetch_built_rows_with_ids", lambda *a, **kw: ([{"row_no": 1}], 1, {1: {}}, {}))
+    monkeypatch.setattr(ai2_router, "verify_answer", lambda *a, **kw: (Ai2Verification(status="pass"), set()))
+
+
+def test_success_path_records_one_line_with_same_fields(local_ask, monkeypatch):
+    ask, calls, usage, log_dir = local_ask
+    _stub_rows(monkeypatch)
+
+    response = ask()
+    assert response.status_code == 200
+    body = response.json()
+    assert body["usage"]["prompt_tokens"] == 1200
+    assert body["usage"]["completion_tokens"] == 43
+    assert body["usage"]["estimated_krw"] == round(usage_cost_krw(usage), 4)
+    assert body["usage"]["elapsed_ms"] == 21
+    assert len(calls) == 1
+    (row,) = _jsonl_rows(log_dir)
+    assert list(row) == [
+        "ts", "request_id", "question", "answer", "scope", "transaction_total", "transaction_sent",
+        "image_count", "prompt_tokens", "completion_tokens", "cost_krw", "elapsed_ms", "verification", "error",
+    ]
+    assert row["prompt_tokens"] == 1200 and row["completion_tokens"] == 43
+    assert row["cost_krw"] == round(usage_cost_krw(usage), 4)
+    assert row["elapsed_ms"] == 21
+    assert row["verification"] == "pass" and row["error"] is None
+
+
+_MARKER = "TEST_PRIVATE_USAGE_FAILURE"
+
+
+class _NonNumeric:
+    def __int__(self):
+        raise ValueError(_MARKER)
+
+    def __repr__(self):
+        return _MARKER
+
+
+@pytest.mark.parametrize("case", ["usage_none", "usage_non_numeric", "cost_raises"])
+def test_unusable_usage_after_model_call_records_zero_cost_once(local_ask, monkeypatch, case):
+    ask, _, _, log_dir = local_ask
+    _stub_rows(monkeypatch)
+    calls = []
+    usage = {
+        "usage_none": None,
+        "usage_non_numeric": UsageRecord(prompt_tokens=_NonNumeric(), completion_tokens="43"),
+        "cost_raises": UsageRecord(prompt_tokens=1200, completion_tokens=43),
+    }[case]
+    monkeypatch.setattr(
+        ai2_router, "call", lambda **kw: calls.append(1) or ProviderResult(usage, 21, "합성 답변 " + _MARKER)
+    )
+    if case == "cost_raises":
+        real_cost = ai2_router.usage_cost_krw
+
+        def fail(_usage):
+            # 호출 전 추정(모델 0회)은 그대로 두고, 호출 뒤 실제 비용 계산만 실패시킨다.
+            if not calls:
+                return real_cost(_usage)
+            raise ValueError(_MARKER)
+
+        monkeypatch.setattr(ai2_router, "usage_cost_krw", fail)
+
+    response = ask()
+    assert response.status_code == 500
+    assert response.json() == {"detail": "AI2 응답 처리에 실패했습니다."}
+    assert len(calls) == 1
+    (row,) = _jsonl_rows(log_dir)
+    assert row["prompt_tokens"] == row["completion_tokens"] == 0
+    assert row["cost_krw"] == 0
+    assert row["elapsed_ms"] == 21
+    assert row["verification"] == "failed"
+    assert row["error"] == "usage_unavailable"
+    content = next(log_dir.glob("ai2-questions-*.jsonl")).read_text(encoding="utf-8")
+    assert _MARKER not in content + response.text
+
+
+class _FakeResponse:
+    def __init__(self, body=b"", error=None):
+        self.body, self.error = body, error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        if self.error is not None:
+            raise self.error
+        return self.body
+
+
+@pytest.mark.parametrize(
+    "case, expected_error",
+    [
+        ("body_list", "response_parse_failed"),
+        ("choices_dict", "response_parse_failed"),
+        ("choices_item_list", "response_parse_failed"),
+        ("connection_reset", "ConnectionResetError: " + _MARKER),
+    ],
+)
+def test_provider_failures_after_request_record_once(local_ask, monkeypatch, case, expected_error):
+    ask, _, _, log_dir = local_ask
+    _stub_rows(monkeypatch)
+    from app.ai2_screen import provider
+
+    bodies = {
+        "body_list": [{"usage": {"prompt_tokens": 7}}],
+        "choices_dict": {"usage": {"prompt_tokens": 1200, "completion_tokens": 43}, "choices": {"x": _MARKER}},
+        "choices_item_list": {"usage": {"prompt_tokens": 1200}, "choices": [[_MARKER]]},
+    }
+    opened = []
+
+    def fake_urlopen(request, timeout):
+        opened.append(request)
+        if case == "connection_reset":
+            return _FakeResponse(error=ConnectionResetError(_MARKER))
+        return _FakeResponse(json.dumps(bodies[case]).encode("utf-8"))
+
+    monkeypatch.setattr(provider, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ai2_router, "call", provider.call)
+
+    response = ask()
+    assert response.status_code == 502
+    assert response.json() == {"detail": "AI2 모델 호출에 실패했습니다."}
+    assert _MARKER not in response.text
+    assert len(opened) == 1
+    (row,) = _jsonl_rows(log_dir)
+    assert row["error"] == expected_error
+    assert row["answer"] == ""
+    if case == "choices_dict":
+        # 해석 가능한 사용량은 살린다.
+        assert row["prompt_tokens"] == 1200 and row["completion_tokens"] == 43
+        assert row["cost_krw"] == round(usage_cost_krw(UsageRecord(prompt_tokens=1200, completion_tokens=43)), 4)
+    elif case == "choices_item_list":
+        assert row["prompt_tokens"] == 1200 and row["completion_tokens"] == 0
+    else:
+        assert row["prompt_tokens"] == row["completion_tokens"] == 0
+        assert row["cost_krw"] == 0
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not json",
+        b"\xff\xfe",
+        json.dumps({"usage": {"prompt_tokens": "many"}, "choices": [{"message": {"content": "ok"}}]}).encode(),
+        json.dumps({"usage": [1, 2], "choices": [{"message": {"content": "ok"}}]}).encode(),
+    ],
+)
+def test_provider_parse_failures_return_result_not_exception(monkeypatch, body):
+    from app.ai2_screen import provider
+
+    monkeypatch.setattr(provider, "urlopen", lambda request, timeout: _FakeResponse(body))
+    result = provider.call(api_key="test-key", messages=[{"role": "user", "content": "x"}])
+    assert result.error == "response_parse_failed"
+    assert result.text is None
+    assert result.usage == UsageRecord()
+
+
+def test_provider_valid_response_unchanged(monkeypatch):
+    from app.ai2_screen import provider
+
+    body = {
+        "usage": {"prompt_tokens": 1200, "completion_tokens": 43, "total_tokens": 1243,
+                  "prompt_tokens_details": {"cached_tokens": 500}},
+        "choices": [{"message": {"content": "답"}}],
+    }
+    monkeypatch.setattr(provider, "urlopen", lambda request, timeout: _FakeResponse(json.dumps(body).encode()))
+    result = provider.call(api_key="test-key", messages=[{"role": "user", "content": "x"}])
+    assert result.error is None
+    assert result.text == "답"
+    assert result.usage == UsageRecord(prompt_tokens=1200, cached_tokens=500, completion_tokens=43, total_tokens=1243)
