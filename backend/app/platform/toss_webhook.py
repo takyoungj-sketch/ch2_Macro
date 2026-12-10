@@ -15,6 +15,7 @@ import binascii
 import hashlib
 import hmac
 import logging
+import math
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -24,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.platform import payment_ledger
 from app.platform.billing_period import KST
-from app.platform.toss_client import TossApiError, get_payment_by_order, log_code
+from app.platform.toss_client import TossApiError, get_payment_by_order, log_code, order_label
 from app.platform.web_subscription import _acquire_billing_lock, _engine_of, _release_billing_lock
 
 _log = logging.getLogger(__name__)
@@ -39,10 +40,6 @@ _CANCEL_STATUSES = frozenset({"CANCELED", "PARTIAL_CANCELED"})
 _NO_CHANGE_STATUSES = frozenset({"READY", "IN_PROGRESS", "WAITING_FOR_DEPOSIT", "DONE", "ABORTED", "EXPIRED"})
 ACTOR = "webhook"
 BASIS = "webhook_lookup"
-
-
-def _tail(order_id: str) -> str:
-    return str(order_id)[-6:]
 
 
 def parse_transmission_time(value: str | None) -> datetime | None:
@@ -124,7 +121,14 @@ def _db_failed(db: Session, exc: BaseException, where: str, *, rolled_back: bool
 
 
 def _is_amount(value, expected: int) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value == int(expected)
+    """금액이 같은 값인지. 불리언 아닌 int, 또는 유한한 정수값 float(10000.0)만 받는다."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value == int(expected)
+    if isinstance(value, float):
+        return math.isfinite(value) and value.is_integer() and int(value) == int(expected)
+    return False
 
 
 def _payment_status_changed(db: Session, order_id, *, now: datetime) -> tuple[int, str]:
@@ -144,12 +148,13 @@ def _payment_status_changed(db: Session, order_id, *, now: datetime) -> tuple[in
     except SQLAlchemyError as exc:
         return _db_failed(db, exc, "ledger_read")
     if row is None:
-        _log.info("toss webhook order not in ledger order=%s", _tail(order_id))
+        _log.info("toss webhook order not in ledger order=%s", order_label(order_id))
         return 200, "unknown_order"
     try:
         payment = get_payment_by_order(order_id)
     except TossApiError as exc:
-        if exc.code == "NOT_FOUND_PAYMENT":
+        # 거래 없음은 HTTP 404 + NOT_FOUND_PAYMENT일 때만. 503 등에 같은 코드가 와도 불명.
+        if exc.status_code == 404 and exc.code == "NOT_FOUND_PAYMENT":
             return 200, "no_payment"
         _log.warning("toss webhook lookup failed status=%s code=%s", exc.status_code, log_code(exc.code))
         return 503, "lookup_unavailable"
@@ -196,7 +201,7 @@ def _payment_status_changed(db: Session, order_id, *, now: datetime) -> tuple[in
         _release_quietly(lock, sub_id)
     if failure is not None:
         return _db_failed(db, failure, "cancel_signal", rolled_back=True)
-    _log.warning("BILLING_REVIEW cancel_signal order=%s", _tail(order_id))
+    _log.warning("BILLING_REVIEW cancel_signal order=%s", order_label(order_id))
     return 200, "cancel_signal"
 
 

@@ -21,12 +21,24 @@ _READ_TIMEOUT = 30.0
 _CHARGE_TIMEOUT = 60.0
 _LOG_CODE = re.compile(r"^[A-Z0-9_]{1,64}$")
 _BILLING_PATH = re.compile(r"(api\.tosspayments\.com/v1/billing/)[^\s\"']+")
+_ORDER_LABEL = re.compile(r"ch2-([0-9]{1,18})-([0-9]{1,20})-([0-9]{8})")
 
 
 def log_code(code: object) -> str:
     """로그에 찍을 토스 오류 코드. 형식에 맞지 않으면 OTHER. 원장에 넣는 값에는 쓰지 않는다."""
     value = str(code) if code is not None else ""
-    return value if _LOG_CODE.match(value) else "OTHER"
+    return value if _LOG_CODE.fullmatch(value) else "OTHER"
+
+
+def order_label(order_id: object) -> str:
+    """로그용 주문 표기 ch2-<구독ID>-...-<YYYYMMDD>. 가운데 마이크로초를 가린다.
+
+    판정은 billing_report.mask_order와 같다(전체 일치, ASCII 숫자). 아니면 foreign-order.
+    """
+    match = _ORDER_LABEL.fullmatch(order_id) if isinstance(order_id, str) else None
+    if not match:
+        return "foreign-order"
+    return f"ch2-{match.group(1)}-...-{match.group(3)}"
 
 
 class _BillingUrlFilter(logging.Filter):

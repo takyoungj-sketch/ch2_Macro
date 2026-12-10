@@ -88,12 +88,20 @@ def _log_google_authorize_url(url: str, params: dict[str, str]) -> None:
 
 def _log_google_http_response(label: str, response: httpx.Response) -> None:
     body = response.text or ""
-    logged_body = _redact_oauth_body(body) if "token" in label else body[:2000]
+    if "token" in label:
+        _log.info(
+            "Google OAuth %s endpoint | status=%s body=%s",
+            label,
+            response.status_code,
+            _redact_oauth_body(body),
+        )
+        return
+    # 사용자 정보 응답(이메일·이름·사진 주소)은 성공·실패 모두 본문을 남기지 않는다(FN-017 F-08).
     _log.info(
-        "Google OAuth %s endpoint | status=%s body=%s",
+        "Google OAuth %s endpoint | status=%s body_len=%s",
         label,
         response.status_code,
-        logged_body,
+        len(body),
     )
 
 

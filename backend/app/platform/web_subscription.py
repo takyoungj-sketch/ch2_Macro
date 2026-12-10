@@ -28,6 +28,7 @@ from app.platform.toss_client import (
     delete_billing_key,
     get_payment_by_order,
     issue_billing_key,
+    order_label,
 )
 
 _log = logging.getLogger(__name__)
@@ -484,7 +485,7 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
             if kind == "approved":
                 payment_ledger.flag_approval_after_void(db, order_id, at=now, basis="lookup")
                 db.commit()
-            _log.warning("BILLING_REVIEW void_order sub_id=%s order=%s", sub_id, order_id[-6:])
+            _log.warning("BILLING_REVIEW void_order sub_id=%s order=%s", sub_id, order_label(order_id))
             return "blocked"
         cancel = bool(row["cancel_at_period_end"])
         if kind == "absent" and cancel:
@@ -497,7 +498,7 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
             db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR UPDATE"), {"uid": int(row["user_id"])})
             if payment_ledger.has_open_review(db, int(row["user_id"]), current_order_id=order_id):
                 db.rollback()
-                _log.warning("BILLING_REVIEW blocked sub_id=%s order=%s", sub_id, order_id[-6:])
+                _log.warning("BILLING_REVIEW blocked sub_id=%s order=%s", sub_id, order_label(order_id))
                 return "blocked"
         # 원장 행은 이미 일어난 결제(승인·실패)를 확인했거나 승인 호출 직전일 때만 만든다.
         # 원장은 승인 호출보다 먼저 커밋한다. 조회가 불명이면 있는 행만 갱신한다.
@@ -566,7 +567,10 @@ def _lookup(order_id: str) -> tuple[str, dict | None]:
     try:
         payment = get_payment_by_order(order_id)
     except TossApiError as exc:
-        return interpret_lookup(error_code=exc.code), None
+        # 거래 없음은 HTTP 404 + NOT_FOUND_PAYMENT일 때만. 장애 응답에 같은 코드가 와도 불명(새 승인 호출 금지).
+        if exc.status_code == 404 and exc.code == "NOT_FOUND_PAYMENT":
+            return "absent", None
+        return "unknown", None
     except httpx.TransportError:
         return "unknown", None
     echoed = payment.get("orderId") if isinstance(payment, dict) else None
@@ -620,13 +624,29 @@ def _acquire_billing_lock(engine: Engine, sub_id: int):
 
 
 def _release_billing_lock(conn, sub_id: int) -> None:
+    """예외를 밖으로 올리지 않는다. 해제 SQL이 실패하면 세션 잠금이 남았을 수 있으니 연결을 풀에 돌려주지 않고 버린다."""
     try:
-        conn.execute(
+        released = conn.execute(
             text("SELECT pg_advisory_unlock(:ns, CAST(:sid AS integer))"),
             {"ns": ADVISORY_NS, "sid": int(sub_id)},
-        )
-    finally:
+        ).scalar()
+    except Exception as exc:  # noqa: BLE001 - 끝난 결제 처리 결과를 예외로 덮지 않는다
+        _log.error("billing lock release failed sub_id=%s type=%s", sub_id, type(exc).__name__)
+        try:
+            conn.invalidate()
+        except Exception as inv_exc:  # noqa: BLE001
+            _log.error("billing lock invalidate failed sub_id=%s type=%s", sub_id, type(inv_exc).__name__)
+        try:
+            conn.close()
+        except Exception as close_exc:  # noqa: BLE001
+            _log.error("billing lock close failed sub_id=%s type=%s", sub_id, type(close_exc).__name__)
+        return
+    if released is False:
+        _log.warning("billing lock not held at release sub_id=%s", sub_id)
+    try:
         conn.close()
+    except Exception as close_exc:  # noqa: BLE001
+        _log.error("billing lock close failed sub_id=%s type=%s", sub_id, type(close_exc).__name__)
 
 
 def _mark_unknown(db: Session, order_id: str, now: datetime, *, basis: str, reason: str) -> None:

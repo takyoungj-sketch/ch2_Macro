@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import time
@@ -150,16 +149,12 @@ def verify_play_purchase(
 
 @router.post("/play/rtdn")
 async def play_rtdn_webhook(request: Request, db: Session = Depends(get_platform_db)):
-    """Google Play Real-time Developer Notifications — 로그만 (권한 회수는 Play API 연동 후)."""
+    """Google Play Real-time Developer Notifications — 받은 길이만 남긴다(권한 회수는 Play API 연동 후).
+
+    인증 없이 열린 경로다. 알림에 구매 토큰이 실릴 수 있어 본문은 해석하지도 로그에 쓰지도 않는다(FN-017 F-17).
+    """
     raw = await request.body()
-    try:
-        envelope = json.loads(raw)
-        data_b64 = envelope.get("message", {}).get("data")
-        if data_b64:
-            payload = json.loads(base64.b64decode(data_b64))
-            _log.info("Play RTDN: %s", payload.get("subscriptionNotification", payload))
-    except Exception as exc:
-        _log.warning("RTDN parse error: %s", exc)
+    _log.info("Play RTDN received bytes=%s", len(raw))
     return {"ok": True}
 
 
