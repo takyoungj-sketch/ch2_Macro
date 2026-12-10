@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from typing import Annotated
 
@@ -128,12 +129,16 @@ async def ask(
         raise HTTPException(503, "AI2 모델이 설정되지 않았습니다.")
 
     result = call(api_key=settings.openai_api_key.strip(), messages=messages, max_output_tokens=_MAX_OUTPUT_TOKENS)
-    cost = usage_cost_krw(result.usage)
+    # 모델 요청을 보낸 뒤에는 어떤 실패에도 JSONL을 정확히 한 줄 남긴다.
+    # finally의 기록 인자는 여기서 미리 안전한 값으로 만들어 둔다(계산 자체가 실패하지 않게).
+    used_prompt, used_completion, cost, elapsed_ms, usage_ok = _recorded_usage(result)
     response = None
     recorded_answer = None
     recorded_status = "failed"
-    recorded_error = "response_processing_failed"
+    recorded_error = "response_processing_failed" if usage_ok else "usage_unavailable"
     try:
+        if not usage_ok:
+            raise ValueError("usage_unavailable")
         answer = result.text or ""
         verification, matched_rows = verify_answer(answer, evidence_context, rows=model_row_lookup(rows))
         answer_row_lookup = {
@@ -178,30 +183,59 @@ async def ask(
                 ),
                 verification=verification,
                 usage=Ai2Usage(
-                    prompt_tokens=result.usage.prompt_tokens,
-                    completion_tokens=result.usage.completion_tokens,
+                    prompt_tokens=used_prompt,
+                    completion_tokens=used_completion,
                     estimated_krw=round(cost, 4),
-                    elapsed_ms=result.elapsed_ms,
+                    elapsed_ms=elapsed_ms,
                     budget_warning=budget_warning,
                 ),
                 row_lookup=answer_row_lookup,
             )
         recorded_answer = answer
         recorded_status = verification.status
-        recorded_error = result.error
+        recorded_error = result.error if result.error is None or isinstance(result.error, str) else "response_processing_failed"
     except Exception:
         raise HTTPException(500, "AI2 응답 처리에 실패했습니다.") from None
     finally:
         log.record(
             request_id=request_id, question=question, answer=recorded_answer, context=context_data,
             row_total=total_rows, row_sent=len(rows), image_count=len(image_data),
-            prompt_tokens=result.usage.prompt_tokens, completion_tokens=result.usage.completion_tokens,
-            cost_krw=cost, elapsed_ms=result.elapsed_ms, verification=recorded_status, error=recorded_error,
+            prompt_tokens=used_prompt, completion_tokens=used_completion,
+            cost_krw=cost, elapsed_ms=elapsed_ms, verification=recorded_status, error=recorded_error,
             sensitive_values=log_sensitive_values,
         )
     if response is None:
         raise HTTPException(502, "AI2 모델 호출에 실패했습니다.")
     return response
+
+
+def _is_count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _recorded_usage(result: object) -> tuple[int, int, float, int, bool]:
+    """모델 결과에서 기록할 사용량·비용·소요시간을 꺼낸다. 예외를 내지 않는다.
+
+    사용량을 알 수 없거나 비용 계산이 실패하면 추정하지 않고 0을 돌려주며 마지막 값이 False다.
+    """
+    try:
+        elapsed = getattr(result, "elapsed_ms", 0)
+        elapsed_ms = elapsed if _is_count(elapsed) and elapsed >= 0 else 0
+    except Exception:
+        elapsed_ms = 0
+    try:
+        usage = getattr(result, "usage", None)
+        if not isinstance(usage, UsageRecord):
+            raise TypeError
+        prompt, cached, completion = usage.prompt_tokens, usage.cached_tokens, usage.completion_tokens
+        if not all(_is_count(value) for value in (prompt, cached, completion)):
+            raise TypeError
+        cost = float(usage_cost_krw(usage))
+        if not math.isfinite(cost):
+            raise ValueError
+    except Exception:
+        return 0, 0, 0.0, elapsed_ms, False
+    return prompt, completion, cost, elapsed_ms, True
 
 
 async def _read_transaction_view(request: Request) -> bytes | object | None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -13,6 +14,7 @@ from .usage import UsageRecord
 
 
 MODEL = "gpt-6-luna"
+_PARSE_FAILED = "response_parse_failed"
 
 
 @dataclass(frozen=True)
@@ -44,16 +46,34 @@ def call(
     started = time.perf_counter()
     try:
         with urlopen(request, timeout=timeout) as response:
-            data = json.loads(response.read().decode("utf-8"))
+            raw = response.read()
     except HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+        except (OSError, HTTPException):
+            detail = ""
         return ProviderResult(UsageRecord(), _elapsed(started), None, f"HTTP {exc.code}: {detail}")
-    except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+    except (URLError, OSError, HTTPException) as exc:
+        # URLError·TimeoutError·ConnectionResetError·RemoteDisconnected·IncompleteRead 등 연결·읽기 실패.
         return ProviderResult(UsageRecord(), _elapsed(started), None, type(exc).__name__ + ": " + str(exc)[:300])
-    usage = UsageRecord.from_api(data.get("usage"))
-    choices = data.get("choices") or []
-    content = (choices[0].get("message") or {}).get("content") if choices else None
-    return ProviderResult(usage, _elapsed(started), str(content) if content is not None else None)
+    # 응답을 받은 뒤의 해석 실패는 예외 대신 결과로 돌려준다(비용이 이미 나갔을 수 있으므로).
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return ProviderResult(UsageRecord(), _elapsed(started), None, _PARSE_FAILED)
+    try:
+        usage = UsageRecord.from_api(data.get("usage"))
+    except Exception:
+        usage = None
+    try:
+        choices = data.get("choices") or []
+        content = (choices[0].get("message") or {}).get("content") if choices else None
+        text = str(content) if content is not None else None
+    except Exception:
+        return ProviderResult(usage or UsageRecord(), _elapsed(started), None, _PARSE_FAILED)
+    if usage is None:
+        return ProviderResult(UsageRecord(), _elapsed(started), None, _PARSE_FAILED)
+    return ProviderResult(usage, _elapsed(started), text)
 
 
 def _elapsed(started: float) -> int:
