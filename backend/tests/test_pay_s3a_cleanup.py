@@ -221,30 +221,15 @@ def test_renewal_result_stays_approved_when_release_fails(db, platform, monkeypa
     assert _can_lock_elsewhere(platform["engine"], sub_id)
 
 
-# ---------------------------------------------------------------- 3. 금액 소수 표기
+# ---------------------------------------------------------------- 3. 금액 확인은 변경 전 그대로(FIX1)
 
-@pytest.mark.parametrize("value", [10000, 10000.0])
-def test_amount_accepts_same_integer_value(value):
-    assert toss_webhook._is_amount(value, 10000) is True
-
-
-@pytest.mark.parametrize(
-    "value", ["10000", True, False, None, float("nan"), float("inf"), float("-inf"), 10000.5, 9999, 0, [10000]]
-)
-def test_amount_rejects_other_values(value):
-    assert toss_webhook._is_amount(value, 10000) is False
-
-
-def test_cancel_signal_with_decimal_total_flags_review(db, hook, monkeypatch):
-    _, _, order_id = _approved_member(db, monkeypatch)
-    monkeypatch.setattr(
-        toss_webhook, "get_payment_by_order",
-        lambda oid: {"status": "CANCELED", "totalAmount": 10000.0, "orderId": oid},
-    )
-    response = hook(_payment_event(order_id))
-    assert response.status_code == 200 and response.json()["result"] == "cancel_signal"
-    (row,) = _ledger(db)
-    assert row["review_needed"] is True
+def test_amount_accepts_only_exact_int_after_revert():
+    """소수 표기 허용을 뺐다. JSON 해석 결과 float이면 같은 값처럼 보여도 거부한다."""
+    parsed = json.loads('{"a": 10000.0, "b": 9999.9999999999999, "c": 1e4, "d": 10000}')
+    assert parsed["b"] == 10000.0  # 해석에서 반올림되는 값
+    assert toss_webhook._is_amount(parsed["d"], 10000) is True
+    for key in ("a", "b", "c"):
+        assert toss_webhook._is_amount(parsed[key], 10000) is False, key
 
 
 # ---------------------------------------------------------------- 4. 로그 코드 전체 일치
@@ -345,6 +330,20 @@ def test_token_log_unchanged(caplog, label):
     expected = f"Google OAuth {label} endpoint | status=200 body={auth_router._redact_oauth_body(body)}"
     assert [r.getMessage() for r in caplog.records] == [expected]
     assert "MARKER-ACCESS" not in caplog.text and "MARKER-ID" not in caplog.text
+
+
+@pytest.mark.parametrize("label", ["token", "kakao-token", "userinfo", "kakao-userinfo", "new-token", "other"])
+def test_only_two_named_token_labels_use_redacted_body(caplog, label):
+    body = json.dumps({"access_token": "MARKER-ACCESS", "email": USERINFO_MARKERS[0], "expires_in": 3600})
+    with caplog.at_level(logging.INFO, logger="app.platform.auth_router"):
+        auth_router._log_google_http_response(label, httpx.Response(200, text=body))
+    if label in ("token", "kakao-token"):
+        expected = f"Google OAuth {label} endpoint | status=200 body={auth_router._redact_oauth_body(body)}"
+    else:
+        expected = f"Google OAuth {label} endpoint | status=200 body_len={len(body)}"
+        assert USERINFO_MARKERS[0] not in caplog.text
+    assert [r.getMessage() for r in caplog.records] == [expected]
+    assert "MARKER-ACCESS" not in caplog.text
 
 
 # ---------------------------------------------------------------- 7. Play RTDN 본문을 로그에 쓰지 않는다

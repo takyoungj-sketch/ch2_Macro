@@ -88,7 +88,7 @@ def _log_google_authorize_url(url: str, params: dict[str, str]) -> None:
 
 def _log_google_http_response(label: str, response: httpx.Response) -> None:
     body = response.text or ""
-    if "token" in label:
+    if label in {"token", "kakao-token"}:
         _log.info(
             "Google OAuth %s endpoint | status=%s body=%s",
             label,

@@ -15,7 +15,6 @@ import binascii
 import hashlib
 import hmac
 import logging
-import math
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -121,14 +120,7 @@ def _db_failed(db: Session, exc: BaseException, where: str, *, rolled_back: bool
 
 
 def _is_amount(value, expected: int) -> bool:
-    """금액이 같은 값인지. 불리언 아닌 int, 또는 유한한 정수값 float(10000.0)만 받는다."""
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, int):
-        return value == int(expected)
-    if isinstance(value, float):
-        return math.isfinite(value) and value.is_integer() and int(value) == int(expected)
-    return False
+    return isinstance(value, int) and not isinstance(value, bool) and value == int(expected)
 
 
 def _payment_status_changed(db: Session, order_id, *, now: datetime) -> tuple[int, str]:
