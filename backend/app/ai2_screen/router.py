@@ -139,6 +139,8 @@ async def ask(
     try:
         if not usage_ok:
             raise ValueError("usage_unavailable")
+        # 호출 결과의 판정은 여기서 한 번 정하고, 응답 분기와 기록이 같은 값을 쓴다.
+        provider_error = _provider_error(result.error)
         answer = result.text or ""
         verification, matched_rows = verify_answer(answer, evidence_context, rows=model_row_lookup(rows))
         answer_row_lookup = {
@@ -171,7 +173,7 @@ async def ask(
                 )
             )
             verification.status = "warning"
-        if not result.error:
+        if not provider_error:
             response = Ai2AskResponse(
                 request_id=request_id,
                 answer=answer,
@@ -193,7 +195,7 @@ async def ask(
             )
         recorded_answer = answer
         recorded_status = verification.status
-        recorded_error = result.error if result.error is None or isinstance(result.error, str) else "response_processing_failed"
+        recorded_error = provider_error
     except Exception:
         raise HTTPException(500, "AI2 응답 처리에 실패했습니다.") from None
     finally:
@@ -213,10 +215,17 @@ def _is_count(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _provider_error(error: object) -> str | None:
+    """공급자 오류 값을 정규화한다. None·문자열은 그대로, 그 밖 타입은 참·거짓과 무관하게 실패."""
+    if error is None or isinstance(error, str):
+        return error
+    return "response_processing_failed"
+
+
 def _recorded_usage(result: object) -> tuple[int, int, float, int, bool]:
     """모델 결과에서 기록할 사용량·비용·소요시간을 꺼낸다. 예외를 내지 않는다.
 
-    사용량을 알 수 없거나 비용 계산이 실패하면 추정하지 않고 0을 돌려주며 마지막 값이 False다.
+    사용량을 알 수 없거나(음수 포함) 비용 계산이 실패하면 추정하지 않고 0을 돌려주며 마지막 값이 False다.
     """
     try:
         elapsed = getattr(result, "elapsed_ms", 0)
@@ -228,7 +237,7 @@ def _recorded_usage(result: object) -> tuple[int, int, float, int, bool]:
         if not isinstance(usage, UsageRecord):
             raise TypeError
         prompt, cached, completion = usage.prompt_tokens, usage.cached_tokens, usage.completion_tokens
-        if not all(_is_count(value) for value in (prompt, cached, completion)):
+        if not all(_is_count(value) and value >= 0 for value in (prompt, cached, completion)):
             raise TypeError
         cost = float(usage_cost_krw(usage))
         if not math.isfinite(cost):

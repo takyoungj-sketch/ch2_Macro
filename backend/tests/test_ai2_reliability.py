@@ -352,3 +352,57 @@ def test_provider_valid_response_unchanged(monkeypatch):
     assert result.error is None
     assert result.text == "답"
     assert result.usage == UsageRecord(prompt_tokens=1200, cached_tokens=500, completion_tokens=43, total_tokens=1243)
+
+
+@pytest.mark.parametrize("field", ["prompt_tokens", "cached_tokens", "completion_tokens"])
+def test_negative_usage_is_unavailable(local_ask, monkeypatch, field):
+    ask, _, _, log_dir = local_ask
+    _stub_rows(monkeypatch)
+    calls = []
+    values = {"prompt_tokens": 1200, "cached_tokens": 0, "completion_tokens": 43, field: -1}
+    monkeypatch.setattr(
+        ai2_router, "call", lambda **kw: calls.append(1) or ProviderResult(UsageRecord(**values), 21, "합성 답변 " + _MARKER)
+    )
+
+    response = ask()
+    assert response.status_code == 500
+    assert response.json() == {"detail": "AI2 응답 처리에 실패했습니다."}
+    assert len(calls) == 1
+    (row,) = _jsonl_rows(log_dir)
+    assert row["prompt_tokens"] == row["completion_tokens"] == 0
+    assert row["cost_krw"] == 0
+    assert row["verification"] == "failed"
+    assert row["error"] == "usage_unavailable"
+    assert _MARKER not in response.text
+
+
+@pytest.mark.parametrize("error", [[], {}, set(), 0], ids=["list", "dict", "set", "zero"])
+def test_non_string_provider_error_is_failure_in_response_and_log(local_ask, monkeypatch, error):
+    ask, _, usage, log_dir = local_ask
+    _stub_rows(monkeypatch)
+    calls = []
+    monkeypatch.setattr(
+        ai2_router, "call", lambda **kw: calls.append(1) or ProviderResult(usage, 21, "합성 답변 " + _MARKER, error)
+    )
+
+    response = ask()
+    assert response.status_code == 502
+    assert response.json() == {"detail": "AI2 모델 호출에 실패했습니다."}
+    assert _MARKER not in response.text
+    assert len(calls) == 1
+    (row,) = _jsonl_rows(log_dir)
+    assert row["error"] == "response_processing_failed"
+    assert row["prompt_tokens"] == 1200 and row["completion_tokens"] == 43
+    assert row["cost_krw"] == round(usage_cost_krw(usage), 4)
+
+
+def test_empty_string_provider_error_keeps_existing_behavior(local_ask, monkeypatch):
+    ask, _, usage, log_dir = local_ask
+    _stub_rows(monkeypatch)
+    monkeypatch.setattr(ai2_router, "call", lambda **kw: ProviderResult(usage, 21, "합성 답변", ""))
+
+    response = ask()
+    assert response.status_code == 200
+    (row,) = _jsonl_rows(log_dir)
+    assert row["error"] == ""
+    assert row["verification"] == "pass"
