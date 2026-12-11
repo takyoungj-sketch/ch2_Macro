@@ -219,6 +219,7 @@ class Settings(BaseSettings):
     ch2_entitlement_mode: Literal["legacy", "v2"] = Field(default="legacy", validation_alias="CH2_ENTITLEMENT_MODE")
     ch2_deploy_env: Literal["production", "local", "test"] = Field(default="production", validation_alias="CH2_DEPLOY_ENV")
     ch2_billing_paused: bool = Field(default=False, validation_alias="CH2_BILLING_PAUSED")
+    ch2_billing_resumed_at: str = Field(default="", validation_alias="CH2_BILLING_RESUMED_AT")
 
     @property
     def cors_origins_list(self) -> list[str]:

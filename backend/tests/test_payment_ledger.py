@@ -359,6 +359,10 @@ def test_unknown_lookup_updates_an_existing_row(db, monkeypatch):
     assert [item["to"] for item in row["history"]] == ["attempted", "unknown"]
 
 
+def _delete_key_fails(billing_key):
+    raise TossApiError(500, '{"code":"SYNTHETIC_DELETE_FAILURE"}')
+
+
 def _lost_then_cancel(db, monkeypatch):
     _patch(monkeypatch, _not_found, _charge_lost)
     user_id, sub_id = _due_sub(db)
@@ -367,6 +371,8 @@ def _lost_then_cancel(db, monkeypatch):
     db.rollback()
     assert ws.set_cancel_at_period_end(db, user_id, True)
     _patch(monkeypatch, _not_found, _cannot_charge)
+    # PAY-S3B 준비: 가짜 토스의 빌링키 삭제가 실패해 키가 DB에 남는다(되살리기 시험이 그 키를 쓴다).
+    monkeypatch.setattr(ws, "delete_billing_key", _delete_key_fails)
     return sub_id, snapshot
 
 

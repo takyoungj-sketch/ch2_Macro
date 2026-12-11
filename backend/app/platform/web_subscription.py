@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -59,6 +60,44 @@ _DECLINE_CODES = frozenset({
     "EXCEED_MAX_AUTH_COUNT",
     "KYC_BLOCKED",
 })
+
+
+_STAMP = re.compile(r"[0-9T:+\-. Z]{1,40}")
+OVERDUE_LIMIT = timedelta(hours=48)
+
+
+def billing_resumed_at() -> datetime | None:
+    """CH2_BILLING_RESUMED_AT 해석. 비면 None, 형식 오류면 ValueError.
+
+    규칙은 billing_report._resumed_at와 같다(앞뒤 공백 제거, 허용 글자 전체 일치, fromisoformat, 시간대 필수).
+    """
+    raw = (settings.ch2_billing_resumed_at or "").strip()
+    if not raw:
+        return None
+    if not _STAMP.fullmatch(raw):
+        raise ValueError("resumed_at_invalid")
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError("resumed_at_invalid") from exc
+    if parsed.tzinfo is None:
+        raise ValueError("resumed_at_invalid")
+    return parsed
+
+
+def billing_gate(now: datetime | None = None) -> str:
+    """새 출금(신청·갱신)을 열어도 되는가. open이 아니면 막는다."""
+    if settings.ch2_billing_paused:
+        return "paused"
+    try:
+        resumed = billing_resumed_at()
+    except ValueError:
+        return "resumed_at_invalid"
+    if resumed is None:
+        return "resumed_at_unset"
+    if resumed > aware(now or datetime.now(timezone.utc)):
+        return "resumed_at_future"
+    return "open"
 
 
 def period_end_monthly(now: datetime | None = None) -> datetime:
@@ -271,7 +310,13 @@ def activate_with_billing_key(
     if not billing_key:
         raise ValueError("billing_key_missing")
 
+    discarded = False
+
     def discard_issued_key() -> None:
+        nonlocal discarded
+        if discarded:
+            return
+        discarded = True
         try:
             delete_billing_key(billing_key)
         except Exception as exc:  # noqa: BLE001 - cleanup must not replace the user-facing result
@@ -280,45 +325,56 @@ def activate_with_billing_key(
             _log.warning("orphan Toss billing key cleanup failed status=%s code=%s", status, log_code(code))
 
     due = trial_end if now < trial_end else now
-    db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR UPDATE"), {"uid": user_id})
-    open_row = db.execute(
-        text(
-            """
-            SELECT id FROM subscriptions
-            WHERE user_id = :uid AND id <> :sid AND source = 'web_toss'
-              AND (
-                status = 'active'
-                OR (status = 'pending' AND toss_billing_key IS NOT NULL AND toss_billing_key <> '')
-              )
-            LIMIT 1
-            """
-        ),
-        {"uid": user_id, "sid": int(row["id"])},
-    ).first()
-    if open_row:
-        db.rollback()
+    try:
+        db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR UPDATE"), {"uid": user_id})
+        open_row = db.execute(
+            text(
+                """
+                SELECT id FROM subscriptions
+                WHERE user_id = :uid AND id <> :sid AND source = 'web_toss'
+                  AND (
+                    status = 'active'
+                    OR (status = 'pending' AND toss_billing_key IS NOT NULL AND toss_billing_key <> '')
+                  )
+                LIMIT 1
+                """
+            ),
+            {"uid": user_id, "sid": int(row["id"])},
+        ).first()
+        if open_row:
+            db.rollback()
+            discard_issued_key()
+            raise ValueError("already_subscribed")
+        if payment_ledger.has_open_review(db, user_id):
+            db.rollback()
+            discard_issued_key()
+            raise ValueError("payment_in_progress")
+        saved = db.execute(
+            text(
+                """
+                UPDATE subscriptions
+                SET toss_billing_key = :bk, next_billing_at = :due, updated_at = now()
+                WHERE id = :sid AND user_id = :uid AND source = 'web_toss' AND status = 'pending'
+                  AND (toss_billing_key IS NULL OR toss_billing_key = '')
+                """
+            ),
+            {"bk": billing_key, "due": due, "sid": int(row["id"]), "uid": user_id},
+        )
+        if saved.rowcount != 1:
+            db.rollback()
+            discard_issued_key()
+            raise ValueError("already_subscribed")
+        db.commit()
+    except ValueError:
+        raise
+    except Exception:
+        # 저장 커밋 전 DB 오류. 발급된 키가 토스에만 남지 않게 지우고 같은 예외를 올린다.
+        try:
+            db.rollback()
+        except Exception as rollback_exc:  # noqa: BLE001 - 원래 예외를 올린다
+            _log.error("activate rollback failed type=%s", type(rollback_exc).__name__)
         discard_issued_key()
-        raise ValueError("already_subscribed")
-    if payment_ledger.has_open_review(db, user_id):
-        db.rollback()
-        discard_issued_key()
-        raise ValueError("payment_in_progress")
-    saved = db.execute(
-        text(
-            """
-            UPDATE subscriptions
-            SET toss_billing_key = :bk, next_billing_at = :due, updated_at = now()
-            WHERE id = :sid AND user_id = :uid AND source = 'web_toss' AND status = 'pending'
-              AND (toss_billing_key IS NULL OR toss_billing_key = '')
-            """
-        ),
-        {"bk": billing_key, "due": due, "sid": int(row["id"]), "uid": user_id},
-    )
-    if saved.rowcount != 1:
-        db.rollback()
-        discard_issued_key()
-        raise ValueError("already_subscribed")
-    db.commit()
+        raise
     if now < trial_end:
         return {"id": int(row["id"]), "outcome": "scheduled"}
     outcome = _process_due(db, int(row["id"]), now)
@@ -418,6 +474,12 @@ def renew_due_subscriptions(db: Session, *, now: datetime | None = None) -> int:
     renewal_errors(오류 건수)를 붙인다.
     """
     now = aware(now or datetime.now(timezone.utc))
+    gate = billing_gate(now)
+    if gate != "open":
+        # 갱신 전체 거절. 구독을 읽지도, 토스를 부르지도 않는다.
+        _log.error("BILLING_BLOCKED gate=%s", gate)
+        return 0
+    _expire_keyless_active(db, now)
     ids = db.execute(
         text(
             """
@@ -451,6 +513,26 @@ def renew_due_subscriptions(db: Session, *, now: datetime | None = None) -> int:
         first.renewal_errors = len(failures)  # type: ignore[attr-defined]
         raise first
     return granted
+
+
+def _expire_keyless_active(db: Session, now: datetime) -> None:
+    """빌링키가 지워진 active 구독을 기간이 끝난 뒤 expired로 닫는다. 토스·원장·이용권은 건드리지 않는다."""
+    closed = db.execute(
+        text(
+            """
+            UPDATE subscriptions
+            SET status = 'expired', updated_at = now()
+            WHERE source = 'web_toss' AND status = 'active'
+              AND (toss_billing_key IS NULL OR toss_billing_key = '')
+              AND current_period_end IS NOT NULL AND current_period_end <= :now
+            """
+        ),
+        {"now": now},
+    )
+    count = closed.rowcount or 0
+    db.commit()
+    if count >= 1:
+        _log.info("renew expired keyless active subscriptions count=%s", count)
 
 
 def _process_due(db: Session, sub_id: int, now: datetime) -> str:
@@ -488,11 +570,27 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
             _log.warning("BILLING_REVIEW void_order sub_id=%s order=%s", sub_id, order_label(order_id))
             return "blocked"
         cancel = bool(row["cancel_at_period_end"])
-        if kind == "absent" and cancel:
-            _mark_expired(db, row, order_id, now)
-            return "expired"
         if kind == "absent":
-            # 새 승인 호출 직전. 회원 행 잠금 → 확인 필요 판정 → 시도 기록 → 커밋을 한 트랜잭션으로 한다.
+            # 새 출금 허용 조건(설계 §3.1). 순서: 문 → 해지 예약 → 재개 전 → 48시간 → 확인 필요 잠금 → 재확인.
+            gate = billing_gate(now)
+            if gate != "open":
+                _log.error("BILLING_BLOCKED gate=%s sub_id=%s", gate, sub_id)
+                return "blocked"
+            if cancel:
+                if _mark_expired(db, row, order_id, now):
+                    _drop_billing_key(db, sub_id, billing_key)
+                return "expired"
+            resumed = billing_resumed_at()
+            reason = None
+            if resumed is not None and due < resumed:
+                reason = "before_resume"
+            elif now - due > OVERDUE_LIMIT:
+                reason = "overdue_48h"
+            if reason is not None:
+                if _mark_expired(db, row, order_id, now, reason=reason, require_cancel=False):
+                    _drop_billing_key(db, sub_id, billing_key)
+                return "expired"
+            # 새 승인 호출 직전. 회원 행 잠금 → 확인 필요 판정 → 재확인 → 시도 기록 → 커밋을 한 트랜잭션으로 한다.
             # 웹훅의 취소 반영도 같은 회원 행을 잡으므로 둘 중 먼저 커밋한 쪽이 이긴다.
             # 시도 커밋이 먼저면 이 주문의 승인 호출은 나가고, 신호는 다음 주문부터 막는다.
             db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR UPDATE"), {"uid": int(row["user_id"])})
@@ -500,6 +598,30 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
                 db.rollback()
                 _log.warning("BILLING_REVIEW blocked sub_id=%s order=%s", sub_id, order_label(order_id))
                 return "blocked"
+            # 조회(최대 30초) 동안 바뀐 해지 예약·상태·빌링키를 시도 기록 전에 다시 본다.
+            fresh = db.execute(
+                text(
+                    """
+                    SELECT status, next_billing_at, cancel_at_period_end, toss_billing_key
+                    FROM subscriptions WHERE id = :sid
+                    """
+                ),
+                {"sid": sub_id},
+            ).mappings().first()
+            if (
+                fresh is None
+                or str(fresh["status"]) != str(row["status"])
+                or fresh["next_billing_at"] is None
+                or aware(fresh["next_billing_at"]) != due
+                or str(fresh["toss_billing_key"] or "") != billing_key
+            ):
+                db.rollback()
+                return "skipped"
+            if bool(fresh["cancel_at_period_end"]):
+                db.rollback()
+                if _mark_expired(db, row, order_id, now):
+                    _drop_billing_key(db, sub_id, billing_key)
+                return "expired"
         # 원장 행은 이미 일어난 결제(승인·실패)를 확인했거나 승인 호출 직전일 때만 만든다.
         # 원장은 승인 호출보다 먼저 커밋한다. 조회가 불명이면 있는 행만 갱신한다.
         if kind != "unknown":
@@ -524,7 +646,8 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
             granted = _grant(db, row, order_id, payment=payment, basis="lookup", now=now)
             return "approved" if granted else "unknown"
         if kind == "declined":
-            _mark_past_due(db, row, order_id, basis="lookup", code=_failure_code(payment), now=now)
+            if _mark_past_due(db, row, order_id, basis="lookup", code=_failure_code(payment), now=now):
+                _drop_billing_key(db, sub_id, billing_key)
             return "declined"
         try:
             payment = charge_billing(
@@ -538,7 +661,8 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
             )
         except TossApiError as exc:
             if interpret_charge_failure(exc.status_code, exc.code) == "declined":
-                _mark_past_due(db, row, order_id, basis="charge_response", code=str(exc.code), now=now)
+                if _mark_past_due(db, row, order_id, basis="charge_response", code=str(exc.code), now=now):
+                    _drop_billing_key(db, sub_id, billing_key)
                 return "declined"
             _mark_unknown(
                 db, order_id, now, basis="charge_response", reason=exc.code or f"http_{exc.status_code}"
@@ -554,7 +678,8 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
             granted = _grant(db, row, order_id, payment=payment, basis="charge_response", now=now)
             return "approved" if granted else "unknown"
         if charged == "declined":
-            _mark_past_due(db, row, order_id, basis="charge_response", code=_failure_code(payment), now=now)
+            if _mark_past_due(db, row, order_id, basis="charge_response", code=_failure_code(payment), now=now):
+                _drop_billing_key(db, sub_id, billing_key)
             return "declined"
         _mark_unknown(db, order_id, now, basis="charge_response", reason="unconfirmed_response")
         _warn_if_stale(sub_id, order_id, due, now)
@@ -745,8 +870,9 @@ def _keep_approval(db: Session, order_id: str, reason: str, evidence: dict) -> N
     db.commit()
 
 
-def _mark_past_due(db: Session, row, order_id: str, *, basis: str, code: str, now: datetime) -> None:
-    db.execute(
+def _mark_past_due(db: Session, row, order_id: str, *, basis: str, code: str, now: datetime) -> bool:
+    """확실한 실패를 반영한다. 구독 행이 실제로 past_due가 됐으면 True."""
+    updated = db.execute(
         text(
             """
             UPDATE subscriptions
@@ -758,24 +884,79 @@ def _mark_past_due(db: Session, row, order_id: str, *, basis: str, code: str, no
     )
     payment_ledger.record_declined(db, order_id, at=now, basis=basis, code=code)
     db.commit()
+    return updated.rowcount == 1
 
 
-def _mark_expired(db: Session, row, order_id: str, now: datetime) -> None:
+def _mark_expired(
+    db: Session,
+    row,
+    order_id: str,
+    now: datetime,
+    *,
+    reason: str = "absent_confirmed_cancel",
+    require_cancel: bool = True,
+) -> bool:
+    """청구 없이 expired로 닫는다. 구독 행이 실제로 바뀌었으면 True.
+
+    해지 예약 길은 cancel_at_period_end = TRUE를 조건으로 하고, 재개 전·48시간 길(require_cancel=False)은
+    id·status·next_billing_at만 본다.
+    """
+    cancel_clause = "AND cancel_at_period_end = TRUE" if require_cancel else ""
     updated = db.execute(
         text(
-            """
+            f"""
             UPDATE subscriptions
             SET status = 'expired', updated_at = now()
             WHERE id = :sid AND status = :status AND next_billing_at = :due
-              AND cancel_at_period_end = TRUE
+              {cancel_clause}
             """
         ),
         {"sid": int(row["id"]), "status": row["status"], "due": row["next_billing_at"]},
     )
-    if updated.rowcount == 1:
+    applied = updated.rowcount == 1
+    if applied:
         # 이전 시도의 행이 있을 때만 닫힌다. 행이 없으면 만들지 않는다.
-        payment_ledger.record_void(db, order_id, at=now, reason="absent_confirmed_cancel", basis="lookup")
+        payment_ledger.record_void(db, order_id, at=now, reason=reason, basis="lookup")
     db.commit()
+    return applied
+
+
+def _drop_billing_key(db: Session, sub_id: int, billing_key: str) -> None:
+    """끝난 구독(expired·past_due)의 빌링키를 토스에서 지우고, 성공하면 DB에서도 비운다.
+
+    상태·원장 커밋 뒤, 트랜잭션 밖에서(구독 잠금은 쥔 채) 부른다. 실패하면 키를 DB에 두고 로그 한 줄만 남긴다.
+    재시도하지 않고 예외를 올리지 않는다. 빌링키 값은 로그에 쓰지 않는다.
+    """
+    if not billing_key:
+        return
+    try:
+        delete_billing_key(billing_key)
+    except Exception as exc:  # noqa: BLE001 - 결제 처리 결과를 삭제 실패로 덮지 않는다
+        status = exc.status_code if isinstance(exc, TossApiError) else None
+        code = exc.code if isinstance(exc, TossApiError) else None
+        _log.warning(
+            "BILLING_REVIEW billing_key_delete_failed sub_id=%s status=%s code=%s",
+            sub_id, status, log_code(code),
+        )
+        return
+    try:
+        db.execute(
+            text(
+                """
+                UPDATE subscriptions
+                SET toss_billing_key = NULL, updated_at = now()
+                WHERE id = :sid AND toss_billing_key = :bk AND status IN ('expired', 'past_due')
+                """
+            ),
+            {"sid": int(sub_id), "bk": billing_key},
+        )
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("BILLING_REVIEW billing_key_clear_failed sub_id=%s type=%s", sub_id, type(exc).__name__)
+        try:
+            db.rollback()
+        except Exception as rollback_exc:  # noqa: BLE001
+            _log.error("billing key clear rollback failed sub_id=%s type=%s", sub_id, type(rollback_exc).__name__)
 
 
 def _warn_if_stale(sub_id: int, order_id: str, due: datetime, now: datetime) -> None:

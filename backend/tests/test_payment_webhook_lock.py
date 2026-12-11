@@ -308,6 +308,10 @@ def test_held_subscription_lock_is_503_and_changes_nothing(db, platform, hook, m
 
 # ---------------------------------------------------------------- 재검수 재현 2갈래 (새 기대값)
 
+def _delete_key_fails(billing_key):
+    raise TossApiError(500, '{"code":"SYNTHETIC_DELETE_FAILURE"}')
+
+
 def _void_after_renewal(db, monkeypatch):
     user_id, sub_id, previous = _approved_member(db, monkeypatch)
     next_run = FIRST_END + timedelta(seconds=1)
@@ -315,6 +319,8 @@ def _void_after_renewal(db, monkeypatch):
     assert ws._process_due(db, sub_id, next_run) == "unknown"
     assert ws.set_cancel_at_period_end(db, user_id, True)
     _patch(monkeypatch, _not_found, _no_charge)
+    # PAY-S3B 준비: 가짜 토스의 빌링키 삭제가 실패해 키가 DB에 남는다(되살리기 시험이 그 키를 쓴다).
+    monkeypatch.setattr(ws, "delete_billing_key", _delete_key_fails)
     assert ws._process_due(db, sub_id, next_run) == "expired"
     void = _ledger(db)[1]
     assert void["status"] == "void"
