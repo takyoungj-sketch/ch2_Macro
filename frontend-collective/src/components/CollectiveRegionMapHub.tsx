@@ -44,6 +44,7 @@ import {
 } from "../utils/collectiveAnalysisUnits";
 import { appearanceFor, ASSET_APPEARANCE } from "../collective2/assetAppearance";
 import { resolveUnitAddr2 } from "../utils/flatSidoRegion";
+import { MAP_ERROR_CLEAR_MS, MAP_ZOOM_HINT_TEXT, shouldShowMapZoomHint } from "../utils/mapZoomHint";
 
 export type MapPanelMode = "normal" | "expanded" | "collapsed";
 
@@ -495,7 +496,16 @@ export default function CollectiveRegionMapHub({
   const [mapReady, setMapReady] = useState(false);
   const [roadViewport, setRoadViewport] = useState<RoadViewport | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [mapError, setMapError] = useState<string | null>(null);
+  // COL2-005: 세울 때마다 새 객체라 같은 문구도 5초를 다시 센다. 기존 지우는 곳(setMapError(null))은 그대로.
+  const [mapErrorState, setMapErrorState] = useState<{ text: string } | null>(null);
+  const setMapError = useCallback((text: string | null) => setMapErrorState(text ? { text } : null), []);
+  const mapError = mapErrorState?.text ?? null;
+  useEffect(() => {
+    if (!mapErrorState) return;
+    const timer = window.setTimeout(() => setMapErrorState(null), MAP_ERROR_CLEAR_MS);
+    return () => window.clearTimeout(timer);
+  }, [mapErrorState]);
+  const [mapZoom, setMapZoom] = useState<number | null>(null);
 
   const hasAddr = Boolean(scope.addr1.trim() && scope.addr2.trim());
 
@@ -716,6 +726,7 @@ export default function CollectiveRegionMapHub({
   const updateRoadViewport = useCallback(() => {
     if (!combinedMap) return;
     const map = mapRef.current?.getMap();
+    if (map) setMapZoom(map.getZoom());
     const bounds = map?.getBounds();
     if (!map || !bounds || map.getZoom() < PRICE_LABEL_ZOOM) {
       setRoadViewport(null);
@@ -1751,6 +1762,20 @@ export default function CollectiveRegionMapHub({
           <div className="absolute top-2 left-2 z-10 rounded bg-white px-2 py-1 text-[11px] text-slate-700 shadow">
             경계 불러오는 중…
           </div>
+        ) : null}
+        {shouldShowMapZoomHint({
+          combinedMap,
+          zoom: mapZoom,
+          labelZoom: PRICE_LABEL_ZOOM,
+          buildingCount: buildingCandidates.length,
+          roadCount: roadCandidates.length,
+        }) ? (
+          <p
+            role="status"
+            className="pointer-events-none absolute top-2 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded bg-white/90 px-2 py-1 text-[11px] text-slate-700 shadow"
+          >
+            {MAP_ZOOM_HINT_TEXT}
+          </p>
         ) : null}
         {roadViewport && viewportKeys.length > 0 && (viewportRoadsQ.isError || viewportRoadsQ.data?.truncated || !!viewportRoadsQ.data?.unavailable) && (
           <p role="status" className="absolute bottom-14 right-3 z-10 rounded bg-white px-2 py-1 text-xs text-slate-700 shadow">
