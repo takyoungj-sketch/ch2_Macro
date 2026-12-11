@@ -62,27 +62,38 @@ _DECLINE_CODES = frozenset({
 })
 
 
-_STAMP = re.compile(r"[0-9T:+\-. Z]{1,40}")
+# 받는 형식은 하나뿐: YYYY-MM-DDTHH:MM:SS[.f{1,6}](Z|±HH:MM). 숫자는 ASCII만, 시·분·초·오프셋 범위를 여기서 본다.
+_RESUMED_AT = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+    r"(?:\.[0-9]{1,6})?"
+    r"(?:Z|[+-](?:0[0-9]|1[0-4]):[0-5][0-9])"
+)
 OVERDUE_LIMIT = timedelta(hours=48)
 
 
-def billing_resumed_at() -> datetime | None:
-    """CH2_BILLING_RESUMED_AT 해석. 비면 None, 형식 오류면 ValueError.
+def parse_billing_resumed_at(raw: str | None) -> datetime | None:
+    """재개 기준 시각 문자열 해석(설정·환경을 읽지 않는다). 결제 문과 billing_report가 같이 쓴다.
 
-    규칙은 billing_report._resumed_at와 같다(앞뒤 공백 제거, 허용 글자 전체 일치, fromisoformat, 시간대 필수).
+    앞뒤 공백 제거 뒤 비면 None. 형식이 _RESUMED_AT 전체 일치가 아니거나 달·일이 틀리면 ValueError.
     """
-    raw = (settings.ch2_billing_resumed_at or "").strip()
-    if not raw:
+    value = (raw or "").strip()
+    if not value:
         return None
-    if not _STAMP.fullmatch(raw):
+    if not _RESUMED_AT.fullmatch(value):
         raise ValueError("resumed_at_invalid")
     try:
-        parsed = datetime.fromisoformat(raw)
+        parsed = datetime.fromisoformat(value)  # 13월·2월 30일 같은 달·일 오류
     except ValueError as exc:
         raise ValueError("resumed_at_invalid") from exc
     if parsed.tzinfo is None:
         raise ValueError("resumed_at_invalid")
     return parsed
+
+
+def billing_resumed_at() -> datetime | None:
+    """CH2_BILLING_RESUMED_AT 해석. 비면 None, 형식 오류면 ValueError."""
+    return parse_billing_resumed_at(settings.ch2_billing_resumed_at)
 
 
 def billing_gate(now: datetime | None = None) -> str:

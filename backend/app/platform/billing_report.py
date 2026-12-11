@@ -34,7 +34,7 @@ from app.platform.billing_period import KST, aware
 from app.platform.db import _normalize_url
 from app.platform.toss_client import TossApiError, get_payment_by_order, toss_configured
 from app.platform.toss_webhook import _CANCEL_STATUSES, _is_amount
-from app.platform.web_subscription import PLAN_ID, interpret_lookup
+from app.platform.web_subscription import PLAN_ID, interpret_lookup, parse_billing_resumed_at
 
 EXIT_OK = 0
 EXIT_REFUSED = 2
@@ -62,7 +62,6 @@ DEFAULT_INTERVAL = 0.2
 
 _DESTINATION_FLAGS = ("--database-url", "--database")
 _ORDER = re.compile(r"ch2-([0-9]{1,18})-([0-9]{1,20})-([0-9]{8})")
-_STAMP = re.compile(r"[0-9T:+\-. Z]{1,40}")
 
 
 class Refused(Exception):
@@ -116,16 +115,13 @@ def _resumed_at() -> str:
         except Exception:  # noqa: BLE001 - 읽지 못하면 unset으로 본다
             raw = None
     raw = (raw or "").strip()
-    if not raw:
-        return "unset"
-    if not _STAMP.fullmatch(raw):
-        return "invalid"
+    # 형식 판정은 결제 문과 같은 함수로 한다(PAY-S3B FIX1).
     try:
-        parsed = datetime.fromisoformat(raw)
+        parsed = parse_billing_resumed_at(raw)
     except ValueError:
         return "invalid"
-    if parsed.tzinfo is None:  # 날짜만·시간대 없는 값은 뜻이 모호하다(FIX2 I2-F)
-        return "invalid"
+    if parsed is None:
+        return "unset"
     return raw
 
 
