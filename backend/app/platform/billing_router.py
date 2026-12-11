@@ -24,6 +24,7 @@ from app.platform.toss_client import TossApiError, confirm_payment, log_code, to
 from app.platform.web_subscription import (
     ORDER_NAME,
     activate_with_billing_key,
+    billing_gate,
     create_billing_pending,
     ensure_toss_customer_key,
     get_web_subscription,
@@ -199,7 +200,7 @@ def billing_status(
     db: Session = Depends(get_platform_db),
 ):
     result = resolve_access(db, user).status()
-    if settings.ch2_billing_paused:
+    if billing_gate() != "open":
         result["billing_paused"] = True
     return result
 
@@ -229,7 +230,7 @@ def toss_billing_prepare(
     user: CurrentUser = Depends(require_user),
     db: Session = Depends(get_platform_db),
 ):
-    if settings.ch2_billing_paused:
+    if billing_gate() != "open":
         raise HTTPException(503, "billing_paused")
     plan = PLANS_BY_ID.get(body.plan_id)
     if not plan:
@@ -267,7 +268,7 @@ def toss_billing_activate(
     user: CurrentUser = Depends(require_user),
     db: Session = Depends(get_platform_db),
 ):
-    if settings.ch2_billing_paused:
+    if billing_gate() != "open":
         raise HTTPException(503, "billing_paused")
     if not toss_configured():
         raise HTTPException(503, "토스 결제 키가 아직 설정되지 않았습니다.")

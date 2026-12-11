@@ -507,12 +507,17 @@ def test_unpaused_due_runner_processes_each_due_row_once(monkeypatch):
             return [42]
 
     class Result:
+        rowcount = 0  # PAY-S3B 준비: 키 없는 active 정리 UPDATE가 0행
+
         def scalars(self):
             return ScalarResult()
 
     class DueSession:
         def execute(self, *_a, **_k):
             return Result()
+
+        def commit(self):  # PAY-S3B 준비: 키 없는 active 정리 UPDATE의 커밋
+            pass
 
         def rollback(self):
             calls.append("rollback")
@@ -740,6 +745,8 @@ import app.platform.web_subscription as ws
 from app.platform.toss_client import TossApiError
 
 settings.ch2_policy_start = datetime(2026, 12, 1, tzinfo=KST)
+settings.ch2_billing_resumed_at = "2026-01-01T00:00:00+09:00"  # PAY-S3B 준비
+ws.delete_billing_key = lambda billing_key: None  # PAY-S3B 준비: 가짜 토스 빌링키 삭제
 mode = os.environ["FN006_MODE"]
 log_path = os.environ["FN006_LOG"]
 ready = os.environ.get("FN006_READY") or ""

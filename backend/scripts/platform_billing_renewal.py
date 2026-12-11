@@ -15,13 +15,17 @@ if str(ROOT) not in sys.path:
 
 from app.config import settings
 from app.platform.db import get_platform_session_factory
-from app.platform.web_subscription import renew_due_subscriptions
+from app.platform.web_subscription import billing_gate, renew_due_subscriptions
 
 
 def main() -> int:
     if settings.ch2_billing_paused:
         print("PAUSED")
         return 0
+    gate = billing_gate()
+    if gate != "open":
+        print(f"BLOCKED: {gate}")
+        return 1
     factory = get_platform_session_factory()
     if factory is None:
         print("DATABASE_URL_PLATFORM not configured", file=sys.stderr)

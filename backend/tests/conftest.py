@@ -62,3 +62,20 @@ def _isolated_ai_usage_log(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(
         settings, "api_param_warn_path", str(tmp_path_factory.mktemp("api_param_warn") / "api_param_warn.jsonl")
     )
+
+
+# PAY-S3B 준비: 결제 문(CH2_BILLING_RESUMED_AT)을 시험의 now보다 과거로 열어 두고,
+# 끝난 구독의 빌링키 삭제가 실제 토스로 나가지 않게 가짜로 둔다. 시험이 직접 바꾸면 그 값이 이긴다.
+S3B_TEST_RESUMED_AT = "2026-01-01T00:00:00+09:00"
+
+
+@pytest.fixture(autouse=True)
+def _billing_gate_open_and_fake_key_delete(monkeypatch):
+    import sys
+
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "ch2_billing_resumed_at", S3B_TEST_RESUMED_AT)
+    ws = sys.modules.get("app.platform.web_subscription")
+    if ws is not None:
+        monkeypatch.setattr(ws, "delete_billing_key", lambda billing_key: None)
