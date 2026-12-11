@@ -739,3 +739,121 @@ def test_success_does_not_delete(db, monkeypatch):
 def test_utc_aware_now_used_by_default(monkeypatch):
     _resume(monkeypatch, (datetime.now(timezone.utc) - timedelta(days=1)).isoformat())
     assert ws.billing_gate() == "open"
+
+
+# ---------------------------------------------------------------- FIX1. 재개 기준 시각 형식 엄격화
+
+FIX1_INVALID = [
+    "2026-12-19T00:00:00+09:60",
+    "2026-12-19T00:00:00-00:99",
+    "2026-12-19T00:00:00+15:00",
+    "2026-12-19T24:00:00Z",
+    "2026-12-19T23:60:00Z",
+    "2026-12-19T23:59:60Z",
+    "2026-12-19T00:00+09:00",          # 초 없음
+    "2026-12-19 00:00:00+09:00",       # 공백 구분자
+    "2026-12-19T00:00:00+0900",        # 콜론 없는 오프셋
+    "2026-12-19T00:00:00z",            # 소문자 z
+    "2026-12-19t00:00:00Z",            # 소문자 t
+    "２０２６-12-19T00:00:00+09:00",    # 전각 숫자
+    "2026-12-19T00:00:00.1234567Z",    # 소수 7자리
+    "2026-13-01T00:00:00+09:00",       # 13월
+    "2026-02-30T00:00:00+09:00",       # 2월 30일
+    "2026-12-19T00:00:00+09:00X",      # 끝에 글자
+    "2026-12-19T00:00:00Z extra",
+    "2026-12-19T00:00:00\n+09:00",     # 안쪽 줄바꿈
+    "2026-12-19",                      # 날짜만
+    "2026-12-19T00:00:00",             # 시간대 없음
+]
+
+FIX1_VALID = [
+    "2026-12-19T00:00:00Z",
+    "2026-12-19T00:00:00+09:00",
+    "2026-12-19T00:00:00-05:00",
+    "2026-12-19T00:00:00+14:00",
+    "2026-12-19T00:00:00+00:00",
+    "2026-12-19T00:00:00.5+09:00",
+    "2026-12-19T00:00:00.123456Z",
+    "  2026-12-19T00:00:00+09:00  ",
+    "2026-12-19T00:00:00+09:00\n",
+]
+
+
+@pytest.mark.parametrize("value", FIX1_INVALID)
+def test_fix1_out_of_range_or_odd_forms_close_the_gate(monkeypatch, value):
+    _resume(monkeypatch, value)
+    assert ws.billing_gate(NOW) == "resumed_at_invalid"
+    with pytest.raises(ValueError, match="resumed_at_invalid"):
+        ws.parse_billing_resumed_at(value)
+
+
+@pytest.mark.parametrize("value", FIX1_VALID)
+def test_fix1_valid_forms_open_the_gate(monkeypatch, value):
+    _resume(monkeypatch, value)
+    assert ws.billing_gate(NOW) == "open"
+    assert ws.parse_billing_resumed_at(value).tzinfo is not None
+
+
+@pytest.mark.parametrize("value", FIX1_INVALID + FIX1_VALID + ["", "   ", None])
+def test_fix1_report_and_gate_agree(monkeypatch, tmp_path, value):
+    if value is None:
+        import app.config as config_module
+
+        monkeypatch.delenv("CH2_BILLING_RESUMED_AT", raising=False)
+        monkeypatch.setattr(config_module, "_ENV_FILE", tmp_path / "missing.env")
+    else:
+        monkeypatch.setenv("CH2_BILLING_RESUMED_AT", value)
+    _resume(monkeypatch, value or "")
+    report = billing_report._resumed_at()
+    gate = ws.billing_gate(NOW)
+    expected = {"unset": "resumed_at_unset", "invalid": "resumed_at_invalid"}.get(report, "open")
+    assert gate == expected
+    if expected == "open":
+        assert report == value.strip()
+
+
+def test_fix1_parse_reads_only_its_argument(monkeypatch):
+    monkeypatch.setattr(settings, "ch2_billing_resumed_at", "2026-12-19T00:00:00+09:60")
+    monkeypatch.setenv("CH2_BILLING_RESUMED_AT", "2026-12-19T00:00:00+09:60")
+    assert ws.parse_billing_resumed_at("2026-12-19T00:00:00Z") == datetime(2026, 12, 19, tzinfo=timezone.utc)
+    assert ws.parse_billing_resumed_at(None) is None
+
+
+def test_fix1_invalid_offset_never_reaches_charge(db, monkeypatch):
+    """검수 재현의 되풀이 방지: +09:60이면 예정 시각이 지금인 pending도 승인 호출이 없다."""
+    _resume(monkeypatch, "2026-12-19T00:00:00+09:60")
+    _, sub_id = _member_sub(db, due=NOW)
+    toss = Toss(monkeypatch)
+    before = _snapshot(db)
+    assert ws.renew_due_subscriptions(db, now=NOW) == 0
+    assert ws._process_due(db, sub_id, NOW) == "blocked"
+    assert "charge" not in toss.calls
+    assert _snapshot(db) == before
+    monkeypatch.setattr(billing, "toss_configured", lambda: True)
+    monkeypatch.setattr(billing, "ensure_toss_customer_key", lambda *_a, **_k: pytest.fail("customer touched"))
+    with pytest.raises(HTTPException) as prepared:
+        billing.toss_billing_prepare(billing.TossBillingPrepareRequest(plan_id="ch2_monthly"), USER, object())
+    with pytest.raises(HTTPException) as activated:
+        billing.toss_billing_activate(
+            billing.TossBillingActivateRequest(
+                auth_key="auth-key-test", customer_key="customer-key-test", pending_id="pending-test"
+            ), USER, object(),
+        )
+    assert (prepared.value.status_code, prepared.value.detail) == (503, "billing_paused")
+    assert (activated.value.status_code, activated.value.detail) == (503, "billing_paused")
+    assert "issue" not in toss.calls
+
+
+def test_fix1_key_clear_needs_ended_status(db, platform, monkeypatch):
+    """삭제 호출 도중 다른 연결이 구독을 active로 되돌리면, 삭제가 성공해도 DB의 키는 비우지 않는다."""
+    _, sub_id = _member_sub(db, status="active", end=NOW, cancel=True)
+
+    def revive(key):
+        with _other_session(platform) as other:
+            other.execute(text("UPDATE subscriptions SET status = 'active' WHERE id = :s"), {"s": sub_id})
+            other.commit()
+
+    toss = Toss(monkeypatch, charge=_no_charge, delete=revive)
+    assert ws._process_due(db, sub_id, NOW) == "expired"
+    assert toss.deleted == [KEY]
+    assert _row(db, sub_id)["status"] == "active" and _key(db, sub_id) == KEY
