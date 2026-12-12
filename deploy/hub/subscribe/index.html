@@ -164,10 +164,9 @@
       let tossEnabled = false;
       let subInfo = null;
       let statusLoaded = false;
-      let pauseFieldPresent = false;
 
       function newSubscriptionClosed() {
-        if (!statusLoaded || !pauseFieldPresent) return true;
+        if (!statusLoaded) return true;
         return subInfo.billing_paused === true;
       }
 
@@ -223,7 +222,6 @@
       async function loadSubscription() {
         subInfo = null;
         statusLoaded = false;
-        pauseFieldPresent = false;
         const box = document.getElementById("sub-status");
         try {
           const res = await fetch(`${BILLING}/status`, { credentials: "include" });
@@ -231,7 +229,6 @@
           const data = await res.json();
           subInfo = data;
           statusLoaded = true;
-          pauseFieldPresent = Object.prototype.hasOwnProperty.call(data, "billing_paused");
           box.hidden = false;
           document.getElementById("sub-status-text").textContent = billingPhrase(data);
           const open = data.billing === "scheduled" || data.billing === "active";
