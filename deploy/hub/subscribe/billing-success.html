@@ -23,6 +23,30 @@
       const pendingId = params.get("pending");
       const msg = document.getElementById("msg");
 
+      const UNKNOWN = "결제 결과를 아직 확인하지 못했습니다. 다시 신청하지 말고 구독 페이지에서 상태를 확인해 주세요.";
+      const RETRY = "신청 시간이 지났습니다. 구독 페이지에서 다시 신청해 주세요.";
+      const OUTCOMES = {
+        approved: "결제가 승인되어 이용권이 반영되었습니다.",
+        declined: "결제가 승인되지 않았습니다. 구독 페이지에서 다시 신청할 수 있습니다.",
+        expired: "해지 예약이 반영되어 청구하지 않았습니다.",
+        blocked: "결제를 진행하지 못했습니다. 구독 페이지에서 상태를 확인하고, 계속되면 ch2data.dev@gmail.com으로 문의해 주세요.",
+      };
+      const REJECTED = "카드 등록에 실패했습니다. 구독 페이지에서 다시 시도해 주세요.";
+      const REJECTIONS = {
+        billing_paused: "지금은 새 구독을 받지 않습니다. 카드는 등록되지 않았습니다.",
+        trial_active: "체험이 끝난 뒤 신청할 수 있습니다. 카드는 등록되지 않았습니다.",
+        pending_expired: RETRY,
+        autopay_consent_required: RETRY,
+        pending_not_found: RETRY,
+        not_pending: RETRY,
+        already_subscribed: "이미 구독 중이거나 확인 중인 신청이 있습니다. 구독 페이지에서 상태를 확인해 주세요.",
+        payment_in_progress: "이전 결제를 확인하는 중이라 지금은 신청할 수 없습니다. ch2data.dev@gmail.com으로 문의해 주세요.",
+      };
+
+      function pick(messages, code, fallback) {
+        return typeof code === "string" && Object.prototype.hasOwnProperty.call(messages, code) ? messages[code] : fallback;
+      }
+
       async function run() {
         if (!authKey || !customerKey || !pendingId) {
           msg.textContent = "등록 정보가 없습니다. 구독 페이지에서 다시 시도해 주세요.";
@@ -39,18 +63,17 @@
           }),
         });
         if (!res.ok) {
-          msg.textContent = "카드 등록에 실패했습니다. 구독 페이지에서 다시 시도해 주세요.";
+          const error = await res.json().catch(() => null);
+          msg.textContent = pick(REJECTIONS, error && error.detail, REJECTED);
           return;
         }
         const data = await res.json();
-        const outcome = data.outcome;
-        if (outcome === "scheduled") msg.textContent = "카드만 등록되었습니다. 체험이 끝나는 날에 첫 결제가 진행됩니다.";
-        else if (outcome === "approved") msg.textContent = "결제가 승인되어 이용권이 반영되었습니다.";
-        else if (outcome === "declined") msg.textContent = "결제가 승인되지 않았습니다. 카드를 다시 등록해 주세요.";
-        else if (outcome === "expired") msg.textContent = "해지 예약이 반영되어 청구하지 않았습니다.";
-        else msg.textContent = "결제 결과를 아직 확인하지 못했습니다. 구독 페이지에서 상태를 확인해 주세요.";
+        msg.textContent = pick(OUTCOMES, data.outcome, UNKNOWN);
       }
-      run();
+      // 요청이 끊기면 결제가 됐을 수도 있다. 다시 신청하게 두지 않는다.
+      run().catch(() => {
+        msg.textContent = UNKNOWN;
+      });
     </script>
   </body>
 </html>
