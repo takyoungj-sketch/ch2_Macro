@@ -10,6 +10,8 @@ import pandas as pd
 def test_zone_compact_maps_ald155_label():
     assert zone_compact("제2종일반주거지역") == "2주"
     assert zone_compact("제3종일반주거지역") == "3주"
+    assert zone_compact("자연환경보전") == "자보"
+    assert zone_compact("자연환경보전지역") == "자보"
     assert zone_compact("도시지역") is None
 
 
