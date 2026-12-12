@@ -352,6 +352,7 @@ def test_page_terms_version_matches_the_server():
 @pytest.mark.parametrize("old", [
     "체험이 끝나는 날", "토스 가맹계약팀", 'scheduled") msg', "체험 예약됨", "카드만 등록되었습니다",
     "첫 결제 전에 해지", "res.text()", "err.message",
+    "pauseFieldPresent",
 ])
 def test_old_wording_is_gone(page, old):
     assert old not in page
