@@ -392,3 +392,41 @@ def test_index_handles_rejection_codes(code):
 ])
 def test_result_page_handles_codes(code):
     assert re.search(rf"^\s+{code}: ", SUCCESS, re.M)
+
+
+def test_signup_closes_only_when_status_is_unknown_or_paused():
+    (body,) = re.findall(r"function newSubscriptionClosed\(\) \{\n(.*?)\n      \}", INDEX, re.S)
+    assert [line.strip() for line in body.splitlines()] == [
+        "if (!statusLoaded) return true;", "return subInfo.billing_paused === true;",
+    ]
+    assert 'hasOwnProperty.call(data, "billing_paused")' not in INDEX
+
+
+def test_signup_card_is_hidden_for_every_open_or_canceled_state():
+    (line,) = re.findall(r"const hidePlans = .*", INDEX)
+    assert set(re.findall(r'"(\w+)"', line)) == {"scheduled", "active", "scheduled_canceled", "active_canceled"}
+
+
+def _rejection_wording(code):
+    """거절 표의 문구. 상수 이름이면 그 상수의 문구까지 따라간다."""
+    (value,) = re.findall(rf"^\s+{code}: (.+),$", SUCCESS, re.M)
+    return value if value.startswith('"') else re.search(rf'const {value} = (".*?");', SUCCESS).group(1)
+
+
+def test_result_page_does_not_push_reapply_when_the_result_is_unknown():
+    assert "pick(REJECTIONS, error && error.detail, res.status >= 500 ? UNKNOWN : REJECTED)" in SUCCESS
+    (blocked,) = re.findall(r"^\s+blocked: (.+),$", SUCCESS, re.M)
+    assert "진행하지 못했습니다" not in blocked and "다시 신청하지 말고" in blocked
+
+
+def test_only_pending_expired_says_time_is_over():
+    assert "신청 시간이 지났습니다" in _rejection_wording("pending_expired")
+    for code in ("pending_not_found", "not_pending", "autopay_consent_required"):
+        wording = _rejection_wording(code)
+        assert "신청 시간이 지났습니다" not in wording and "상태를 먼저 확인해 주세요" in wording
+
+
+def test_bad_server_values_do_not_reach_the_signup_page():
+    assert not re.search(r"innerHTML\s*=[^;]*plan\.", INDEX)
+    assert "if (plan && Number.isFinite(plan.price))" in INDEX
+    assert re.search(r'Number\.isNaN\(day\)\s+\? "그 뒤 매월 같은 날에 자동 결제됩니다\. \(그 날짜가 없는 달은 말일\)"', INDEX)
