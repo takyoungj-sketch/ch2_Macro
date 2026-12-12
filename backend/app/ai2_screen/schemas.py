@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -25,6 +26,8 @@ class Ai2EvidenceSummary(BaseModel):
     structured: dict[str, Any] = Field(default_factory=dict)
     transactions: dict[str, int] = Field(default_factory=dict)
     images: dict[str, int] = Field(default_factory=dict)
+    # 모델 메시지에 실제로 넣은 블록. 글을 조립한 값에서 그대로 나온다.
+    blocks: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class Ai2RowLookup(BaseModel):
@@ -96,3 +99,14 @@ class Ai2ContextEnvelope(BaseModel):
     transaction_view: TransactionView | None = None
     transaction_view_invalid: bool = False
 
+
+@dataclass(frozen=True)
+class ScreenData:
+    """화면 어댑터가 서버에서 조회해 만든 자료(서버 내부용)."""
+
+    rows: list[dict[str, Any]]
+    total_rows: int
+    row_lookup: dict[int, dict[str, Any]]
+    sensitive_values: tuple[str, ...]
+    evidence_context: dict[str, Any]
+    transaction_view: str | None

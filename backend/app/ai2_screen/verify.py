@@ -8,7 +8,7 @@ import re
 from typing import Any
 
 from .claims import SIGNED_NUMBER, answer_groups, claims_in, linked_rows, matching_rows, parse_number, row_values
-from .prompt import sanitize_context_for_model
+from .model_input import sanitize_context_for_model
 from .schemas import Ai2NumberSpan, Ai2Verification, Ai2VerificationItem
 
 _ADJ_R2 = re.compile(rf"(?:조정\s*결정계수|조정\s*R\s*²|조정\s*R2|adjusted\s*R2)\D{{0,20}}?({SIGNED_NUMBER})", re.I)

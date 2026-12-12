@@ -92,7 +92,7 @@ def test_postprocessing_failure_still_records_cost_once(local_ask, monkeypatch, 
     ask, calls, usage, log_dir = local_ask
     marker = "TEST_PRIVATE_LOOKUP"
     lookup = {1: {"transaction_type": {"address": marker}} if failure == "lookup" else {1: {}}}
-    monkeypatch.setattr(ai2_router, "fetch_built_rows_with_ids", lambda *a, **kw: ([{"row_no": 1}], 1, lookup, {}))
+    monkeypatch.setattr("app.ai2_screen.built_regression.fetch_built_rows_with_ids", lambda *a, **kw: ([{"row_no": 1}], 1, lookup, {}))
     monkeypatch.setattr(ai2_router, "verify_answer", lambda *a, **kw: (Ai2Verification(status="pass"), {1}))
 
     def fail(*args, **kwargs):
@@ -126,7 +126,7 @@ def test_token_cap_blocks_dense_input_before_model_call(local_ask, monkeypatch):
     ask, calls, _, log_dir = local_ask
     messages = [{"role": "user", "content": "1|2026-01-08|29900|375.24|90.1|\n" * 17_000}]
     monkeypatch.setattr(ai2_router, "build_messages", lambda **kw: messages)
-    monkeypatch.setattr(ai2_router, "fetch_built_rows_with_ids", lambda *a, **kw: ([], 0, {}, {}))
+    monkeypatch.setattr("app.ai2_screen.built_regression.fetch_built_rows_with_ids", lambda *a, **kw: ([], 0, {}, {}))
 
     response = ask()
     assert response.status_code == 413
@@ -179,7 +179,7 @@ def _jsonl_rows(log_dir):
 
 
 def _stub_rows(monkeypatch):
-    monkeypatch.setattr(ai2_router, "fetch_built_rows_with_ids", lambda *a, **kw: ([{"row_no": 1}], 1, {1: {}}, {}))
+    monkeypatch.setattr("app.ai2_screen.built_regression.fetch_built_rows_with_ids", lambda *a, **kw: ([{"row_no": 1}], 1, {1: {}}, {}))
     monkeypatch.setattr(ai2_router, "verify_answer", lambda *a, **kw: (Ai2Verification(status="pass"), set()))
 
 

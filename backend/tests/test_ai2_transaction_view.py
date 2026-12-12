@@ -256,7 +256,7 @@ def test_router_sends_block_but_no_identifier_to_model_log_or_response(monkeypat
     monkeypatch.setattr(settings, "openai_api_key", "test-key")
     lookup = {n: {"contract_date": "2026-01-0" + str(n), "price": 1000 * n, "lot_number": f"{n}-1",
                   "region": "가상동"} for n in (1, 2, 3)}
-    monkeypatch.setattr(ai2_router, "fetch_built_rows_with_ids",
+    monkeypatch.setattr("app.ai2_screen.built_regression.fetch_built_rows_with_ids",
                         lambda db, **_: (_rows(), 3, lookup, _id_map()))
     seen, logged = [], []
     monkeypatch.setattr(ai2_router, "call", lambda **kwargs: seen.append(kwargs["messages"]) or ProviderResult(
@@ -287,7 +287,7 @@ def test_router_without_view_sends_baseline_messages(monkeypatch):
 
     monkeypatch.setenv("FEATURE_AI2_SCREEN", "admin")
     monkeypatch.setattr(settings, "openai_api_key", "test-key")
-    monkeypatch.setattr(ai2_router, "fetch_built_rows_with_ids", lambda db, **_: (_rows(), 3, {}, _id_map()))
+    monkeypatch.setattr("app.ai2_screen.built_regression.fetch_built_rows_with_ids", lambda db, **_: (_rows(), 3, {}, _id_map()))
     seen = []
     monkeypatch.setattr(ai2_router, "call", lambda **kwargs: seen.append(kwargs["messages"]) or ProviderResult(
         usage=UsageRecord(), elapsed_ms=1, text="답"))
@@ -333,7 +333,7 @@ def _capture_route(monkeypatch):
 
     monkeypatch.setenv("FEATURE_AI2_SCREEN", "admin")
     monkeypatch.setattr(settings, "openai_api_key", "test-key")
-    monkeypatch.setattr(ai2_router, "fetch_built_rows_with_ids", lambda db, **_: (_rows(), 3, {}, _id_map()))
+    monkeypatch.setattr("app.ai2_screen.built_regression.fetch_built_rows_with_ids", lambda db, **_: (_rows(), 3, {}, _id_map()))
     seen, logged = [], []
     monkeypatch.setattr(ai2_router, "call", lambda **kwargs: seen.append(kwargs["messages"]) or ProviderResult(
         usage=UsageRecord(), elapsed_ms=1, text="답"))

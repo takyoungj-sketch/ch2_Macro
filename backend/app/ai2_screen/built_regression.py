@@ -1,0 +1,176 @@
+"""복합 회귀 화면(built / RegressionCard) 어댑터.
+
+라우터가 쓰는 것: validate_query_scope, load, SYSTEM_PROMPT, build_text_parts,
+verification_rows, screen_checks, evidence_summary.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi import HTTPException
+from pydantic import ValidationError
+from sqlalchemy.orm import Session
+
+from app.built.schemas import RegressionRunRequest
+
+from .evidence import with_built_labels
+from .prompt import SYSTEM_PROMPT, build_text_parts
+from .rows import fetch_built_rows_with_ids, model_row_lookup
+from .schemas import Ai2ContextEnvelope, Ai2VerificationItem, ScreenData
+from .transaction_view import INVALID as TRANSACTION_VIEW_INVALID
+from .transaction_view import build_transaction_view_text
+
+__all__ = [
+    "SYSTEM_PROMPT", "build_text_parts", "evidence_summary", "load",
+    "screen_checks", "validate_query_scope", "verification_rows",
+]
+
+
+def validate_query_scope(scope: dict) -> None:
+    allowed = {
+        "asset_type", "addr1", "addr2", "addr3", "addr3_list", "addr4_list", "ri_pick",
+        "region_codes", "region_code_level", "region_addrs",
+        "contract_year_from", "contract_year_to", "as_of_month", "window_years",
+        "zone_types", "building_uses", "road_width_labels", "gross_area_min",
+        "gross_area_max", "land_area_min", "land_area_max", "building_age_min",
+        "building_age_max", "road_code_min", "road_code_max",
+        "exclude_outliers_iqr", "outlier_iqr_multiplier",
+        "include_partial", "exclude_direct_trades", "regression",
+    }
+    unknown = set(scope) - allowed
+    if unknown:
+        raise HTTPException(422, "허용되지 않은 화면 조회 조건입니다.")
+    for key in (
+        "region_codes", "region_addrs", "addr3_list", "addr4_list", "ri_pick",
+        "zone_types", "building_uses", "road_width_labels",
+    ):
+        value = scope.get(key, [])
+        if not isinstance(value, list) or len(value) > 200 or any(not isinstance(item, str) for item in value):
+            raise HTTPException(422, "화면 조회 조건 형식이 올바르지 않습니다.")
+    regression = scope.get("regression")
+    if regression is not None:
+        try:
+            req = RegressionRunRequest.model_validate(regression)
+        except ValidationError as exc:
+            raise HTTPException(422, "적용된 회귀 요청 형식이 올바르지 않습니다.") from exc
+        if max(len(req.region_codes), len(req.region_addrs), len(req.ri_list), len(req.addr3_list), len(req.addr4_list)) > 200:
+            raise HTTPException(422, "적용된 회귀 요청 지역 조건이 너무 많습니다.")
+
+
+def load(db: Session, envelope: Ai2ContextEnvelope) -> ScreenData:
+    """거래 행을 조회하고 모델에 넣을 자료를 만든다. 원장 id는 이 함수 밖으로 나가지 않는다."""
+    seed_text = json.dumps(envelope.query_scope, ensure_ascii=False, sort_keys=True)
+    rows, total_rows, row_lookup, id_to_row_no = fetch_built_rows_with_ids(
+        db, query_scope=envelope.query_scope, seed_text=seed_text
+    )
+    view_text = build_transaction_view_text(
+        TRANSACTION_VIEW_INVALID if envelope.transaction_view_invalid else envelope.transaction_view,
+        id_to_row_no=id_to_row_no,
+        rows=rows,
+    )
+    return ScreenData(
+        rows=rows,
+        total_rows=total_rows,
+        row_lookup=row_lookup,
+        sensitive_values=_lookup_sensitive_values(row_lookup),
+        evidence_context=with_built_labels(envelope.context.model_dump(mode="json"), envelope.query_scope),
+        transaction_view=view_text,
+    )
+
+
+def verification_rows(data: ScreenData) -> dict[int, dict[str, Any]]:
+    return model_row_lookup(data.rows)
+
+
+def screen_checks(envelope: Ai2ContextEnvelope, data: ScreenData) -> list[Ai2VerificationItem]:
+    """화면이 말하는 건수·조건과 서버가 다시 조회한 거래 행의 차이."""
+    items: list[Ai2VerificationItem] = []
+    screen_count, fit_count = _screen_counts(envelope.context)
+    if screen_count >= 0 and data.total_rows != screen_count:
+        items.append(
+            Ai2VerificationItem(
+                kind="transaction_count",
+                status="warning",
+                message=f"거래 행 {data.total_rows}건과 화면 조회 {screen_count}건이 다릅니다.",
+            )
+        )
+    if envelope.query_scope.get("regression") is not None and data.total_rows == len(data.rows) and fit_count >= 0:
+        replay_fit = sum(row.get("fit") == "포함" for row in data.rows)
+        if replay_fit != fit_count:
+            items.append(
+                Ai2VerificationItem(
+                    kind="fit_count",
+                    status="warning",
+                    message=f"거래 행 적합 {replay_fit}건과 화면 적합 {fit_count}건이 다릅니다.",
+                )
+            )
+    for message in _scope_mismatches(envelope.context, envelope.query_scope):
+        items.append(Ai2VerificationItem(kind="scope_mismatch", status="warning", message=message))
+    return items
+
+
+def evidence_summary(envelope: Ai2ContextEnvelope, data: ScreenData) -> dict[str, dict[str, int]]:
+    screen_count, fit_count = _screen_counts(envelope.context)
+    return {
+        "structured": {"available": int(bool(envelope.context.facts))},
+        "transactions": {
+            "total": data.total_rows, "sent": len(data.rows), "screen_query": screen_count, "fit": fit_count,
+        },
+    }
+
+
+def _screen_counts(context) -> tuple[int, int]:
+    facts = context.facts if isinstance(context.facts, dict) else {}
+    analysis_scope = facts.get("analysis_scope") if isinstance(facts.get("analysis_scope"), dict) else {}
+    primary = facts.get("primary") if isinstance(facts.get("primary"), dict) else {}
+    query = analysis_scope.get("scope_n_tx")
+    fit = primary.get("n")
+    query_count = int(query) if isinstance(query, (int, float)) and query >= 0 else -1
+    fit_count = int(fit) if isinstance(fit, (int, float)) and fit >= 0 else -1
+    return query_count, fit_count
+
+
+def _scope_mismatches(context, query_scope: dict) -> list[str]:
+    """서명된 화면 필터와 서버가 다시 조회한 조건의 차이를 알린다."""
+    facts = context.facts if isinstance(context.facts, dict) else {}
+    analysis_scope = facts.get("analysis_scope") if isinstance(facts.get("analysis_scope"), dict) else {}
+    sample_filters = analysis_scope.get("sample_filters")
+    sample_filters = sample_filters if isinstance(sample_filters, dict) else {}
+    mismatches: list[str] = []
+
+    screen_iqr = sample_filters.get("exclude_outliers_iqr")
+    query_iqr = query_scope.get("exclude_outliers_iqr")
+    if isinstance(screen_iqr, bool) and isinstance(query_iqr, bool) and screen_iqr != query_iqr:
+        mismatches.append("화면 근거와 거래행 조회의 IQR 이상치 제외 조건이 다릅니다.")
+    screen_multiplier = sample_filters.get("outlier_iqr_multiplier")
+    query_multiplier = query_scope.get("outlier_iqr_multiplier")
+    if (
+        isinstance(screen_multiplier, (int, float))
+        and not isinstance(screen_multiplier, bool)
+        and isinstance(query_multiplier, (int, float))
+        and not isinstance(query_multiplier, bool)
+        and abs(float(screen_multiplier) - float(query_multiplier)) > 1e-9
+    ):
+        mismatches.append("화면 근거와 거래행 조회의 IQR 배수가 다릅니다.")
+
+    screen_partial = analysis_scope.get("include_partial")
+    query_partial = query_scope.get("include_partial")
+    if isinstance(screen_partial, bool) and isinstance(query_partial, bool) and screen_partial != query_partial:
+        mismatches.append("화면 근거와 거래행 조회의 지분 거래 포함 조건이 다릅니다.")
+    screen_direct = analysis_scope.get("exclude_direct_trades")
+    query_direct = query_scope.get("exclude_direct_trades")
+    if isinstance(screen_direct, bool) and isinstance(query_direct, bool) and screen_direct != query_direct:
+        mismatches.append("화면 근거와 거래행 조회의 직거래 제외 조건이 다릅니다.")
+    return mismatches
+
+
+def _lookup_sensitive_values(lookup: dict[int, dict]) -> tuple[str, ...]:
+    values: set[str] = set()
+    for row in lookup.values():
+        for key in ("region", "lot_number"):
+            value = row.get(key)
+            if value not in (None, ""):
+                values.add(str(value))
+    return tuple(sorted(values))
