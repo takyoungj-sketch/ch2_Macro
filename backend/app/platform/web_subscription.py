@@ -38,6 +38,9 @@ WEB_MONTH_PLAN_IDS = frozenset({"macro_monthly", "bundle_monthly"})
 PLAN_ID = "ch2_monthly"
 PRICE_KRW = 10000
 ORDER_NAME = "CH2 월 구독"
+# 화면(deploy/hub/subscribe/index.html)의 같은 이름 상수와 값이 같아야 한다. 약관이 확정되면 두 곳을 같이 바꾼다.
+AUTOPAY_TERMS_VERSION = "2026-12-draft1"
+PREPARE_TTL = timedelta(hours=1)
 ADVISORY_NS = 6006
 _DECLINED_STATUSES = frozenset({"ABORTED", "EXPIRED", "CANCELED"})
 _DECLINE_CODES = frozenset({
@@ -135,6 +138,24 @@ def trial_end_for(created_at: datetime) -> datetime | None:
     return max(aware(created_at), aware(start)) + timedelta(days=30)
 
 
+def in_trial(db: Session, user_id: int, now: datetime | None = None) -> bool:
+    """체험이 끝나기 전인가. 체험 끝 시각과 같으면 False(access.py와 같은 경계).
+
+    회원 created_at만 읽는다. 정책 시행일이 없으면 ValueError("policy_start_missing").
+    """
+    created_at = db.execute(
+        text("SELECT created_at FROM users WHERE id = :uid"),
+        {"uid": user_id},
+    ).scalar()
+    db.rollback()
+    if created_at is None:
+        return False  # 회원 행이 없으면 준비 행 INSERT가 외래키로 막힌다
+    trial_end = trial_end_for(created_at)
+    if trial_end is None:
+        raise ValueError("policy_start_missing")
+    return aware(now or datetime.now(timezone.utc)) < trial_end
+
+
 def interpret_lookup(*, payment: dict | None = None, error_code: str | None = None, transport: bool = False) -> str:
     if transport:
         return "unknown"
@@ -228,12 +249,16 @@ def create_billing_pending(
     user_id: int,
     plan_id: str,
     product: str,
+    terms_version: str | None = None,
+    now: datetime | None = None,
 ) -> tuple[int, str]:
     """준비 행. 1시간 안에 만든 빌링키 없는 같은 상품 준비 행이 있으면 그 행을 돌려준다.
 
     회원 행을 잠그고 판정해 동시 요청에도 행이 하나만 생긴다. 확인 필요 잠금이면
     아무것도 만들지 않고 ValueError("payment_in_progress"). 이미 있는 중복 행은 정리하지 않는다.
+    terms_version이 있으면 새 행에도 재사용 행에도 동의 시각(now)과 약관 판을 새로 쓴다.
     """
+    consent_at = aware(now or datetime.now(timezone.utc)) if terms_version else None
     db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR UPDATE"), {"uid": user_id})
     if payment_ledger.has_open_review(db, user_id):
         db.rollback()
@@ -254,6 +279,18 @@ def create_billing_pending(
         {"uid": user_id, "plan": plan_id},
     ).mappings().first()
     if reusable:
+        if terms_version:
+            # 재사용은 다시 동의한 것이다.
+            db.execute(
+                text(
+                    """
+                    UPDATE subscriptions
+                    SET autopay_consent_at = :consent_at, autopay_terms_version = :terms
+                    WHERE id = :sid
+                    """
+                ),
+                {"consent_at": consent_at, "terms": terms_version, "sid": int(reusable["id"])},
+            )
         db.commit()
         return int(reusable["id"]), str(reusable["external_id"])
     external_id = f"ch2-bill-prep-{user_id}-{int(time.time())}-{secrets.token_hex(4)}"
@@ -262,13 +299,17 @@ def create_billing_pending(
             """
             INSERT INTO subscriptions (
                 user_id, product, source, external_id, status,
-                plan_id, current_period_end, cancel_at_period_end
+                plan_id, current_period_end, cancel_at_period_end,
+                autopay_consent_at, autopay_terms_version
             )
-            VALUES (:uid, :product, 'web_toss', :ext, 'pending', :plan, NULL, FALSE)
+            VALUES (:uid, :product, 'web_toss', :ext, 'pending', :plan, NULL, FALSE, :consent_at, :terms)
             RETURNING id
             """
         ),
-        {"uid": user_id, "product": product, "ext": external_id, "plan": plan_id},
+        {
+            "uid": user_id, "product": product, "ext": external_id, "plan": plan_id,
+            "consent_at": consent_at, "terms": terms_version or None,
+        },
     ).mappings().first()
     db.commit()
     return int(row["id"]), external_id
@@ -290,7 +331,8 @@ def activate_with_billing_key(
     row = db.execute(
         text(
             """
-            SELECT s.id, s.user_id, s.product, s.plan_id, s.status, u.created_at
+            SELECT s.id, s.user_id, s.product, s.plan_id, s.status, u.created_at,
+                   s.autopay_consent_at, s.autopay_terms_version
             FROM subscriptions s
             JOIN users u ON u.id = s.user_id
             WHERE s.source = 'web_toss' AND s.external_id = :ext
@@ -310,6 +352,14 @@ def activate_with_billing_key(
     trial_end = trial_end_for(row["created_at"])
     if trial_end is None:
         raise ValueError("policy_start_missing")
+    # 아래 거절은 모두 빌링키 발급 호출 전이다. 체험 중에는 카드를 받지 않는다.
+    if now < trial_end:
+        raise ValueError("trial_active")
+    consent_at = row["autopay_consent_at"]
+    if consent_at is None or row["autopay_terms_version"] != AUTOPAY_TERMS_VERSION:
+        raise ValueError("autopay_consent_required")
+    if now - aware(consent_at) > PREPARE_TTL:
+        raise ValueError("pending_expired")
     # 빌링키 발급 호출 전에 막는다. 회원 행 잠금 안에서 한 번 더 본다.
     locked = payment_ledger.has_open_review(db, user_id)
     db.rollback()
@@ -335,7 +385,7 @@ def activate_with_billing_key(
             code = exc.code if isinstance(exc, TossApiError) else None
             _log.warning("orphan Toss billing key cleanup failed status=%s code=%s", status, log_code(code))
 
-    due = trial_end if now < trial_end else now
+    due = now
     try:
         db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR UPDATE"), {"uid": user_id})
         open_row = db.execute(
@@ -386,8 +436,6 @@ def activate_with_billing_key(
             _log.error("activate rollback failed type=%s", type(rollback_exc).__name__)
         discard_issued_key()
         raise
-    if now < trial_end:
-        return {"id": int(row["id"]), "outcome": "scheduled"}
     outcome = _process_due(db, int(row["id"]), now)
     return {"id": int(row["id"]), "outcome": outcome}
 

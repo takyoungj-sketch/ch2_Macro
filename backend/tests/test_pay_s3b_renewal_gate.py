@@ -612,7 +612,10 @@ def test_member_can_subscribe_again_after_keyless_expiry(db, monkeypatch):
     Toss(monkeypatch)
     ws.renew_due_subscriptions(db, now=later)
     assert ws.has_blocking_subscription(db, user_id) is False
-    _, external_id = ws.create_billing_pending(db, user_id=user_id, plan_id="ch2_monthly", product="bundle")
+    _, external_id = ws.create_billing_pending(
+        db, user_id=user_id, plan_id="ch2_monthly", product="bundle",
+        terms_version=ws.AUTOPAY_TERMS_VERSION, now=later,
+    )
     result = ws.activate_with_billing_key(
         db, user_id=user_id, pending_external_id=external_id, auth_key="auth-key-test",
         customer_key="customer-key-test-value", amount=10000, order_name="CH2 월 구독",
@@ -628,7 +631,10 @@ def test_keyless_active_blocks_registration_before_cleanup(db, monkeypatch):
          cancel=True, ext="s3b-old")
     db.commit()
     Toss(monkeypatch)
-    _, external_id = ws.create_billing_pending(db, user_id=user_id, plan_id="ch2_monthly", product="bundle")
+    _, external_id = ws.create_billing_pending(
+        db, user_id=user_id, plan_id="ch2_monthly", product="bundle",
+        terms_version=ws.AUTOPAY_TERMS_VERSION, now=NOW + timedelta(days=1),
+    )
     with pytest.raises(ValueError, match="already_subscribed"):
         ws.activate_with_billing_key(
             db, user_id=user_id, pending_external_id=external_id, auth_key="auth-key-test",
@@ -642,7 +648,10 @@ def test_keyless_active_blocks_registration_before_cleanup(db, monkeypatch):
 def _pending(db):
     user_id = _user(db)
     db.commit()
-    _, external_id = ws.create_billing_pending(db, user_id=user_id, plan_id="ch2_monthly", product="bundle")
+    _, external_id = ws.create_billing_pending(
+        db, user_id=user_id, plan_id="ch2_monthly", product="bundle",
+        terms_version=ws.AUTOPAY_TERMS_VERSION, now=NOW,
+    )
     return user_id, external_id
 
 
@@ -650,7 +659,7 @@ def _activate(db, user_id, external_id):
     return ws.activate_with_billing_key(
         db, user_id=user_id, pending_external_id=external_id, auth_key="auth-key-test",
         customer_key="customer-key-test-value", amount=10000, order_name="CH2 월 구독",
-        user_email=None, now=END - timedelta(days=1),
+        user_email=None, now=NOW,
     )
 
 
@@ -732,8 +741,8 @@ def test_rejection_paths_delete_exactly_once(db, monkeypatch):
 def test_success_does_not_delete(db, monkeypatch):
     user_id, external_id = _pending(db)
     toss = Toss(monkeypatch)
-    assert _activate(db, user_id, external_id)["outcome"] == "scheduled"
-    assert toss.calls == ["issue"]
+    assert _activate(db, user_id, external_id)["outcome"] == "approved"
+    assert toss.calls == ["issue", "lookup", "charge"]
 
 
 def test_utc_aware_now_used_by_default(monkeypatch):

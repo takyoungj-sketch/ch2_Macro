@@ -22,6 +22,7 @@ from app.platform import toss_webhook as webhook
 from app.platform.entitlements import activate_subscription, create_subscription, list_entitlements, apply_staff_entitlements
 from app.platform.toss_client import TossApiError, confirm_payment, log_code, toss_configured
 from app.platform.web_subscription import (
+    AUTOPAY_TERMS_VERSION,
     ORDER_NAME,
     activate_with_billing_key,
     billing_gate,
@@ -29,6 +30,7 @@ from app.platform.web_subscription import (
     ensure_toss_customer_key,
     get_web_subscription,
     has_blocking_subscription,
+    in_trial,
     set_cancel_at_period_end,
 )
 
@@ -88,6 +90,8 @@ class TossConfirmRequest(BaseModel):
 
 class TossBillingPrepareRequest(BaseModel):
     plan_id: str
+    autopay_consent: bool = False
+    terms_version: str = ""
 
 
 class TossBillingActivateRequest(BaseModel):
@@ -240,12 +244,20 @@ def toss_billing_prepare(
     if not toss_configured():
         raise HTTPException(503, "토스 결제 키가 아직 설정되지 않았습니다.")
     with _db_errors_hidden(db, "billing_prepare"):
+        # 체험 → 동의 → 기존 구독 순서. 여기서 거절하면 준비 행도 고객키도 만들지 않는다.
+        if in_trial(db, user.id):
+            raise HTTPException(409, "trial_active")
+        if not body.autopay_consent:
+            raise HTTPException(400, "autopay_consent_required")
+        if body.terms_version != AUTOPAY_TERMS_VERSION:
+            raise HTTPException(409, "terms_version_mismatch")
         if has_blocking_subscription(db, user.id):
             raise HTTPException(409, "already_subscribed")
         # 확인 필요 잠금이면 준비 행도 고객키도 만들지 않는다(판정은 create_billing_pending 안, 회원 행 잠금).
         try:
             _, pending_id = create_billing_pending(
-                db, user_id=user.id, plan_id=plan["id"], product=plan["product"]
+                db, user_id=user.id, plan_id=plan["id"], product=plan["product"],
+                terms_version=AUTOPAY_TERMS_VERSION,
             )
         except ValueError as exc:
             if str(exc) == "payment_in_progress":
@@ -311,7 +323,7 @@ def _activate(body: TossBillingActivateRequest, user: CurrentUser, db: Session) 
             raise HTTPException(404, code) from exc
         if code == "forbidden":
             raise HTTPException(403, code) from exc
-        if code in {"already_subscribed", "payment_in_progress"}:
+        if code in {"already_subscribed", "payment_in_progress", "trial_active", "pending_expired"}:
             raise HTTPException(409, code) from exc
         if code == "policy_start_missing":
             raise HTTPException(503, code) from exc

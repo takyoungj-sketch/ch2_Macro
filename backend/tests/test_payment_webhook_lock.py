@@ -376,9 +376,17 @@ def test_revived_subscription_never_charges_or_grants_with_a_void_order(db, monk
 
 @pytest.fixture
 def toss_ready(monkeypatch):
+    # 라우터는 실제 시각을 쓴다. 정책 시행일을 앞당겨 시험 회원을 체험이 끝난 상태로 둔다.
+    monkeypatch.setattr(settings, "ch2_policy_start", START - timedelta(days=60))
     monkeypatch.setattr(settings, "ch2_billing_paused", False)
     monkeypatch.setattr(billing, "toss_configured", lambda: True)
     monkeypatch.setattr(ws, "issue_billing_key", lambda *a, **k: pytest.fail("billing key issued"))
+
+
+def _consented():
+    return billing.TossBillingPrepareRequest(
+        plan_id="ch2_monthly", autopay_consent=True, terms_version=ws.AUTOPAY_TERMS_VERSION
+    )
 
 
 def _locked_member(db, *, status="unknown", review=False):
@@ -396,7 +404,7 @@ def test_locked_member_cannot_prepare_or_activate(db, toss_ready, status, review
     db.execute(text("UPDATE users SET toss_customer_key = NULL WHERE id = :u"), {"u": user_id})
     db.commit()
     with pytest.raises(HTTPException) as prepared:
-        billing.toss_billing_prepare(billing.TossBillingPrepareRequest(plan_id="ch2_monthly"), _member(user_id), db)
+        billing.toss_billing_prepare(_consented(), _member(user_id), db)
     assert (prepared.value.status_code, prepared.value.detail) == (409, "payment_in_progress")
     assert db.execute(text("SELECT toss_customer_key FROM users WHERE id = :u"), {"u": user_id}).scalar() is None
     assert db.execute(text("SELECT count(*) FROM subscriptions WHERE status = 'pending'")).scalar() == 0
@@ -404,6 +412,8 @@ def test_locked_member_cannot_prepare_or_activate(db, toss_ready, status, review
 
     db.execute(text("UPDATE users SET toss_customer_key = 'customer-key-test-value' WHERE id = :u"), {"u": user_id})
     pending = _sub(db, user_id, ext="prep-locked", key=None, due=None)
+    db.execute(text("UPDATE subscriptions SET autopay_consent_at = now(), autopay_terms_version = :v WHERE id = :s"),
+               {"v": ws.AUTOPAY_TERMS_VERSION, "s": pending})
     db.commit()
     with pytest.raises(HTTPException) as activated:
         billing.toss_billing_activate(
@@ -420,14 +430,17 @@ def test_closed_rows_do_not_lock(db, toss_ready, status, review):
     user_id = _locked_member(db, status=status, review=review)
     assert pl.has_open_review(db, user_id) is False
     db.rollback()
-    result = billing.toss_billing_prepare(billing.TossBillingPrepareRequest(plan_id="ch2_monthly"), _member(user_id), db)
+    result = billing.toss_billing_prepare(_consented(), _member(user_id), db)
     assert result["pendingId"].startswith("ch2-bill-prep-")
 
 
 def test_lock_appearing_after_key_issue_discards_the_key(db, monkeypatch):
     user_id = _user(db)
     db.commit()
-    _, external_id = ws.create_billing_pending(db, user_id=user_id, plan_id="ch2_monthly", product="bundle")
+    _, external_id = ws.create_billing_pending(
+        db, user_id=user_id, plan_id="ch2_monthly", product="bundle",
+        terms_version=ws.AUTOPAY_TERMS_VERSION, now=END,
+    )
     deleted = []
 
     def issue(*_a, **_k):
@@ -442,7 +455,7 @@ def test_lock_appearing_after_key_issue_discards_the_key(db, monkeypatch):
         ws.activate_with_billing_key(
             db, user_id=user_id, pending_external_id=external_id, auth_key="auth-key-test",
             customer_key="customer-key-test-value", amount=10000, order_name="CH2 월 구독",
-            user_email=None, now=END - timedelta(days=1),
+            user_email=None, now=END,
         )
     assert deleted == ["issued-then-locked"]
     assert db.execute(text("SELECT toss_billing_key FROM subscriptions WHERE external_id = :e"),
@@ -678,7 +691,7 @@ def test_recovery_keeps_the_flag_when_a_cancel_signal_exists(db, hook, monkeypat
 def test_prepare_twice_reuses_one_row(db, toss_ready):
     user_id = _user(db)
     db.commit()
-    request = billing.TossBillingPrepareRequest(plan_id="ch2_monthly")
+    request = _consented()
     first = billing.toss_billing_prepare(request, _member(user_id), db)
     second = billing.toss_billing_prepare(request, _member(user_id), db)
     assert first["pendingId"] == second["pendingId"]
@@ -688,7 +701,7 @@ def test_prepare_twice_reuses_one_row(db, toss_ready):
 def test_prepare_after_an_hour_makes_a_new_row(db, toss_ready):
     user_id = _user(db)
     db.commit()
-    request = billing.TossBillingPrepareRequest(plan_id="ch2_monthly")
+    request = _consented()
     first = billing.toss_billing_prepare(request, _member(user_id), db)
     db.execute(text("UPDATE subscriptions SET created_at = now() - interval '61 minutes'"))
     db.commit()
@@ -701,7 +714,7 @@ def test_prepare_does_not_reuse_an_old_plan_row(db, toss_ready):
     user_id = _user(db)
     _sub(db, user_id, plan="bundle_monthly", ext="old-plan-prep", key=None, due=None, created=datetime.now(timezone.utc))
     db.commit()
-    result = billing.toss_billing_prepare(billing.TossBillingPrepareRequest(plan_id="ch2_monthly"), _member(user_id), db)
+    result = billing.toss_billing_prepare(_consented(), _member(user_id), db)
     assert result["pendingId"] != "old-plan-prep"
 
 
@@ -771,7 +784,10 @@ def test_webhook_db_error_is_503_without_key_in_logs(db, platform, hook, monkeyp
 def test_activation_db_error_is_500_without_key_in_logs(db, toss_ready, monkeypatch, caplog):
     user_id = _user(db)
     db.commit()
-    _, external_id = ws.create_billing_pending(db, user_id=user_id, plan_id="ch2_monthly", product="bundle")
+    _, external_id = ws.create_billing_pending(
+        db, user_id=user_id, plan_id="ch2_monthly", product="bundle",
+        terms_version=ws.AUTOPAY_TERMS_VERSION,
+    )
     monkeypatch.setattr(ws, "issue_billing_key", lambda *a, **k: {"billingKey": MARK})
     db.execute(text(f"ALTER TABLE subscriptions ADD CONSTRAINT fix1_reject_key CHECK (toss_billing_key IS DISTINCT FROM '{MARK}')"))
     db.commit()
@@ -816,7 +832,10 @@ def test_safe_toss_codes_are_logged_as_is():
 def test_activation_toss_failure_logs_only_a_safe_code(db, toss_ready, monkeypatch, caplog):
     user_id = _user(db)
     db.commit()
-    _, external_id = ws.create_billing_pending(db, user_id=user_id, plan_id="ch2_monthly", product="bundle")
+    _, external_id = ws.create_billing_pending(
+        db, user_id=user_id, plan_id="ch2_monthly", product="bundle",
+        terms_version=ws.AUTOPAY_TERMS_VERSION,
+    )
 
     def issue(*a, **k):
         raise TossApiError(400, '{"code":"member@example.invalid"}')

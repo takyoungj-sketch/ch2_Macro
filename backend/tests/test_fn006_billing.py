@@ -88,9 +88,11 @@ def test_prepare_rejects_an_open_subscription(monkeypatch):
     app.dependency_overrides[require_user] = lambda: USER
     monkeypatch.setattr(settings, "ch2_policy_start", START)
     monkeypatch.setattr(billing, "toss_configured", lambda: True)
+    monkeypatch.setattr(billing, "in_trial", lambda *a, **k: False)
     monkeypatch.setattr(billing, "has_blocking_subscription", lambda *a, **k: True)
     monkeypatch.setattr(billing, "create_billing_pending", lambda *a, **k: pytest.fail("pending created"))
-    response = TestClient(app).post("/api/billing/toss/billing/prepare", json={"plan_id": "ch2_monthly"})
+    response = TestClient(app).post("/api/billing/toss/billing/prepare", json={
+        "plan_id": "ch2_monthly", "autopay_consent": True, "terms_version": ws.AUTOPAY_TERMS_VERSION})
     assert response.status_code == 409
     assert response.json()["detail"] == "already_subscribed"
 
@@ -338,7 +340,8 @@ def test_conflicting_activation_deletes_unstored_key_and_keeps_409(caplog, monke
             query = str(statement)
             if "JOIN users" in query:
                 return Result({"id": 42, "user_id": USER.id, "product": "bundle", "plan_id": "ch2_monthly",
-                               "status": "pending", "created_at": START - timedelta(days=100)})
+                               "status": "pending", "created_at": START - timedelta(days=100),
+                               "autopay_consent_at": END, "autopay_terms_version": ws.AUTOPAY_TERMS_VERSION})
             if "FROM users" in query:
                 return Result()
             if "SELECT id FROM subscriptions" in query:
@@ -362,7 +365,7 @@ def test_conflicting_activation_deletes_unstored_key_and_keeps_409(caplog, monke
         ws.activate_with_billing_key(
             ConflictDB(), user_id=USER.id, pending_external_id="pending-test", auth_key="auth-key-test",
             customer_key="customer-key-test", amount=10000, order_name="CH2 월 구독", user_email=None,
-            now=END - timedelta(days=1),
+            now=END,
         )
     assert deleted == [billing_key]
     assert "orphan Toss billing key cleanup failed" in caplog.text
@@ -541,22 +544,25 @@ def _done(order_id):
     return {"status": "DONE", "totalAmount": 10000, "orderId": order_id}
 
 
-def test_trial_registration_stores_key_without_charge(db, monkeypatch):
+def test_trial_registration_is_rejected_before_key_issue(db, monkeypatch):
     calls = []
-    monkeypatch.setattr(ws, "issue_billing_key", lambda *a, **k: {"billingKey": "issued-key"})
+    monkeypatch.setattr(ws, "issue_billing_key", lambda *a, **k: calls.append("issue") or {"billingKey": "issued-key"})
     _patch(monkeypatch, lambda *a, **k: calls.append("lookup"), lambda billing_key, **k: calls.append("charge"))
     user_id = _user(db)
     db.commit()
-    _, external_id = ws.create_billing_pending(db, user_id=user_id, plan_id="ch2_monthly", product="bundle")
-    result = ws.activate_with_billing_key(
-        db, user_id=user_id, pending_external_id=external_id, auth_key="auth-key-test",
-        customer_key="customer-key-test-value", amount=10000, order_name="CH2 월 구독",
-        user_email=None, now=END - timedelta(days=1),
+    _, external_id = ws.create_billing_pending(
+        db, user_id=user_id, plan_id="ch2_monthly", product="bundle",
+        terms_version=ws.AUTOPAY_TERMS_VERSION, now=END - timedelta(days=1),
     )
-    assert result["outcome"] == "scheduled" and calls == []
-    row = db.execute(text("SELECT status, next_billing_at, current_period_end, toss_billing_key IS NOT NULL AS keyed FROM subscriptions WHERE id = :sid"), {"sid": result["id"]}).mappings().one()
-    assert row["status"] == "pending" and row["keyed"] and row["current_period_end"] is None
-    assert row["next_billing_at"] == END
+    before = dict(db.execute(text("SELECT * FROM subscriptions")).mappings().one())
+    with pytest.raises(ValueError, match="^trial_active$"):
+        ws.activate_with_billing_key(
+            db, user_id=user_id, pending_external_id=external_id, auth_key="auth-key-test",
+            customer_key="customer-key-test-value", amount=10000, order_name="CH2 월 구독",
+            user_email=None, now=END - timedelta(days=1),
+        )
+    assert calls == []
+    assert dict(db.execute(text("SELECT * FROM subscriptions")).mappings().one()) == before
 
 
 def test_lookup_done_grants_without_another_charge(db, monkeypatch):
@@ -883,8 +889,10 @@ def test_same_order_done_twice_extends_once(db, monkeypatch):
 def test_concurrent_activation_keeps_one_order(db, platform, monkeypatch):
     issued = {"n": 0}
     gate = threading.Lock()
+    both_issuing = threading.Barrier(2)
 
     def issue(*args, **kwargs):
+        both_issuing.wait(timeout=5)  # 둘 다 첫 판정을 지난 뒤 겨루게 한다
         with gate:
             issued["n"] += 1
             return {"billingKey": f"issued-{issued['n']}"}
@@ -893,8 +901,16 @@ def test_concurrent_activation_keeps_one_order(db, platform, monkeypatch):
     monkeypatch.setattr(ws, "delete_billing_key", lambda *_a, **_k: None)
     user_id = _user(db)
     db.commit()
-    _, first = ws.create_billing_pending(db, user_id=user_id, plan_id="ch2_monthly", product="bundle")
-    _, second = ws.create_billing_pending(db, user_id=user_id, plan_id="ch2_monthly", product="bundle")
+    _, first = ws.create_billing_pending(
+        db, user_id=user_id, plan_id="ch2_monthly", product="bundle",
+        terms_version=ws.AUTOPAY_TERMS_VERSION, now=END,
+    )
+    _, second = ws.create_billing_pending(
+        db, user_id=user_id, plan_id="ch2_monthly", product="bundle",
+        terms_version=ws.AUTOPAY_TERMS_VERSION, now=END,
+    )
+    charged = []
+    _patch(monkeypatch, _not_found, lambda billing_key, **k: charged.append(k["order_id"]) or {"status": "DONE", "totalAmount": 10000})
     barrier = threading.Barrier(2)
     results = []
 
@@ -905,7 +921,7 @@ def test_concurrent_activation_keeps_one_order(db, platform, monkeypatch):
             results.append(ws.activate_with_billing_key(
                 session, user_id=user_id, pending_external_id=external_id, auth_key="auth-key-test",
                 customer_key="customer-key-test-value", amount=10000, order_name="CH2 월 구독",
-                user_email=None, now=START + timedelta(days=1),
+                user_email=None, now=END,
             ))
         except ValueError as exc:
             results.append(str(exc))
@@ -919,10 +935,9 @@ def test_concurrent_activation_keeps_one_order(db, platform, monkeypatch):
         worker.join(timeout=15)
     assert sorted(
         item if isinstance(item, str) else item["outcome"] for item in results
-    ) == ["already_subscribed", "scheduled"]
-    charged = []
-    _patch(monkeypatch, _not_found, lambda billing_key, **k: charged.append(k["order_id"]) or {"status": "DONE", "totalAmount": 10000})
-    assert ws.renew_due_subscriptions(db, now=END) == 1
+    ) == ["already_subscribed", "approved"]
+    assert len(charged) == 1
+    assert ws.renew_due_subscriptions(db, now=END) == 0
     assert len(charged) == 1
 
 
@@ -932,12 +947,15 @@ def test_unknown_row_blocks_a_second_registration(db, monkeypatch):
     user_id = _user(db)
     unknown_id = _sub(db, user_id, ext="unknown-open", key="kept-key")
     db.commit()
-    _, external_id = ws.create_billing_pending(db, user_id=user_id, plan_id="ch2_monthly", product="bundle")
+    _, external_id = ws.create_billing_pending(
+        db, user_id=user_id, plan_id="ch2_monthly", product="bundle",
+        terms_version=ws.AUTOPAY_TERMS_VERSION, now=END,
+    )
     with pytest.raises(ValueError, match="already_subscribed"):
         ws.activate_with_billing_key(
             db, user_id=user_id, pending_external_id=external_id, auth_key="auth-key-test",
             customer_key="customer-key-test-value", amount=10000, order_name="CH2 월 구독",
-            user_email=None, now=END - timedelta(days=1),
+            user_email=None, now=END,
         )
     rows = db.execute(text(
         "SELECT id, status, toss_billing_key, next_billing_at FROM subscriptions ORDER BY id"
