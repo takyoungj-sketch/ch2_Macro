@@ -38,6 +38,7 @@ import {
   unitsToRegionScope,
   type BuiltAnalysisUnit,
 } from "./utils/builtAnalysisUnits";
+import { regionDummyOption, regressionRiList } from "./utils/builtRegressionRiList";
 import { useBuiltDeepLink } from "./hooks/useBuiltDeepLink";
 import { profileHref, resolveBuiltProfileTarget } from "./utils/profileLink";
 import {
@@ -603,12 +604,6 @@ export default function App() {
     setSampleFilter(EMPTY_SAMPLE_FILTER);
   }, [addr1, addr2, guList, leafList, riList, yearFrom, yearTo]);
 
-  useEffect(() => {
-    if (leafList.length < 2 && riList.length < 2) {
-      setVars((v) => (v.region_leaf_dummy ? { ...v, region_leaf_dummy: false } : v));
-    }
-  }, [leafList.length, riList.length]);
-
   const rollingParams = useMemo(
     () =>
       !yearFilterActive && asOfMonth
@@ -915,6 +910,27 @@ export default function App() {
 
   const regionCodeScope = useMemo(() => unitsToRegionScope(analysisUnits), [analysisUnits]);
   const profileTarget = useMemo(() => resolveBuiltProfileTarget(analysisUnits), [analysisUnits]);
+  // IMP-017: 다른 시군구에서 추가한 리를 회귀 요청 ri_list에 합친다(상태 riList는 그대로).
+  const regressionRiPicks = useMemo(
+    () => regressionRiList(riList, analysisUnits, regionCodeScope.region_code_level),
+    [riList, analysisUnits, regionCodeScope.region_code_level],
+  );
+  const regionDummyChoice = useMemo(
+    () =>
+      regionDummyOption(
+        leafList,
+        regressionRiPicks,
+        analysisUnits,
+        regionCodeScope.region_code_level,
+      ),
+    [leafList, regressionRiPicks, analysisUnits, regionCodeScope.region_code_level],
+  );
+
+  useEffect(() => {
+    if (!regionDummyChoice) {
+      setVars((v) => (v.region_leaf_dummy ? { ...v, region_leaf_dummy: false } : v));
+    }
+  }, [regionDummyChoice]);
 
   const removeAnalysisUnit = (code: string) => {
     setAnalysisUnits((prev) => {
@@ -1020,7 +1036,7 @@ export default function App() {
       addr1: addr1 || undefined,
       addr2: addr2 || undefined,
       ...regionFilterParams,
-      ri_list: riList.length ? riList : undefined,
+      ri_list: regressionRiPicks.length ? regressionRiPicks : undefined,
       ...regionCodeScope,
       ...(anchorCode ? { anchor_region_code: anchorCode } : {}),
       ...(scopeHints?.length ? { region_unit_hints: scopeHints } : {}),
@@ -1041,7 +1057,7 @@ export default function App() {
     addr1,
     addr2,
     regionFilterParams,
-    riList,
+    regressionRiPicks,
     regionCodeScope,
     analysisUnits,
     yearFrom,
@@ -1557,10 +1573,10 @@ export default function App() {
                       ["structure_dummy", "구조 더미"],
                       ["assessed_land_price", "개별공시지가"],
                       ...(isUnifiedAsset(assetType) ? ([["asset_type_dummy", "유형 더미"]] as const) : []),
-                      ...(leafList.length >= 2 || riList.length >= 2
+                      ...(regionDummyChoice
                         ? ([[
                             "region_leaf_dummy",
-                            riList.length >= 2 ? "법정리 더미" : "지역(읍·면·동) 더미",
+                            regionDummyChoice === "ri" ? "법정리 더미" : "지역(읍·면·동) 더미",
                           ]] as const)
                         : []),
                     ] as const
