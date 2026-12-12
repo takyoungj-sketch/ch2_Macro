@@ -1,116 +1,13 @@
-"""AI2 prompt 조립과 이미지 message 변환."""
+"""복합 회귀 화면의 시스템 프롬프트와 근거 글."""
 
 from __future__ import annotations
 
-import base64
 import json
-import re
 from typing import Any
 
-from .screen_facts import project_screen_facts
+from . import model_input
+from .model_input import sanitize_context_for_model
 from .transaction_view import INVALID_TEXT as TRANSACTION_VIEW_INVALID_TEXT
-
-
-_MODEL_CONTEXT_KEYS = ("app", "panel", "purpose", "scope", "facts", "explain")
-_MODEL_SCOPE_KEYS = (
-    "region_label",
-    "region_codes",
-    "asset_type",
-    "filters",
-    "region_level",
-    "region_code_count",
-    "period",
-    "as_of_month",
-    "stats_reference_date",
-)
-_MODEL_FACT_KEYS = (
-    "response_scale",
-    "regression_transforms",
-    "regression_reference_categories",
-    "scatter_tab",
-    "include_partial",
-    "partial_tx_count",
-    "primary",
-    "analysis_scope",
-    "partial_regressions",
-    "correlations",
-    "scatter_axis",
-    "comparisons",
-    "screen_residuals",
-    "screen_predictions",
-    "screen_upper_refits",
-    "screen_local_explore",
-    "screen_twin_explore",
-    "screen_regression_stale",
-    "regression_category_labels",
-)
-_MODEL_EXPLAIN_KEYS = (
-    "spec_id",
-    "spec_version",
-    "title",
-    "summary",
-    "formula",
-    "index_rule",
-    "reference",
-    "floor_groups",
-    "controls",
-    "interpretation",
-    "limitations",
-    "interpretation_hints",
-    "presets",
-)
-_FORBIDDEN_CONTEXT_KEY = re.compile(
-    r"(?i)(?:address|주소|지번|소재지|addr[1-5]|display_address|lot|parcel|road|"
-    r"(^|_)id$|(^|_)hash$|transaction_id|transaction_hash|building_key|"
-    r"buyer|seller|^recovered_|^points$|^latitude$|^longitude$|"
-    r"^code$|(?:^|_)region_codes?$|^region_addrs$|signature)"
-)
-_PARCEL_VALUE = re.compile(
-    r"(?<!\d)(?:산\s*\d+(?:-\d+)?|\d{1,5}(?:-\d{1,5})?\s*번지)(?!\d)"
-)
-_DROP = object()
-
-
-def _sanitize_model_value(value: Any, key: str | None = None) -> Any:
-    if key and _FORBIDDEN_CONTEXT_KEY.search(key):
-        return _DROP
-    if isinstance(value, dict):
-        result: dict[str, Any] = {}
-        for child_key, child_value in value.items():
-            sanitized = _sanitize_model_value(child_value, str(child_key))
-            if sanitized is not _DROP:
-                result[str(child_key)] = sanitized
-        return result
-    if isinstance(value, list):
-        return [
-            sanitized
-            for item in value
-            if (sanitized := _sanitize_model_value(item)) is not _DROP
-        ]
-    if isinstance(value, str):
-        return _PARCEL_VALUE.sub("[지번 제거]", value)
-    return value
-
-
-def sanitize_context_for_model(context: dict[str, Any]) -> dict[str, Any]:
-    """모델에 보낼 화면 근거를 허용 키와 비식별 값으로 새로 만든다."""
-    if not isinstance(context, dict):
-        return {}
-    result: dict[str, Any] = {}
-    for key in _MODEL_CONTEXT_KEYS:
-        if key not in context:
-            continue
-        value = context[key]
-        if key == "scope" and isinstance(value, dict):
-            value = {child_key: value[child_key] for child_key in _MODEL_SCOPE_KEYS if child_key in value}
-        elif key == "facts" and isinstance(value, dict):
-            value = project_screen_facts({child_key: value[child_key] for child_key in _MODEL_FACT_KEYS if child_key in value})
-        elif key == "explain" and isinstance(value, dict):
-            value = {child_key: value[child_key] for child_key in _MODEL_EXPLAIN_KEYS if child_key in value}
-        sanitized = _sanitize_model_value(value, key)
-        if sanitized is not _DROP:
-            result[key] = sanitized
-    return result
 
 
 SYSTEM_PROMPT = """CH2 Macro의 관리자 전용 분석 보조입니다. 사용자는 감정평가사입니다.
@@ -172,7 +69,8 @@ def build_text_parts(
     rows: list[dict[str, Any]],
     total_rows: int,
     transaction_view: str | None = None,
-) -> tuple[str, str]:
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """근거 글, 질문 머리말, 그리고 그 글에 실제로 넣은 블록 목록."""
     facts = dict(context.get("facts") or {})
     scope = context.get("scope") or {}
     primary = facts.get("primary") or {}
@@ -232,10 +130,12 @@ def build_text_parts(
         "screen_twin_explore": "쌍둥이 확장",
     }
     extra_lines = ""
+    fact_count = int(bool(stale_line))
     for key, label in separate.items():
         if value := facts.pop(key, None):
             kwargs = {} if key == "regression_reference_categories" else {"separators": (",", ":")}
             extra_lines += "\n" + label + ": " + json.dumps(value, ensure_ascii=False, **kwargs)
+            fact_count += 1
     screen = json.dumps({**context, "facts": facts} if "facts" in context else context,
                         ensure_ascii=False, separators=(",", ":"))
     evidence = (
@@ -253,7 +153,15 @@ def build_text_parts(
     if transaction_view:
         # AI2-009: 거래 행 CSV 뒤 별도 블록. 없으면 기준과 같은 바이트.
         evidence += "\n\n" + transaction_view
-    return evidence, "사용자 질문:\n"
+    blocks = [
+        {"name": "screen_facts", "count": fact_count + len(facts)},
+        {"name": "transactions", "sent": len(rows), "total": total_rows},
+        {
+            "name": "transaction_view",
+            "status": "included" if has_view_block else "invalid" if transaction_view else "none",
+        },
+    ]
+    return evidence, "사용자 질문:\n", blocks
 
 
 def build_messages(
@@ -265,19 +173,17 @@ def build_messages(
     images: list[tuple[str, bytes]],
     transaction_view: str | None = None,
 ) -> list[dict[str, Any]]:
-    safe_context = sanitize_context_for_model(context)
-    evidence, question_label = build_text_parts(
-        context=safe_context, rows=rows, total_rows=total_rows, transaction_view=transaction_view
+    """복합 화면 메시지를 한 번에 만든다. 시험·재현 스크립트용이며 라우터와 같은 부품을 쓴다."""
+    evidence, question_label, _ = build_text_parts(
+        context=sanitize_context_for_model(context),
+        rows=rows,
+        total_rows=total_rows,
+        transaction_view=transaction_view,
     )
-    content: list[dict[str, Any]] = [{"type": "text", "text": evidence}]
-    for mime, data in images:
-        encoded = base64.b64encode(data).decode("ascii")
-        content.append(
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:{mime};base64,{encoded}", "detail": "high"},
-            }
-        )
-    content.append({"type": "text", "text": question_label + question})
-    return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}]
-
+    return model_input.build_messages(
+        system_prompt=SYSTEM_PROMPT,
+        evidence=evidence,
+        question_label=question_label,
+        question=question,
+        images=images,
+    )

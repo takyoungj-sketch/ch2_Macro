@@ -11,7 +11,7 @@ from app.ai2_screen.evidence import with_built_labels
 from app.ai2_screen.log import redact
 from app.ai2_screen.prompt import SYSTEM_PROMPT, build_messages, sanitize_context_for_model
 from app.ai2_screen.rows import _finite, _sample, sanitize_row
-from app.ai2_screen.router import _scope_mismatches
+from app.ai2_screen.built_regression import _scope_mismatches
 from app.ai2_screen.schemas import Ai2RowLookup
 from app.ai2_screen.verify import verify_answer
 
