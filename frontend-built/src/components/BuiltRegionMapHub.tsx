@@ -35,6 +35,13 @@ import {
 } from "../utils/builtAnalysisUnits";
 import { applySelectionFitBounds, boundsFromGeoJson } from "../utils/mapFitBounds";
 import { canonAdminCode, featureAdminCode, type MapAdminLevel } from "../utils/mapRegionScope";
+import {
+  addMenuConfirmDecision,
+  adjacencyBlockMessage,
+  countAdjacentRegions,
+  selectionBlockMessage,
+} from "../utils/mapAddMenuGuard";
+import { MAP_ERROR_CLEAR_MS, mapErrorStateOf, type MapErrorState } from "../utils/mapErrorState";
 
 export type MapPanelMode = "normal" | "expanded" | "collapsed";
 
@@ -69,6 +76,11 @@ type ContextMenuState = {
   code: string;
   label: string;
   unit: BuiltAnalysisUnit;
+  /** IMP-015: 메뉴를 연 시점의 선택·레벨, 판정에 쓴 코드·도형. 확인 때 다시 판정한다. */
+  selectionKey: string;
+  level: MapAdminLevel | null;
+  regionCode: string;
+  feature: GeoJSON.Feature;
 };
 
 const VWORLD_KEY = (import.meta.env.VITE_VWORLD_API_KEY ?? "").trim();
@@ -339,7 +351,15 @@ export default function BuiltRegionMapHub({
   const lastFitKeyRef = useRef("");
   const [mapReady, setMapReady] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [mapError, setMapError] = useState<string | null>(null);
+  // IMP-015: 세울 때마다 새 객체라 같은 문구도 5초를 다시 센다. 기존 지우는 곳(setMapError(null))은 그대로.
+  const [mapErrorState, setMapErrorState] = useState<MapErrorState | null>(null);
+  const setMapError = useCallback((text: string | null) => setMapErrorState(mapErrorStateOf(text)), []);
+  const mapError = mapErrorState?.text ?? null;
+  useEffect(() => {
+    if (!mapErrorState) return;
+    const timer = window.setTimeout(() => setMapErrorState(null), MAP_ERROR_CLEAR_MS);
+    return () => window.clearTimeout(timer);
+  }, [mapErrorState]);
 
   const hasAddr = Boolean(scope.addr1.trim() && scope.addr2.trim());
 
@@ -434,10 +454,21 @@ export default function BuiltRegionMapHub({
     return set;
   }, [neighborsQ.data?.neighbor_codes, mapLevel]);
 
+  // IMP-015: 화면 수·candidateCount는 canon으로 바꾼 뒤 중복을 뺀 개수. (포함 판정은 위 집합 그대로)
+  const neighborCount = useMemo(
+    () => countAdjacentRegions(mapLevel, neighborsQ.data?.neighbor_codes, canonAdminCode),
+    [neighborsQ.data?.neighbor_codes, mapLevel],
+  );
+
   const neighborGraphReady = Boolean(
     neighborsQ.data?.graph_ready &&
       Object.values(neighborsQ.data?.neighbors_by_code ?? {}).some((arr) => (arr?.length ?? 0) > 0),
   );
+
+  // IMP-015: 선택이나 지도 레벨이 바뀌면 열려 있던 추가 메뉴를 닫는다.
+  useEffect(() => {
+    setContextMenu(null);
+  }, [selectionKey, mapLevel]);
 
   const geojson = boundariesQ.data?.feature_collection ?? null;
   const selectedSet = useMemo(() => new Set(selectedCodes), [selectedCodes]);
@@ -672,6 +703,44 @@ export default function BuiltRegionMapHub({
     [tileUrl],
   );
 
+  // IMP-015: 메뉴를 열 때 쓰던 판정(이미 선택·상한·인접)을 함수로 빼 둔다. 열 때와 확인 때 같은 것을 부른다.
+  const addSelectionBlock = useCallback(
+    (code: string) =>
+      selectionBlockMessage({
+        already:
+          selectedSet.has(code) ||
+          selectedCanonSet.has(canonAdminCode(mapLevel, code)) ||
+          analysisUnits.some((u) => u.code === code || u.code === code.slice(0, 8)),
+        count: analysisUnits.length,
+        max: MAX_BUILT_ANALYSIS_UNITS,
+      }),
+    [analysisUnits, mapLevel, selectedCanonSet, selectedSet],
+  );
+
+  const selectedFeaturesNow = useCallback(
+    () =>
+      (!mapLevel ? [] : geojson?.features ?? []).filter((f) => {
+        const c = featureAdminCode(f.properties as Record<string, unknown>, mapLevel!);
+        if (!c) return false;
+        return selectedSet.has(c) || selectedCanonSet.has(canonAdminCode(mapLevel, c));
+      }),
+    [geojson, mapLevel, selectedCanonSet, selectedSet],
+  );
+
+  const addAdjacencyBlock = useCallback(
+    (code: string, polygonFeat: GeoJSON.Feature, selectedFeatures: GeoJSON.Feature[]) =>
+      adjacencyBlockMessage({
+        graphReady: neighborGraphReady,
+        inGraph:
+          neighborSelectableSet.has(code) || neighborSelectableSet.has(canonAdminCode(mapLevel, code)),
+        fallbackAdjacent: () =>
+          isAdjacentToAnySelected(polygonFeat, selectedFeatures, isRiSelection ? 0.002 : 0.0012),
+        graphMessage: "맞닿은 지역만 추가할 수 있습니다.",
+        fallbackMessage: "맞닿은 지역만 추가할 수 있습니다.",
+      }),
+    [isRiSelection, mapLevel, neighborGraphReady, neighborSelectableSet],
+  );
+
   const offerAddRegionAt = useCallback(
     (point: { x: number; y: number }, eventFeature?: GeoJSON.Feature | null) => {
       setContextMenu(null);
@@ -697,16 +766,9 @@ export default function BuiltRegionMapHub({
         setMapError("이 구역의 행정코드를 확인할 수 없습니다.");
         return;
       }
-      const already =
-        selectedSet.has(code) ||
-        selectedCanonSet.has(canonAdminCode(mapLevel, code)) ||
-        analysisUnits.some((u) => u.code === code || u.code === code.slice(0, 8));
-      if (already) {
-        setMapError("이미 선택된 지역입니다.");
-        return;
-      }
-      if (analysisUnits.length >= MAX_BUILT_ANALYSIS_UNITS) {
-        setMapError(`선택 지역은 최대 ${MAX_BUILT_ANALYSIS_UNITS}개까지입니다.`);
+      const selectionBlocked = addSelectionBlock(code);
+      if (selectionBlocked) {
+        setMapError(selectionBlocked);
         return;
       }
 
@@ -723,29 +785,16 @@ export default function BuiltRegionMapHub({
         return;
       }
 
-      const selectedFeatures = geojson.features.filter((f) => {
-        const c = featureAdminCode(f.properties as Record<string, unknown>, mapLevel);
-        if (!c) return false;
-        return selectedSet.has(c) || selectedCanonSet.has(canonAdminCode(mapLevel, c));
-      });
+      const selectedFeatures = selectedFeaturesNow();
       if (!selectedFeatures.length) {
         setMapError("먼저 왼쪽에서 읍·면·동(또는 리)을 선택해 주세요.");
         return;
       }
 
       // Selection SSOT: neighbor_codes 그래프 (없으면 turf 폴백)
-      const canon = canonAdminCode(mapLevel, code);
-      const inNeighborGraph =
-        neighborSelectableSet.has(code) || neighborSelectableSet.has(canon);
-      if (neighborGraphReady) {
-        if (!inNeighborGraph) {
-          setMapError("맞닿은 지역만 추가할 수 있습니다.");
-          return;
-        }
-      } else if (
-        !isAdjacentToAnySelected(polygonFeat, selectedFeatures, isRiSelection ? 0.002 : 0.0012)
-      ) {
-        setMapError("맞닿은 지역만 추가할 수 있습니다.");
+      const adjacencyBlocked = addAdjacencyBlock(code, polygonFeat, selectedFeatures);
+      if (adjacencyBlocked) {
+        setMapError(adjacencyBlocked);
         return;
       }
 
@@ -769,20 +818,23 @@ export default function BuiltRegionMapHub({
         code: unit.code,
         label: analysisUnitLabel(unit),
         unit,
+        selectionKey,
+        level: mapLevel,
+        regionCode: code,
+        feature: polygonFeat,
       });
     },
     [
+      addAdjacencyBlock,
+      addSelectionBlock,
       analysisUnits,
       geojson,
       isRiSelection,
       mapLevel,
-      neighborGraphReady,
-      neighborSelectableSet,
       scope.addr1,
       scope.addr2,
-      selectedCanonSet,
-      selectedCodes,
-      selectedSet,
+      selectedFeaturesNow,
+      selectionKey,
     ],
   );
 
@@ -818,6 +870,24 @@ export default function BuiltRegionMapHub({
 
   const confirmAddRegion = useCallback(() => {
     if (!contextMenu) return;
+    // IMP-015: 연 시점과 같은 선택·레벨인지 보고, 같아도 메뉴를 열 때의 판정을 지금 상태로 다시 돌린다.
+    const decision = addMenuConfirmDecision(
+      contextMenu,
+      { selectionKey, level: mapLevel },
+      [
+        () => addSelectionBlock(contextMenu.regionCode),
+        () => addAdjacencyBlock(contextMenu.regionCode, contextMenu.feature, selectedFeaturesNow()),
+      ],
+    );
+    if (decision.action === "close") {
+      setContextMenu(null);
+      return;
+    }
+    if (decision.action === "block") {
+      setMapError(decision.message);
+      setContextMenu(null);
+      return;
+    }
     const unit = contextMenu.unit;
     const anchorSig = (selectedCodes[0] || analysisUnits[0]?.code || "")
       .replace(/\D/g, "")
@@ -833,7 +903,20 @@ export default function BuiltRegionMapHub({
       addr2: resolveUnitAddr2(scope.addr1, scope.addr2, unit.addr1, unit.addr2, crossParent),
     });
     setContextMenu(null);
-  }, [analysisUnits, contextMenu, onAddUnit, scope.addr1, scope.addr2, selectedCodes]);
+  }, [
+    addAdjacencyBlock,
+    addSelectionBlock,
+    analysisUnits,
+    contextMenu,
+    mapLevel,
+    onAddUnit,
+    scope.addr1,
+    scope.addr2,
+    selectedCodes,
+    selectedFeaturesNow,
+    selectionKey,
+    setMapError,
+  ]);
 
   const showSetupHint = isMapSetupUnavailable(
     VWORLD_KEY,
@@ -846,7 +929,7 @@ export default function BuiltRegionMapHub({
     hasSelection: analysisUnits.length > 0,
     upperOnly,
     neighborGraphReady,
-    candidateCount: neighborSelectableSet.size,
+    candidateCount: neighborCount,
     withinSelectionLimit: analysisUnits.length < MAX_BUILT_ANALYSIS_UNITS,
   });
   useEffect(() => {
@@ -1030,7 +1113,7 @@ export default function BuiltRegionMapHub({
         ) : null}
         {!boundariesQ.isFetching && showNeighborStatus ? (
           <div className="absolute bottom-2 left-2 z-10 rounded bg-white px-2 py-1 text-[11px] text-slate-700 shadow">
-            추가할 수 있는 인접 지역 {neighborSelectableSet.size}곳
+            추가할 수 있는 인접 지역 {neighborCount}곳
           </div>
         ) : null}
 

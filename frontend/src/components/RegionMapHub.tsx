@@ -37,6 +37,7 @@ import {
   neighborGateState,
 } from "../utils/mapNeighborGate";
 import { boundsFromGeoJson, applySelectionFitBounds } from "../utils/mapFitBounds";
+import { MAP_ERROR_CLEAR_MS, mapErrorStateOf, type MapErrorState } from "../utils/mapErrorState";
 import { paidSubSigunguSelectionsCount } from "../utils/regionTier";
 
 export type MapPanelMode = "normal" | "expanded" | "collapsed";
@@ -269,7 +270,15 @@ export default function RegionMapHub({
   const mergePickedSidoCodes = useAppStore((s) => s.mergePickedSidoCodes);
 
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [mapError, setMapError] = useState<string | null>(null);
+  // IMP-015: 세울 때마다 새 객체라 같은 문구도 5초를 다시 센다. 기존 지우는 곳(setMapError(null))은 그대로.
+  const [mapErrorState, setMapErrorState] = useState<MapErrorState | null>(null);
+  const setMapError = useCallback((text: string | null) => setMapErrorState(mapErrorStateOf(text)), []);
+  const mapError = mapErrorState?.text ?? null;
+  useEffect(() => {
+    if (!mapErrorState) return;
+    const timer = window.setTimeout(() => setMapErrorState(null), MAP_ERROR_CLEAR_MS);
+    return () => window.clearTimeout(timer);
+  }, [mapErrorState]);
   const [mapReady, setMapReady] = useState(false);
   /** Display SSOT — 현재 지도 viewport bbox (없으면 레거시 context 1회) */
   const [viewBbox, setViewBbox] = useState<string | null>(null);
@@ -390,7 +399,7 @@ export default function RegionMapHub({
   // 대기 안내는 조회가 끝나면 지운다.
   useEffect(() => {
     if (gateState === "loading") return;
-    setMapError((prev) => (prev === NEIGHBOR_GATE_MESSAGES.loading ? null : prev));
+    setMapErrorState((prev) => (prev?.text === NEIGHBOR_GATE_MESSAGES.loading ? null : prev));
   }, [gateState]);
 
   const geojson = boundariesQ.data?.feature_collection ?? null;
