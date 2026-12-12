@@ -7,13 +7,14 @@
     python scripts/platform_billing_refund.py drop-key --sub <구독ID>
 
 기본은 미리보기다. 반영은 --apply --confirm "<미리보기가 준 문구>"를 붙인다(leftover-keys는 읽기만 한다).
-접속은 서버 설정의 회원 DB다. 접속 인자는 받지 않는다. 출력은 한 줄 JSON, 정상 0, 거절·실패 2.
+접속은 서버 설정의 회원 DB다. 접속 인자는 받지 않는다. 출력은 한 줄 JSON, 정상 0, 거절·실패 2(출력 실패 포함).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -68,10 +69,26 @@ def _execute(argv: list[str]) -> dict:
     return billing_refund.run(args.command, sub=args.sub, apply=args.apply, confirm=args.confirm)
 
 
+def _emit(line: str) -> bool:
+    """한 줄을 쓴다. 출력이 닫혔거나 쓰기가 실패하면 조용히 False."""
+    if sys.stdout is None:
+        return False
+    try:
+        print(line, flush=True)
+        return True
+    except Exception:  # noqa: BLE001 - 반영은 이미 끝났을 수 있다. traceback 대신 종료 코드로 알린다
+        pass
+    try:
+        # 끝날 때 남은 버퍼를 다시 flush하다 실패하지 않게 stdout을 버린다.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     result = _execute(list(sys.argv[1:] if argv is None else argv))
-    print(json.dumps(result), flush=True)
-    return 0 if result["ok"] else 2
+    return 0 if _emit(json.dumps(result)) and result["ok"] else 2
 
 
 if __name__ == "__main__":

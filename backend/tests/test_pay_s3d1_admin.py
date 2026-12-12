@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from datetime import timedelta
 from pathlib import Path
 
@@ -279,12 +280,12 @@ def test_block_waits_for_no_subscription_or_member_lock(cli, db, platform):  # n
 
 
 def _between_read_and_update(monkeypatch, action):
-    """반영의 다시 읽기와 UPDATE 사이에 다른 연결의 변경을 끼운다."""
+    """반영의 다시 읽기(행 잠금)와 UPDATE 사이에 action(반영 연결)을 끼운다."""
     real = admin._reread
 
-    def reread(*args):
-        rows = real(*args)
-        action()
+    def reread(conn, *args, **kwargs):
+        rows = real(conn, *args, **kwargs)
+        action(conn)
         return rows
 
     monkeypatch.setattr(admin, "_reread", reread)
@@ -292,13 +293,90 @@ def _between_read_and_update(monkeypatch, action):
 
 @pytest.mark.parametrize("argv", [("block", "--sub", 1), ("block-all",)])
 @pytest.mark.parametrize("change", ["cancel_at_period_end = TRUE", "status = 'expired'"])
-def test_a_change_right_before_the_update_rolls_everything_back(cli, db, monkeypatch, argv, change):  # noqa: F811
+def test_a_row_that_drops_out_before_the_update_rolls_everything_back(cli, db, monkeypatch, argv, change):  # noqa: F811
+    """잠근 행은 다른 연결이 못 바꾸므로 반영 연결 안에서 바꿔 UPDATE 조건·건수 비교를 본다."""
     _add(db, 1), _add(db, 2)
     phrase = _confirm(cli, *argv)
-    _between_read_and_update(monkeypatch, lambda: _set(db, 1, change))
+    _between_read_and_update(
+        monkeypatch, lambda conn: conn.execute(text(f"UPDATE subscriptions SET {change} WHERE id = 1")))
+    _refused(cli, db, "state_changed", *argv, "--apply", "--confirm", phrase)
+
+
+@pytest.mark.parametrize("argv", [("block", "--sub", 1), ("block-all",)])
+def test_a_renewal_cannot_slip_in_before_the_update(cli, db, platform, monkeypatch, argv):  # noqa: F811
+    """F1: 다시 읽은 뒤에는 다른 연결의 pending → active가 반영 커밋까지 막힌다."""
+    _add(db, status="pending")
+    phrase = _confirm(cli, *argv)
+    engine = _other_engine(platform)
+    seen, limits = [], []
+
+    def renew():
+        with engine.connect() as conn:
+            seen.append(conn.execute(text(
+                "UPDATE subscriptions SET status = 'active' WHERE id = 1 RETURNING cancel_at_period_end"
+            )).scalar())
+
+    thread = threading.Thread(target=renew, daemon=True)
+
+    def act(conn):
+        limits.append(conn.execute(text("SHOW lock_timeout")).scalar())
+        thread.start()
+        thread.join(0.5)
+        assert thread.is_alive() and seen == []
+
+    _between_read_and_update(monkeypatch, act)
     code, body = cli(*argv, "--apply", "--confirm", phrase)
+    thread.join(10)
+    engine.dispose()
+    assert (code, body["committed"], body["changed"]) == (0, True, 1)
+    assert seen == [True] and limits == ["3s"]
+    row = _table(db)[0]
+    assert (row["status"], row["cancel_at_period_end"]) == ("active", True)
+
+
+@pytest.mark.parametrize("argv", [("block", "--sub", 1), ("block-all",)])
+def test_a_renewal_after_preview_is_refused(cli, db, argv):  # noqa: F811
+    _add(db, status="pending")
+    phrase = _confirm(cli, *argv)
+    _set(db, 1, "status = 'active'")
+    _refused(cli, db, "state_changed", *argv, "--apply", "--confirm", phrase)
+
+
+def test_block_all_refuses_a_row_that_became_a_target_while_locking(cli, db, monkeypatch):  # noqa: F811
+    _add(db, 1), _add(db, 2, status="pending", key=None)
+    phrase = _confirm(cli, "block-all")
+
+    def act(conn):
+        db.execute(text("SET LOCAL lock_timeout = '2s'"))  # 잘못해서 이 행까지 잠갔으면 멈추지 말고 실패한다
+        _set(db, 2, f"toss_billing_key = '{KEY}-2'")
+
+    _between_read_and_update(monkeypatch, act)
+    code, body = cli("block-all", "--apply", "--confirm", phrase)
     assert (code, body["committed"], body["reason"]) == (2, False, "state_changed")
-    assert _table(db)[1]["cancel_at_period_end"] is False
+    assert [row["cancel_at_period_end"] for row in _table(db)] == [False, False]
+
+
+@pytest.mark.parametrize("argv", [("block", "--sub", 1), ("block-all",)])
+def test_a_locked_row_is_busy_after_the_timeout(cli, db, platform, monkeypatch, argv):  # noqa: F811
+    _add(db)
+    phrase = _confirm(cli, *argv)
+    assert admin._LOCK_TIMEOUT == "3s"
+    monkeypatch.setattr(admin, "_LOCK_TIMEOUT", "200ms")
+    engine = create_engine(platform["dsn"])
+    holder = engine.connect()
+    holder.execute(text("SELECT 1 FROM subscriptions WHERE id = 1 FOR UPDATE"))
+    timer = threading.Timer(3, holder.rollback)  # 상한이 없어도 시험이 멈추지 않게 풀어 준다
+    timer.start()
+    try:
+        assert cli(*argv)[1]["confirm"] == phrase  # 미리보기는 행 잠금을 기다리지 않는다
+        _refused(cli, db, "busy", *argv, "--apply", "--confirm", phrase)
+        assert timer.is_alive()
+    finally:
+        timer.cancel()
+        timer.join()
+        holder.close()
+        engine.dispose()
+    assert cli(*argv, "--apply", "--confirm", phrase)[1]["changed"] == 1
 
 
 # ---------------------------------------------------------------- block-all
@@ -429,6 +507,53 @@ def test_drop_key_refuses_other_rows(cli, db, toss, state):  # noqa: F811
     assert toss.calls == []
 
 
+@pytest.mark.parametrize(("ended", "live"), [("expired", "active"), ("past_due", "pending")])
+def test_drop_key_refuses_a_key_a_live_row_uses(cli, db, toss, ended, live):  # noqa: F811
+    sub_id = _add(db, 1, status=ended, key=f"{KEY}-shared")
+    other = _add(db, 2, status=live, key=f"{KEY}-shared")
+    _refused(cli, db, "key_in_use", "drop-key", "--sub", sub_id)
+    _set(db, other, "status = 'expired'")
+    phrase = _confirm(cli, "drop-key", "--sub", sub_id)
+    _set(db, other, f"status = '{live}'")  # 미리보기 뒤 다른 행이 그 키로 살아났다
+    _refused(cli, db, "key_in_use", "drop-key", "--sub", sub_id, "--apply", "--confirm", phrase)
+    assert toss.calls == []
+
+
+@pytest.mark.parametrize("other", ["expired", "past_due"])
+def test_drop_key_goes_on_when_only_ended_rows_share_the_key(cli, db, toss, other):  # noqa: F811
+    sub_id = _add(db, 1, status="expired", key=f"{KEY}-shared")
+    _add(db, 2, status=other, key=f"{KEY}-shared"), _add(db, 3)
+    phrase = _confirm(cli, "drop-key", "--sub", sub_id)
+    assert cli("drop-key", "--sub", sub_id, "--apply", "--confirm", phrase)[1]["reason"] == "dropped"
+    assert toss.calls == [f"{KEY}-shared"]
+
+
+def test_sql_errors_never_carry_the_key(cli, db, monkeypatch):  # noqa: F811
+    """빌링키를 바인드값으로 쓰는 비우기 UPDATE가 실패해도 예외 문자열에 값이 없다(hide_parameters)."""
+    sub_id = _add(db, status="expired")
+    phrase = _confirm(cli, "drop-key", "--sub", sub_id)
+    errors = []
+    real = admin.create_engine
+
+    def engine(*args, **kwargs):
+        made = real(*args, **kwargs)
+        event.listen(made, "handle_error", lambda ctx: errors.append(
+            f"{ctx.sqlalchemy_exception} {ctx.sqlalchemy_exception!r} {ctx.original_exception}"))
+        return made
+
+    monkeypatch.setattr(admin, "create_engine", engine)
+    db.execute(text("ALTER TABLE subscriptions ADD CONSTRAINT s3d1_keep CHECK (toss_billing_key IS NOT NULL)"))
+    db.commit()
+    try:
+        _refused(cli, db, "delete_failed", "drop-key", "--sub", sub_id, "--apply", "--confirm", phrase)
+    finally:
+        db.rollback()
+        db.execute(text("ALTER TABLE subscriptions DROP CONSTRAINT s3d1_keep"))
+        db.commit()
+    assert len(errors) == 1 and "toss_billing_key = NULL" in errors[0]
+    assert KEY not in errors[0]
+
+
 def test_drop_key_is_busy_while_another_connection_holds_the_lock(cli, db, platform, toss):  # noqa: F811
     sub_id = _add(db, status="expired")
     phrase = _confirm(cli, "drop-key", "--sub", sub_id)
@@ -527,7 +652,7 @@ def test_errors_show_only_their_type(cli, db, monkeypatch):  # noqa: F811
     _refused(cli, db, "internal_error type=OperationalError", "block", "--sub", 1)
 
 
-def _raise_read(*args):
+def _raise_read(*args, **kwargs):
     raise RuntimeError(KEY + EMAIL + CUSTOMER)
 
 
@@ -561,6 +686,24 @@ def test_script_runs_as_a_process(db, platform):  # noqa: F811
     done = subprocess.run([sys.executable, str(SCRIPT), "block"], env=env, cwd=BACKEND,
                           capture_output=True, text=True, timeout=60)
     assert (done.returncode, done.stderr, json.loads(done.stdout)["reason"]) == (2, "", "bad_arguments")
+
+
+@pytest.mark.parametrize("how", ["reader-gone", "closed", "none"])
+def test_failed_output_exits_two_without_a_traceback(db, platform, how):  # noqa: F811
+    _add(db)
+    env = {**os.environ, "U5_TEST_DATABASE_URL": platform["dsn"]}
+    argv = [sys.executable, str(SCRIPT), "block", "--sub", "1"]
+    if how != "reader-gone":
+        close = "sys.stdout.close()" if how == "closed" else "sys.stdout = None"
+        code = f"import runpy, sys; sys.argv = sys.argv[1:]; {close}; runpy.run_path(sys.argv[0], run_name='__main__')"
+        argv = [sys.executable, "-c", code, *argv[1:]]
+    read_end, write_end = os.pipe()
+    os.close(read_end)  # 읽는 쪽이 없는 파이프
+    try:
+        done = subprocess.run(argv, env=env, cwd=BACKEND, stdout=write_end, stderr=subprocess.PIPE, timeout=60)
+    finally:
+        os.close(write_end)
+    assert (done.returncode, done.stderr) == (2, b"")
 
 
 # ---------------------------------------------------------------- 쓰기 범위

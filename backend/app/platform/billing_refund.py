@@ -12,6 +12,7 @@ from typing import Any
 
 from sqlalchemy import bindparam, create_engine, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -23,6 +24,8 @@ from app.platform.toss_client import toss_configured
 
 COMMANDS = ("block", "block-all", "leftover-keys", "drop-key")
 SINGLE = frozenset({"block", "drop-key"})
+_LOCK_TIMEOUT = "3s"  # block이 대상 행의 행 잠금을 기다리는 상한
+_LOCK_NOT_AVAILABLE = "55P03"
 
 _HAS_KEY = "(toss_billing_key IS NOT NULL AND toss_billing_key <> '')"
 # 명령별 대상 조건. 반영 UPDATE의 WHERE에도 같은 조건을 다시 넣는다.
@@ -105,8 +108,9 @@ def _destination() -> tuple[str, str]:
     return url, ""
 
 
-def _read(db, command: str, sub: int | None) -> list[dict[str, Any]]:
+def _read(db, command: str, sub: int | None, *, lock: bool = False) -> list[dict[str, Any]]:
     only = " AND id = :sid" if sub is not None else ""
+    for_update = "FOR UPDATE" if lock else ""
     rows = db.execute(
         text(
             f"""
@@ -114,11 +118,31 @@ def _read(db, command: str, sub: int | None) -> list[dict[str, Any]]:
             FROM subscriptions
             WHERE {_WHERE[command]}{only}
             ORDER BY id
+            {for_update}
             """
         ),
         {"sid": sub} if sub is not None else {},
     ).mappings().all()
     return [dict(row) for row in rows]
+
+
+def _refuse_shared_key(db, sub: int) -> None:
+    """살아 있는 다른 구독이 같은 빌링키를 쓰면 거절한다. 키 값은 SQL 밖으로 꺼내지 않는다."""
+    shared = db.execute(
+        text(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM subscriptions o
+                JOIN subscriptions s ON s.toss_billing_key = o.toss_billing_key
+                WHERE s.id = :sid AND o.id <> s.id AND o.status IN ('pending', 'active')
+            )
+            """
+        ),
+        {"sid": sub},
+    ).scalar()
+    if shared:
+        raise Refused("key_in_use")
 
 
 def _to_change(rows: list[dict[str, Any]], command: str) -> list[int]:
@@ -160,8 +184,10 @@ def _preview(engine: Engine, command: str, sub: int | None, prefix: str) -> dict
     with engine.connect() as conn:
         conn.execute(text("SET TRANSACTION READ ONLY"))
         rows = _read(conn, command, sub)
-    if sub is not None and not rows:
-        raise Refused(_NOT_ELIGIBLE[command])
+        if sub is not None and not rows:
+            raise Refused(_NOT_ELIGIBLE[command])
+        if command == "drop-key":
+            _refuse_shared_key(conn, sub)
     body = {"ok": True, "command": command, "committed": False, "targets": _targets(rows)}
     if command == "leftover-keys":
         return {**body, "count": len(rows)}
@@ -172,9 +198,11 @@ def _preview(engine: Engine, command: str, sub: int | None, prefix: str) -> dict
     }
 
 
-def _reread(db, command: str, sub: int | None, prefix: str, confirm: str) -> list[dict[str, Any]]:
+def _reread(
+    db, command: str, sub: int | None, prefix: str, confirm: str, *, lock: bool = False
+) -> list[dict[str, Any]]:
     """반영 직전에 다시 읽는다. 대상에서 빠졌거나 문구가 한 글자라도 다르면 거절."""
-    rows = _read(db, command, sub)
+    rows = _read(db, command, sub, lock=lock)
     if (sub is not None and not rows) or _phrase(prefix, command, sub, rows) != confirm:
         raise Refused("state_changed")
     return rows
@@ -183,9 +211,21 @@ def _reread(db, command: str, sub: int | None, prefix: str, confirm: str) -> lis
 def _apply_block(
     engine: Engine, command: str, sub: int | None, prefix: str, confirm: str, state: _State
 ) -> dict[str, Any]:
-    """회원의 해지 신청과 같다. 구독 잠금도 회원 행 잠금도 잡거나 기다리지 않는다."""
+    """대상 행을 잠그고 확인한 뒤 반영한다. 거절하면 커밋 전이라 연결을 닫을 때 전부 되돌아간다.
+
+    구독 잠금(advisory)과 회원 행 잠금은 잡지도 기다리지도 않는다.
+    """
     with engine.connect() as conn:
-        rows = _reread(conn, command, sub, prefix, confirm)
+        conn.execute(text(f"SET LOCAL lock_timeout = '{_LOCK_TIMEOUT}'"))
+        try:
+            rows = _reread(conn, command, sub, prefix, confirm, lock=True)
+        except DBAPIError as exc:
+            if getattr(exc.orig, "pgcode", None) == _LOCK_NOT_AVAILABLE:
+                raise Refused("busy") from None
+            raise
+        # 잠그는 사이에 새로 대상이 된 행은 잠근 목록에 없다.
+        if command == "block-all" and [row["id"] for row in _read(conn, command, sub)] != [row["id"] for row in rows]:
+            raise Refused("state_changed")
         ids = _to_change(rows, command)
         if ids:
             updated = conn.execute(
@@ -199,7 +239,7 @@ def _apply_block(
                 {"ids": ids},
             )
             if updated.rowcount != len(ids):
-                raise Refused("state_changed")  # 커밋 전이라 연결을 닫으면 전부 되돌아간다
+                raise Refused("state_changed")
             state.committed = None
             conn.commit()
             state.committed = True
@@ -214,6 +254,7 @@ def _apply_drop(engine: Engine, sub: int, prefix: str, confirm: str, state: _Sta
     try:
         with Session(engine) as db:
             rows = _reread(db, "drop-key", sub, prefix, confirm)
+            _refuse_shared_key(db, sub)
             key = db.execute(
                 text("SELECT toss_billing_key FROM subscriptions WHERE id = :sid"), {"sid": sub}
             ).scalar()
