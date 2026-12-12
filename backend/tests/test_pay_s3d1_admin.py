@@ -34,7 +34,7 @@ KEY = "SECRET-billing-key-marker"
 EMAIL = "secret-email-marker"
 CUSTOMER = "secret-customer-marker"
 PHRASE = re.compile(r"TEST (BLOCK|BLOCK-ALL|DROP-KEY) sub=(ALL|[0-9]+) n=[0-9]+ fp=[0-9a-f]{12}")
-KEYS = {"ok", "command", "committed", "reason", "targets", "will_change", "changed", "confirm", "count"}
+KEYS = {"ok", "command", "committed", "reason", "targets", "will_change", "changed", "confirm", "count", "remaining"}
 TARGET_KEYS = {"sub", "status", "cancel_at_period_end", "has_key", "next_billing_at"}
 
 
@@ -342,20 +342,6 @@ def test_a_renewal_after_preview_is_refused(cli, db, argv):  # noqa: F811
     _refused(cli, db, "state_changed", *argv, "--apply", "--confirm", phrase)
 
 
-def test_block_all_refuses_a_row_that_became_a_target_while_locking(cli, db, monkeypatch):  # noqa: F811
-    _add(db, 1), _add(db, 2, status="pending", key=None)
-    phrase = _confirm(cli, "block-all")
-
-    def act(conn):
-        db.execute(text("SET LOCAL lock_timeout = '2s'"))  # 잘못해서 이 행까지 잠갔으면 멈추지 말고 실패한다
-        _set(db, 2, f"toss_billing_key = '{KEY}-2'")
-
-    _between_read_and_update(monkeypatch, act)
-    code, body = cli("block-all", "--apply", "--confirm", phrase)
-    assert (code, body["committed"], body["reason"]) == (2, False, "state_changed")
-    assert [row["cancel_at_period_end"] for row in _table(db)] == [False, False]
-
-
 @pytest.mark.parametrize("argv", [("block", "--sub", 1), ("block-all",)])
 def test_a_locked_row_is_busy_after_the_timeout(cli, db, platform, monkeypatch, argv):  # noqa: F811
     _add(db)
@@ -407,7 +393,7 @@ def test_block_all_sets_exactly_the_open_rows_with_a_key(cli, db):  # noqa: F811
     before = _table(db)
     phrase = body["confirm"]
     code, body = cli("block-all", "--apply", "--confirm", phrase)
-    assert (code, body["committed"], body["changed"]) == (0, True, 2)
+    assert (code, body["committed"], body["changed"], body["remaining"]) == (0, True, 2, 0)
     _only_canceled(before, _table(db), targets)
     _refused(cli, db, "state_changed", "block-all", "--apply", "--confirm", phrase)
 
@@ -429,8 +415,126 @@ def test_block_all_without_targets(cli, db):  # noqa: F811
     phrase = _confirm(cli, "block-all")
     assert " n=0 " in phrase
     code, body = cli("block-all", "--apply", "--confirm", phrase)
-    assert (code, body["committed"], body["changed"], body["targets"]) == (0, False, 0, [])
+    assert (code, body["committed"], body["changed"], body["targets"], body["remaining"]) == (0, False, 0, [], 0)
     assert _table(db) == before
+
+
+def _writes_are_free(platform):  # noqa: F811
+    """다른 연결의 UPDATE가 기다리지 않고 된다(표 잠금과 1번 행 잠금이 풀려 있다)."""
+    engine = create_engine(platform["dsn"])
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SET LOCAL lock_timeout = '500ms'"))
+            return conn.execute(text("UPDATE subscriptions SET plan_id = plan_id WHERE id = 1")).rowcount == 1
+    finally:
+        engine.dispose()
+
+
+def test_block_all_holds_every_writer_until_commit(cli, db, platform, monkeypatch):  # noqa: F811
+    """FIX2: 문구 비교 뒤에는 키 저장도 새 행도 커밋까지 막힌다. 읽기는 막지 않는다."""
+    _add(db, 1), _add(db, 2, status="pending", key=None), _add(db, 3, status="expired", key=None)
+    phrase = _confirm(cli, "block-all")
+    engine = _other_engine(platform)
+    done, reads = [], []
+
+    def write(name, sql):
+        with engine.connect() as conn:
+            conn.execute(text(sql))
+            done.append(name)
+
+    threads = [threading.Thread(target=write, args=args, daemon=True) for args in (
+        ("save-key", f"UPDATE subscriptions SET toss_billing_key = '{KEY}-2' WHERE id = 2"),
+        ("new-row", "INSERT INTO subscriptions (user_id, product, source, external_id, status, toss_billing_key) "
+                    f"VALUES (103, 'bundle', 'web_toss', 's3d1-new', 'pending', '{KEY}-new')"),
+    )]
+
+    def act(conn):
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(0.5)
+        assert all(thread.is_alive() for thread in threads) and done == []
+        with engine.connect() as other:
+            other.execute(text("SET lock_timeout = '500ms'"))
+            reads.append(other.execute(text("SELECT count(*) FROM subscriptions WHERE status = 'active'")).scalar())
+
+    _between_read_and_update(monkeypatch, act)
+    _code, body = cli("block-all", "--apply", "--confirm", phrase)
+    for thread in threads:
+        thread.join(10)
+    engine.dispose()
+    assert (body["committed"], body["changed"], [row["sub"] for row in body["targets"]]) == (True, 1, [1])
+    # 막혔던 쓰기가 다시 세기보다 먼저 끝났는지에 따라 달라진다.
+    assert body["ok"] is (body["remaining"] == 0) and body["remaining"] <= 2
+    assert sorted(done) == ["new-row", "save-key"] and reads == [1]
+    assert [row["cancel_at_period_end"] for row in _table(db)] == [True, False, False, False]
+    assert cli("block-all")[1]["will_change"] == 2  # 다음 미리보기에는 나온다
+
+
+def test_an_open_write_makes_only_block_all_busy(cli, db, platform, monkeypatch):  # noqa: F811
+    _add(db, 1), _add(db, 2, status="expired")
+    everything, single = _confirm(cli, "block-all"), _confirm(cli, "block", "--sub", 1)
+    monkeypatch.setattr(admin, "_LOCK_TIMEOUT", "200ms")
+    engine = create_engine(platform["dsn"])
+    holder = engine.connect()
+    holder.execute(text("UPDATE subscriptions SET plan_id = plan_id WHERE id = 2"))  # 대상이 아닌 행
+    timer = threading.Timer(3, holder.rollback)  # 상한이 없어도 시험이 멈추지 않게 풀어 준다
+    timer.start()
+    try:
+        _refused(cli, db, "busy", "block-all", "--apply", "--confirm", everything)
+        assert _writes_are_free(platform)
+        assert cli("block", "--sub", 1, "--apply", "--confirm", single)[1]["changed"] == 1
+        assert timer.is_alive()
+    finally:
+        timer.cancel()
+        timer.join()
+        holder.close()
+        engine.dispose()
+
+
+def test_block_all_leaves_no_lock_behind(cli, db, platform, monkeypatch):  # noqa: F811
+    _add(db)
+    phrase = _confirm(cli, "block-all")
+    free = []
+    real = admin._count_remaining
+    monkeypatch.setattr(admin, "_count_remaining", lambda engine: free.append(_writes_are_free(platform)) or real(engine))
+    _refused(cli, db, "state_changed", "block-all", "--apply", "--confirm", phrase[:-1])
+    assert _writes_are_free(platform) and free == []
+    assert cli("block-all", "--apply", "--confirm", phrase)[1]["ok"] is True
+    assert cli("block-all", "--apply", "--confirm", _confirm(cli, "block-all"))[1]["changed"] == 0
+    assert free == [True, True] and _writes_are_free(platform)
+
+
+@pytest.mark.parametrize("first", [False, True])
+def test_targets_that_appear_after_the_commit_are_reported(cli, db, monkeypatch, first):  # noqa: F811
+    """first: 처음부터 바꿀 것이 없던 경우(n=0). 이때는 반영한 것이 없어 committed가 거짓이다."""
+    _add(db, 1, cancel=first)
+    phrase = _confirm(cli, "block-all")
+    real = admin._count_remaining
+    monkeypatch.setattr(admin, "_count_remaining", lambda engine: (_add(db, 2), real(engine))[1])
+    code, body = cli("block-all", "--apply", "--confirm", phrase)
+    assert (code, body["ok"], body["reason"], body["remaining"]) == (2, False, "targets_remain", 1)
+    assert (body["committed"], body["changed"]) == ((False, 0) if first else (True, 1))
+    assert [row["cancel_at_period_end"] for row in _table(db)] == [True, False]
+
+
+def test_a_failed_recount_still_says_committed(cli, db, monkeypatch):  # noqa: F811
+    _add(db)
+    phrase = _confirm(cli, "block-all")
+    monkeypatch.setattr(admin, "_count_remaining", _raise_read)
+    code, body = cli("block-all", "--apply", "--confirm", phrase)
+    assert (code, body["committed"], body["reason"]) == (2, True, "internal_error type=RuntimeError")
+    assert _table(db)[0]["cancel_at_period_end"] is True
+
+
+def test_the_recount_is_read_only(cli, db, platform):  # noqa: F811
+    _add(db, 1), _add(db, 2, cancel=True)
+    engine = create_engine(platform["dsn"])
+    seen = []
+    event.listen(engine, "after_cursor_execute", lambda conn, cur, sql, *rest: seen.append(sql.strip()))
+    assert admin._count_remaining(engine) == 1
+    engine.dispose()
+    assert "SET TRANSACTION READ ONLY" in seen and "FOR UPDATE" not in seen[-1]
 
 
 # ---------------------------------------------------------------- drop-key

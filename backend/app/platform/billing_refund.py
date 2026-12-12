@@ -24,7 +24,7 @@ from app.platform.toss_client import toss_configured
 
 COMMANDS = ("block", "block-all", "leftover-keys", "drop-key")
 SINGLE = frozenset({"block", "drop-key"})
-_LOCK_TIMEOUT = "3s"  # block이 대상 행의 행 잠금을 기다리는 상한
+_LOCK_TIMEOUT = "3s"  # block·block-all이 행 잠금·표 잠금을 기다리는 상한
 _LOCK_NOT_AVAILABLE = "55P03"
 
 _HAS_KEY = "(toss_billing_key IS NOT NULL AND toss_billing_key <> '')"
@@ -213,19 +213,19 @@ def _apply_block(
 ) -> dict[str, Any]:
     """대상 행을 잠그고 확인한 뒤 반영한다. 거절하면 커밋 전이라 연결을 닫을 때 전부 되돌아간다.
 
+    block-all은 표 쓰기를 막은 채 읽고 바꾼다. 커밋하는 순간의 대상과 바꾼 행이 같다(다른 연결의 읽기는 막지 않는다).
     구독 잠금(advisory)과 회원 행 잠금은 잡지도 기다리지도 않는다.
     """
     with engine.connect() as conn:
         conn.execute(text(f"SET LOCAL lock_timeout = '{_LOCK_TIMEOUT}'"))
         try:
+            if command == "block-all":
+                conn.execute(text("LOCK TABLE subscriptions IN SHARE ROW EXCLUSIVE MODE"))
             rows = _reread(conn, command, sub, prefix, confirm, lock=True)
         except DBAPIError as exc:
             if getattr(exc.orig, "pgcode", None) == _LOCK_NOT_AVAILABLE:
                 raise Refused("busy") from None
             raise
-        # 잠그는 사이에 새로 대상이 된 행은 잠근 목록에 없다.
-        if command == "block-all" and [row["id"] for row in _read(conn, command, sub)] != [row["id"] for row in rows]:
-            raise Refused("state_changed")
         ids = _to_change(rows, command)
         if ids:
             updated = conn.execute(
@@ -243,7 +243,19 @@ def _apply_block(
             state.committed = None
             conn.commit()
             state.committed = True
-    return _applied(command, rows, len(ids), state)
+    body = _applied(command, rows, len(ids), state)
+    if command == "block-all":
+        body["remaining"] = _count_remaining(engine)
+        if body["remaining"]:
+            body.update(ok=False, reason="targets_remain")
+    return body
+
+
+def _count_remaining(engine: Engine) -> int:
+    """반영이 끝난 뒤 새로 생긴 block-all 대상 수. 잠금이 풀린 뒤라 새 연결로 센다."""
+    with engine.connect() as conn:
+        conn.execute(text("SET TRANSACTION READ ONLY"))
+        return len(_read(conn, "block-all", None))
 
 
 def _apply_drop(engine: Engine, sub: int, prefix: str, confirm: str, state: _State) -> dict[str, Any]:
