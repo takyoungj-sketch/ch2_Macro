@@ -177,9 +177,12 @@
         return typeof detail === "string" && Object.prototype.hasOwnProperty.call(messages, detail) ? messages[detail] : fallback;
       }
 
-      // 서버 시각의 한국 날짜(일). 브라우저 시계와 시간대를 쓰지 않는다.
-      function serverDayKst() {
-        return new Date(Date.parse(subInfo.server_time) + 9 * 60 * 60 * 1000).getUTCDate();
+      // 서버 시각의 한국 날짜(일)로 만든 자동결제 안내. 브라우저 시계와 시간대를 쓰지 않는다.
+      function billingDayLine() {
+        const day = new Date(Date.parse(subInfo.server_time) + 9 * 60 * 60 * 1000).getUTCDate();
+        return Number.isNaN(day)
+          ? "그 뒤 매월 같은 날에 자동 결제됩니다. (그 날짜가 없는 달은 말일)"
+          : `그 뒤 매월 ${day}일에 자동 결제됩니다. (그 날짜가 없는 달은 말일)`;
       }
 
       function formatServerDate(iso) {
@@ -277,15 +280,19 @@
         const data = await res.json();
         const grid = document.getElementById("plan-grid");
         grid.replaceChildren();
-        const hidePlans = subInfo && (subInfo.billing === "scheduled" || subInfo.billing === "active");
+        const hidePlans = subInfo && ["scheduled", "active", "scheduled_canceled", "active_canceled"].includes(subInfo.billing);
         if (hidePlans) {
           return;
         }
         const plan = (data.plans || []).find((p) => p.id === "ch2_monthly");
-        if (plan) {
+        if (plan && Number.isFinite(plan.price)) {
           const card = document.createElement("div");
           card.className = "plan-card";
-          card.innerHTML = `<h3>CH2 월 구독 · Macro와 FieldNote 포함</h3><p>월 ${plan.price.toLocaleString()}원</p>`;
+          const title = document.createElement("h3");
+          title.textContent = "CH2 월 구독 · Macro와 FieldNote 포함";
+          const price = document.createElement("p");
+          price.textContent = `월 ${plan.price.toLocaleString()}원`;
+          card.append(title, price);
           const actions = document.createElement("div");
           actions.className = "pay-actions";
           const cardBtn = document.createElement("button");
@@ -320,7 +327,7 @@
         terms.className = "policy-list";
         terms.innerHTML = `
           <li>신청하면 카드를 등록하고 바로 첫 결제됩니다.</li>
-          <li>그 뒤 매월 ${serverDayKst()}일에 자동 결제됩니다. (그 날짜가 없는 달은 말일)</li>
+          <li>${billingDayLine()}</li>
           <li>언제든 이 페이지에서 해지할 수 있습니다. 해지하면 다음 결제부터 멈추고, 이미 결제한 기간은 끝까지 이용합니다.</li>
           <li>이미 결제한 이용기간은 환불되지 않습니다. 다만 관계 법령이 정한 경우에는 그에 따릅니다. <a href="/refund/">환불 정책</a></li>`;
         const label = document.createElement("label");
