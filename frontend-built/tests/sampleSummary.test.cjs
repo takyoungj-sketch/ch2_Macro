@@ -60,11 +60,26 @@ test("IQR only, without missing rows", () => {
   );
 });
 
-test("a missing row outside the IQR counts once, under IQR, so the line adds up", () => {
+test("a missing row outside the IQR counts once, under IQR, and the overlap is named", () => {
   // IQR 로 4건이 빠졌고 그중 1건은 연식도 없다: flow.iqr_removed 는 3, funnel 결측은 2.
   assert.equal(
     sampleSummaryLine(sample(162, 2), [], flow(166, 3)),
-    "조회 166건 → 제외 6건(IQR 이상치 4, 연식 결측 2) → 최종 160건 · 대장 보강 연식 3건",
+    "조회 166건 → 제외 6건(IQR 이상치 4(결측 겹침 1 포함), 연식 결측 2) → 최종 160건 · 대장 보강 연식 3건",
+  );
+});
+
+test("the overlap explains the gap to the detail panel count", () => {
+  // 검수 사례(종로구): IQR 먼저 58건, 상세 상단 51건.
+  assert.equal(
+    sampleSummaryLine(sample(484, 176), [], flow(542, 51)),
+    "조회 542건 → 제외 234건(IQR 이상치 58(결측 겹침 7 포함), 연식 결측 176) → 최종 308건 · 대장 보강 연식 3건",
+  );
+});
+
+test("IQR removals that are all missing rows still appear", () => {
+  assert.equal(
+    sampleSummaryLine(sample(162, 5), [], flow(165, 0)),
+    "조회 165건 → 제외 8건(IQR 이상치 3(결측 겹침 3 포함), 연식 결측 5) → 최종 157건 · 대장 보강 연식 3건",
   );
 });
 
