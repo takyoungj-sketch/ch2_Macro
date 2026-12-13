@@ -1,6 +1,7 @@
 """운영자용 구독 쓰기 도구(PAY-S3D1): 해지 예약 걸기와 남은 빌링키 지우기.
 
 미리보기가 준 확인 문구를 그대로 받아야 반영한다. 읽고 쓰는 표는 subscriptions 하나다.
+주문 하나를 다루는 환불 명령(ORDER)의 본체는 billing_refund_orders에 있고 여기서는 넘겨주기만 한다.
 이메일·고객키·빌링키·회원 ID는 결과에 넣지 않는다.
 """
 
@@ -22,8 +23,9 @@ from app.platform.billing_period import KST
 from app.platform.db import _normalize_url
 from app.platform.toss_client import toss_configured
 
-COMMANDS = ("block", "block-all", "leftover-keys", "drop-key")
+COMMANDS = ("block", "block-all", "leftover-keys", "drop-key", "refund-hold", "refund-apply")
 SINGLE = frozenset({"block", "drop-key"})
+ORDER = frozenset({"refund-hold", "refund-apply"})
 _LOCK_TIMEOUT = "3s"  # block·block-all이 행 잠금·표 잠금을 기다리는 상한
 _BUSY_CODES = frozenset({"55P03", "40P01"})  # 잠금 상한을 넘김, 교착으로 끊김. 둘 다 전부 되돌아간다
 
@@ -53,11 +55,14 @@ class _State:
     committed: bool | None = False
 
 
-def run(command: str, *, sub: int | None = None, apply: bool = False, confirm: str | None = None) -> dict[str, Any]:
+def run(
+    command: str, *, sub: int | None = None, apply: bool = False, confirm: str | None = None,
+    order: str | None = None, access: str | None = None,
+) -> dict[str, Any]:
     """명령 하나를 처리하고 출력할 값을 돌려준다. 예외를 밖으로 올리지 않는다."""
     state = _State()
     try:
-        body = _run(command, sub, apply, confirm, state)
+        body = _run(command, sub, apply, confirm, state, order, access)
     except Refused as exc:
         return {"ok": False, "command": command, "committed": False, "reason": exc.reason}
     except Exception as exc:  # noqa: BLE001 - 메시지에는 접속 정보나 값이 들어 있을 수 있어 종류만 남긴다
@@ -67,8 +72,13 @@ def run(command: str, *, sub: int | None = None, apply: bool = False, confirm: s
     return body
 
 
-def _run(command: str, sub: int | None, apply: bool, confirm: str | None, state: _State) -> dict[str, Any]:
+def _run(
+    command: str, sub: int | None, apply: bool, confirm: str | None, state: _State,
+    order: str | None = None, access: str | None = None,
+) -> dict[str, Any]:
     if command not in COMMANDS or (command in SINGLE) != (sub is not None):
+        raise Refused("bad_arguments")
+    if (command in ORDER) != (order is not None) or (access is not None and command != "refund-apply"):
         raise Refused("bad_arguments")
     if command == "leftover-keys" and apply:
         raise Refused("read_only_command")
@@ -78,7 +88,7 @@ def _run(command: str, sub: int | None, apply: bool, confirm: str | None, state:
         raise Refused("confirm_required")
     if command == "block-all" and ws.billing_gate() != "paused":
         raise Refused("billing_not_paused")
-    if command == "drop-key" and not toss_configured():
+    if command in ("drop-key", "refund-apply") and not toss_configured():
         raise Refused("toss_unconfigured")
     url, prefix = _destination()
     if apply and not confirm.startswith(prefix):
@@ -86,6 +96,10 @@ def _run(command: str, sub: int | None, apply: bool, confirm: str | None, state:
     # 오류 메시지에 바인드값(빌링키)이 실리지 않게 한다.
     engine = create_engine(_normalize_url(url), hide_parameters=True)
     try:
+        if command in ORDER:
+            from app.platform import billing_refund_orders  # 그쪽이 이 모듈을 쓰므로 부를 때 가져온다
+
+            return billing_refund_orders.run(engine, command, order, access, prefix, confirm, state)
         if not apply:
             return _preview(engine, command, sub, prefix)
         if command == "drop-key":

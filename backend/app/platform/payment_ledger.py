@@ -19,10 +19,12 @@ _ALLOWED_FROM = {
     "declined": ("attempted", "unknown"),
     "unknown": ("attempted",),
     "void": ("attempted", "unknown"),
+    "canceled": ("approved", "partial_canceled"),
+    "partial_canceled": ("approved", "partial_canceled"),
 }
 
 # 반영 복구가 지우지 않는 확인 사유. 새 확인 사유를 만들면 여기에 더한다.
-_STICKY_REVIEW_REASONS = ("cancel_signal", "approved_after_void")
+_STICKY_REVIEW_REASONS = ("cancel_signal", "approved_after_void", "refund_pending")
 _STICKY_SQL = ", ".join(f"'{reason}'" for reason in _STICKY_REVIEW_REASONS)
 
 
@@ -305,6 +307,112 @@ def flag_cancel_signal(db: Session, order_id: str, *, at: datetime, basis: str, 
             """
         ),
         {"oid": order_id, "at_text": _stamp(at), "basis": basis, "actor": actor},
+    )
+    return result.rowcount == 1
+
+
+def flag_refund_pending(db: Session, order_id: str, *, at: datetime, actor: str) -> bool:
+    """운영자가 환불하기로 한 주문. 상태는 그대로 두고 확인 필요를 켠다. 이력은 한 번만."""
+    result = db.execute(
+        text(
+            """
+            UPDATE payment_ledger
+            SET review_needed = TRUE,
+                history = CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(history) AS item
+                        WHERE item->>'reason' = 'refund_pending'
+                    ) THEN history
+                    ELSE history || jsonb_build_array(jsonb_build_object(
+                        'at', CAST(:at_text AS text), 'from', status, 'to', status,
+                        'reason', 'refund_pending', 'basis', 'operator',
+                        'actor', CAST(:actor AS text)
+                    ))
+                END,
+                updated_at = now()
+            WHERE order_id = :oid AND status IN ('approved', 'partial_canceled')
+              AND NOT (
+                review_needed AND EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(history) AS item
+                    WHERE item->>'reason' = 'refund_pending'
+                )
+              )
+            """
+        ),
+        {"oid": order_id, "at_text": _stamp(at), "actor": actor},
+    )
+    return result.rowcount == 1
+
+
+def record_cancel(
+    db: Session,
+    order_id: str,
+    *,
+    to_status: str,
+    cancel_total_krw: int,
+    canceled_at: datetime,
+    at: datetime,
+    basis: str,
+    actor: str,
+) -> bool:
+    """토스 조회로 확인한 취소를 적는다. cancel_total_krw는 누적 합이고 전보다 늘어야 한다.
+
+    전액이면 canceled, 미만이면 partial_canceled만 된다. 이용기간을 못 넣은 건의 부분 취소는 확인 필요를 그대로 둔다.
+    """
+    # 오른쪽의 status·cancel_total_krw는 바뀌기 전 값이다.
+    statement = text(
+        """
+        UPDATE payment_ledger
+        SET history = history || jsonb_build_array(jsonb_build_object(
+                'at', CAST(:at_text AS text), 'from', status, 'to', CAST(:to_status AS text),
+                'reason', 'refund_applied', 'basis', CAST(:basis AS text), 'actor', CAST(:actor AS text),
+                'cancel_krw', CAST(:total AS integer) - COALESCE(cancel_total_krw, 0)
+            )),
+            status = :to_status,
+            cancel_total_krw = :total,
+            review_needed = CASE
+                WHEN :to_status = 'canceled' OR period_end IS NOT NULL THEN FALSE
+                ELSE review_needed
+            END,
+            retain_until = GREATEST(retain_until, CAST(:canceled_at AS timestamptz) + INTERVAL '5 years'),
+            updated_at = now()
+        WHERE order_id = :oid AND status IN :from_statuses
+          AND COALESCE(cancel_total_krw, 0) < :total
+          AND (
+            (:to_status = 'canceled' AND :total = amount_krw)
+            OR (:to_status = 'partial_canceled' AND :total < amount_krw)
+          )
+        """
+    ).bindparams(bindparam("from_statuses", expanding=True))
+    result = db.execute(
+        statement,
+        {
+            "oid": order_id, "to_status": to_status, "from_statuses": list(_ALLOWED_FROM[to_status]),
+            "total": int(cancel_total_krw), "canceled_at": canceled_at, "at_text": _stamp(at),
+            "basis": basis, "actor": actor,
+        },
+    )
+    return result.rowcount == 1
+
+
+def clear_refund_review(db: Session, order_id: str, *, cancel_total_krw: int, at: datetime, actor: str) -> bool:
+    """이미 적힌 취소 합이 토스와 같다고 확인된 행의 확인 필요를 끈다."""
+    result = db.execute(
+        text(
+            """
+            UPDATE payment_ledger
+            SET review_needed = FALSE,
+                history = history || jsonb_build_array(jsonb_build_object(
+                    'at', CAST(:at_text AS text), 'from', status, 'to', status,
+                    'reason', 'refund_confirmed', 'basis', 'lookup',
+                    'actor', CAST(:actor AS text)
+                )),
+                updated_at = now()
+            WHERE order_id = :oid AND review_needed AND cancel_total_krw = :total
+              AND (status = 'canceled' OR (status = 'partial_canceled' AND period_end IS NOT NULL))
+            """
+        ),
+        {"oid": order_id, "total": int(cancel_total_krw), "at_text": _stamp(at), "actor": actor},
     )
     return result.rowcount == 1
 
