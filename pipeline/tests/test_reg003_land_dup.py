@@ -111,6 +111,54 @@ def test_old_cancelled_new_valid_swaps():
     assert [(r["id"], r["beopjungri_code"], r["is_cancelled"]) for r in after] == [(1, NEW, True)]
 
 
+def test_old_cancelled_new_valid_needs_same_category():
+    """지목이 다르면 해제 짝이 아니다: 새 유효 행도 옛 해제 행도 그대로 둔다."""
+    rows = [ledger_row(1, cancelled=True, land_category="장"), ledger_row(2, NEW, land_category="도")]
+    plan, summary = plan_of(*rows)
+    assert plan == {}
+    assert [(h["old_id"], h["new_id"]) for h in summary["cancel_pairs_held"]] == [(1, 2)]
+    assert not any(summary["actions"].values())
+    assert reg.ledger_after(rows, plan.values()) == rows
+    same = plan_of(*rows[:1], ledger_row(2, NEW, land_category="장"))[1]
+    assert same["actions"]["delete_new_valid"] == 1 and same["cancel_pairs_held"] == []
+
+
+def test_two_old_states_do_not_look_at_category():
+    """옛 코드에 유효·해제가 둘 다 있는 거래는 지목과 상관없이 둘 다 남긴다(T 결정)."""
+    plan, summary = plan_of(
+        ledger_row(1), ledger_row(2, cancelled=True, land_category="장"), ledger_row(3, NEW)
+    )
+    assert {i: p.action for i, p in plan.items()} == {1: "delete_duplicate", 2: "move_old_missing"}
+    assert summary["cancel_pairs_held"] == []
+
+
+@pytest.mark.parametrize("rows, held, message", [
+    ("held", "same", "R4 target rows reached"),
+    ("held", "none", "held cancel pairs differ"),
+    ("left", "same", "still in old and new codes"),
+])
+def test_r4_allows_only_the_held_pairs(monkeypatch, rows, held, message):
+    ledger = [ledger_row(1, cancelled=True, land_category="장"), ledger_row(2, NEW, land_category="도")]
+    pairs = plan_of(*ledger)[1]["cancel_pairs_held"]
+    if rows == "left":
+        ledger += [ledger_row(3, lot="2*"), ledger_row(4, NEW, lot="2*")]
+    counts = {}
+    for row in ledger:
+        counts[row["beopjungri_code"]] = counts.get(row["beopjungri_code"], 0) + 1
+    monkeypatch.setattr(reg, "fetch_land", lambda *_a: ledger)
+
+    def next_check(*_a):
+        raise RuntimeError("R4 target rows reached")
+
+    monkeypatch.setattr(reg, "one", next_check)  # 그다음 검사까지 갔으면 이 부분은 통과한 것
+    want = {
+        "target_rows": len(ledger), "deleted_rows": 0, "expected_code_counts": counts,
+        "cancel_pairs_held": pairs if held == "same" else [],
+    }
+    with pytest.raises(RuntimeError, match=message):
+        reg.validate_after(None, PAIRS, {}, reg.Plan([], [], {}, {}), {"plan": want}, {}, {})
+
+
 @pytest.mark.parametrize("new_cancelled, moved_id, deleted_id", [(False, 2, 1), (True, 1, 2)])
 def test_two_old_states_both_survive_in_new_code(new_cancelled, moved_id, deleted_id):
     """원천에 유효·해제가 두 줄로 있는 거래: 새 코드에 없는 쪽만 옮기고 새 행은 지우지 않는다."""

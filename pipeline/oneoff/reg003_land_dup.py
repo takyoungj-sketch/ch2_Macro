@@ -291,7 +291,7 @@ MOVE_ACTIONS = ("move_old_cancelled", "move_old_missing")
 class LandPlanRow:
     # "delete_duplicate"     옛 행. 새 코드에 같은 hash가 있음
     # "delete_old_valid"     옛 유효 행. 새 코드에는 해제 행만 있음
-    # "delete_new_valid"     새 유효 행. 옛 코드에는 해제 행이 있고 새 코드에는 해제 행이 없음
+    # "delete_new_valid"     새 유효 행. 옛 코드에는 지목이 같은 해제 행만 있고 새 코드에는 해제 행이 없음
     # "move_old_cancelled"   그 옛 해제 행. 새 코드로 옮김
     # "move_old_missing"     옛 코드에 유효·해제 행이 둘 다 있고 새 코드에는 하나뿐일 때, 새 코드에 없는 쪽.
     #                        원천에 두 줄로 신고된 거래라 새 코드에도 둘 다 남긴다(T 결정 2026-12-13)
@@ -304,7 +304,10 @@ class LandPlanRow:
 
 
 def classify_trade(trade: Trade, new_code: str) -> list[LandPlanRow]:
-    """옛·새 한쪽에만 있는 거래는 건드리지 않는다. 해제 여부만 어긋난 한 줄씩이면 해제 쪽을 남긴다."""
+    """옛·새 한쪽에만 있는 거래는 건드리지 않는다. 해제 여부만 어긋난 한 줄씩이면 해제 쪽을 남긴다.
+
+    옛 해제·새 유효는 지목까지 같아야 짝이다(hash에 지목이 없다. REG-002와 같은 규칙). 다르면 둘 다 둔다.
+    """
     old, new = trade.old, trade.new
     if not old or not new:
         return []
@@ -326,6 +329,8 @@ def classify_trade(trade: Trade, new_code: str) -> list[LandPlanRow]:
     if len(old) == 2:
         return [*out, planned("move_old_missing", row, moved_hash(row))]
     if row["is_cancelled"]:
+        if row["land_category"] != new[False]["land_category"]:
+            return []
         return [
             planned("move_old_cancelled", row, moved_hash(row)),
             planned("delete_new_valid", new[False], moved_hash(row)),
@@ -608,13 +613,23 @@ def classify_ledger(
     regions: dict[str, Counter] = {t.label: Counter() for t in TARGETS}
     new_to_old = {new: old for old, new in pairs.items()}
     quality: Counter[str] = Counter()
-    moves = []
+    moves, held = [], []
     for trade in group_trades(rows, pairs).values():
         if not trade.old or not trade.new:
             continue
         new_code = next(iter(trade.new.values()))["beopjungri_code"]
         items = classify_trade(trade, new_code)
         land += items
+        if True in trade.old and False in trade.new and (not items or items[0].action == "move_old_cancelled"):
+            old, new = trade.old[True], trade.new[False]
+            (moves if items else held).append({
+                "old_id": int(old["id"]), "new_id": int(new["id"]),
+                "contract": str(old["contract_date"])[:7], "new_code": new_code,
+                "old_category": old["land_category"], "new_category": new["land_category"],
+                "area_sqm": float(old["area_sqm"]),
+            })
+        if not items:
+            continue
         stat = regions[is_target(new_to_old[new_code], new_code).label]
         stat["trades"] += 1
         stat.update(p.action for p in items)
@@ -634,14 +649,6 @@ def classify_ledger(
         if "move_old_missing" in actions:
             kind = "valid" if False not in trade.new else "cancelled"
             quality[f"move_old_missing.{kind}_row_moved"] += 1
-        if "move_old_cancelled" in actions:
-            old = trade.old[True]
-            moves.append({
-                "old_id": int(old["id"]), "new_id": int(trade.new[False]["id"]),
-                "contract": str(old["contract_date"])[:7], "new_code": new_code,
-                "old_category": old["land_category"], "new_category": trade.new[False]["land_category"],
-                "area_sqm": float(old["area_sqm"]),
-            })
     moves.sort(key=lambda m: m["old_id"])
     actions = Counter(p.action for p in land)
     return land, {
@@ -649,6 +656,8 @@ def classify_ledger(
         "actions": {a: actions[a] for a in (
             "delete_duplicate", "delete_old_valid", "delete_new_valid", *MOVE_ACTIONS)},
         "quality": dict(sorted(quality.items())),
+        # 지목이 달라 짝으로 보지 않은 옛 해제·새 유효. 둘 다 그대로 둔다.
+        "cancel_pairs_held": sorted(held, key=lambda m: m["old_id"]),
         "move_sample": moves[:: max(1, len(moves) // 10)][:10],
     }
 
@@ -1044,8 +1053,11 @@ def validate_after(
     if dict(Counter(r["beopjungri_code"] for r in rows)) != want["expected_code_counts"]:
         raise RuntimeError("R4 code counts differ")
     # 저장 hash가 공식과 같은지도 group_trades가 본다.
-    if any(t.old and t.new for t in group_trades(rows, pairs).values()):
-        raise RuntimeError("R4 same trade still in old and new codes")
+    left, summary = classify_ledger(rows, pairs)
+    if left:
+        raise RuntimeError(f"R4 same trade still in old and new codes: {len(left)}")
+    if summary["cancel_pairs_held"] != want["cancel_pairs_held"]:
+        raise RuntimeError("R4 held cancel pairs differ from baseline")
     unique = one(
         conn,
         "SELECT count(*) FROM pg_index i "
