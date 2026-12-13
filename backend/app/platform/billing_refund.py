@@ -25,7 +25,7 @@ from app.platform.toss_client import toss_configured
 COMMANDS = ("block", "block-all", "leftover-keys", "drop-key")
 SINGLE = frozenset({"block", "drop-key"})
 _LOCK_TIMEOUT = "3s"  # block·block-all이 행 잠금·표 잠금을 기다리는 상한
-_LOCK_NOT_AVAILABLE = "55P03"
+_BUSY_CODES = frozenset({"55P03", "40P01"})  # 잠금 상한을 넘김, 교착으로 끊김. 둘 다 전부 되돌아간다
 
 _HAS_KEY = "(toss_billing_key IS NOT NULL AND toss_billing_key <> '')"
 # 명령별 대상 조건. 반영 UPDATE의 WHERE에도 같은 조건을 다시 넣는다.
@@ -222,24 +222,26 @@ def _apply_block(
             if command == "block-all":
                 conn.execute(text("LOCK TABLE subscriptions IN SHARE ROW EXCLUSIVE MODE"))
             rows = _reread(conn, command, sub, prefix, confirm, lock=True)
+            ids = _to_change(rows, command)
+            if ids:
+                updated = conn.execute(
+                    text(
+                        f"""
+                        UPDATE subscriptions
+                        SET cancel_at_period_end = TRUE, updated_at = now()
+                        WHERE id IN :ids AND cancel_at_period_end = FALSE AND {_WHERE[command]}
+                        """
+                    ).bindparams(bindparam("ids", expanding=True)),
+                    {"ids": ids},
+                )
+                if updated.rowcount != len(ids):
+                    raise Refused("state_changed")
         except DBAPIError as exc:
-            if getattr(exc.orig, "pgcode", None) == _LOCK_NOT_AVAILABLE:
+            if getattr(exc.orig, "pgcode", None) in _BUSY_CODES:
                 raise Refused("busy") from None
             raise
-        ids = _to_change(rows, command)
         if ids:
-            updated = conn.execute(
-                text(
-                    f"""
-                    UPDATE subscriptions
-                    SET cancel_at_period_end = TRUE, updated_at = now()
-                    WHERE id IN :ids AND cancel_at_period_end = FALSE AND {_WHERE[command]}
-                    """
-                ).bindparams(bindparam("ids", expanding=True)),
-                {"ids": ids},
-            )
-            if updated.rowcount != len(ids):
-                raise Refused("state_changed")
+            # 커밋 도중의 오류는 반영 여부를 알 수 없어 busy로 바꾸지 않는다.
             state.committed = None
             conn.commit()
             state.committed = True

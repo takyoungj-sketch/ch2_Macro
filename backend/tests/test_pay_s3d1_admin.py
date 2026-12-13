@@ -12,12 +12,15 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from datetime import timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import Connection
+from sqlalchemy.exc import OperationalError
 
 from app.config import settings
 from app.platform import billing_refund as admin
@@ -363,6 +366,78 @@ def test_a_locked_row_is_busy_after_the_timeout(cli, db, platform, monkeypatch, 
         holder.close()
         engine.dispose()
     assert cli(*argv, "--apply", "--confirm", phrase)[1]["changed"] == 1
+
+
+@pytest.mark.parametrize("victim", ["block", "block-all"])
+def test_a_deadlock_victim_is_busy(cli, db, platform, monkeypatch, victim):  # noqa: F811
+    """FIX3: 단건이 행을 쥐고 멈춘 사이 일괄이 표를 잠그고 그 행을 기다린다. PostgreSQL이 한쪽을 끊는다.
+
+    교착 검사는 기다리기 시작하고 1초(deadlock_timeout) 뒤 한 번 돈다. 고리가 생긴 뒤 검사한 쪽이 끊긴다.
+    """
+    _add(db, 1), _add(db, 2)
+    single, everything = _confirm(cli, "block", "--sub", 1), _confirm(cli, "block-all")
+    monkeypatch.setattr(admin, "_LOCK_TIMEOUT", "20s")  # 잠금 상한이 아니라 교착으로 끊기게 한다
+    engine = _other_engine(platform)
+    results = {}
+    thread = threading.Thread(
+        target=lambda: results.update({"block-all": admin.run("block-all", apply=True, confirm=everything)}), daemon=True)
+
+    def act(conn):
+        if threading.current_thread() is thread:
+            return
+        thread.start()
+        deadline = time.monotonic() + 10
+        with engine.connect() as other:
+            while not other.execute(text(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE%'"
+            )).scalar():
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+        if victim == "block":
+            time.sleep(1.5)  # 일괄의 교착 검사가 먼저 지나가게 한다
+
+    _between_read_and_update(monkeypatch, act)
+    _code, results["block"] = cli("block", "--sub", 1, "--apply", "--confirm", single)
+    thread.join(30)
+    engine.dispose()
+    winner = "block-all" if victim == "block" else "block"
+    assert results[victim] == {"ok": False, "command": victim, "committed": False, "reason": "busy"}
+    assert (results[winner]["ok"], results[winner]["committed"]) == (True, True)
+    changed = {1, 2} if winner == "block-all" else {1}
+    assert results[winner]["changed"] == len(changed)
+    assert {row["id"] for row in _table(db) if row["cancel_at_period_end"]} == changed
+
+
+@pytest.mark.parametrize("argv", [("block", "--sub", 1), ("block-all",)])
+def test_a_lost_connection_is_not_busy(cli, db, platform, monkeypatch, argv):  # noqa: F811
+    _add(db)
+    phrase = _confirm(cli, *argv)
+    engine = _other_engine(platform)
+
+    def act(conn):
+        pid = conn.execute(text("SELECT pg_backend_pid()")).scalar()
+        with engine.connect() as other:
+            assert other.execute(text("SELECT pg_terminate_backend(:pid, 5000)"), {"pid": pid}).scalar()
+
+    _between_read_and_update(monkeypatch, act)
+    _refused(cli, db, "internal_error type=OperationalError", *argv, "--apply", "--confirm", phrase)
+    engine.dispose()
+
+
+def test_a_deadlock_during_the_commit_stays_unknown(cli, db, monkeypatch):  # noqa: F811
+    _add(db)
+    phrase = _confirm(cli, "block", "--sub", 1)
+
+    class Deadlock(Exception):
+        pgcode = "40P01"
+
+    def commit(_conn):
+        raise OperationalError("COMMIT", {}, Deadlock())
+
+    monkeypatch.setattr(Connection, "commit", commit)
+    code, body = cli("block", "--sub", 1, "--apply", "--confirm", phrase)
+    assert (code, body["reason"], "committed" in body) == (2, "internal_error type=OperationalError", False)
 
 
 # ---------------------------------------------------------------- block-all
