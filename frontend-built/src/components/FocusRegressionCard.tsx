@@ -46,6 +46,7 @@ export default function FocusRegressionCard({
   sampleFlow, composition, allowRerun = false, onDropVariable, onKeepUnknown,
 }: Props) {
   const analysis = result.analysis;
+  const summaryLine = sampleSummaryLine(result.sample, [], sampleFlow);
   const limited = Boolean(analysis?.provision?.identification_limited || (analysis?.design_rank != null && analysis.design_rank < analysis.coefficient_n));
   const caution = limited ? "일부 변수의 효과를 따로 구분하기 어렵습니다. 계수 해석에 주의해 주세요."
     : analysis?.provision?.tier === "caution" || result.n < 30 ? "표본에 비해 변수가 많거나 표본이 적어, 계수 해석에 주의가 필요합니다." : null;
@@ -75,7 +76,7 @@ export default function FocusRegressionCard({
       </div>
       <div className="text-right">
         <div className="flex items-center justify-end gap-1 text-sm font-medium">적합 거래 {fmtNum(result.n)}건 <StatsGlossaryHelp termId="fit_n" size="xs" /></div>
-        {sampleSummaryLine(result.sample) && <p className="mt-1 max-w-md text-xs text-slate-500 dark:text-slate-400" data-sample-summary>{sampleSummaryLine(result.sample)}</p>}
+        {summaryLine && <p className="mt-1 max-w-md text-xs text-slate-500 dark:text-slate-400" data-sample-summary>{summaryLine}</p>}
       </div>
     </header>
     {sampleFlow && <SampleFlowNotices flow={sampleFlow} allowRerun={allowRerun} onDropVariable={onDropVariable} onKeepUnknown={onKeepUnknown} />}
