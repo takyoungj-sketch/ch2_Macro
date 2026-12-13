@@ -8,7 +8,11 @@
                       --baseline <파일>을 함께 주면 그 파일을 기준값으로 읽는다(쓰지 않는다).
   --rehearsal         위 모드를 로컬 임시 DB <이름>_reg002r 에서 한다(원래 DB에는 접속하지 않는다).
 
-토지에서 지우는 행의 land_transactions_raw는 보관 표에 복사한 뒤 같은 트랜잭션에서 지운다.
+  --export-archive <파일>  보관 표를 pg_dump(-Fc)로 뜨고 옆에 <파일>.json(sha256·행 수)을 적는다.
+  --drop-archive <파일>    그 파일·sha256·표 내용이 모두 맞을 때만 보관 표를 DROP한다.
+
+토지에서 지우는 행의 raw와, 원장에 연결되지 않은 옛 인천 이름 raw는 보관 표에 복사한 뒤
+같은 트랜잭션에서 지운다. 보관 표는 운영에 올리지 않는다(Promote 덤프 전에 export → drop).
 하지 않는 것: 그 밖의 raw, 마트, region_neighbors, 임대 원장, 전체 재시드.
 구조는 화성 선례(origin/cursor/reg-001 ca45f99b, pipeline/oneoff/reg001_hwaseong.py)를 따른다.
 """
@@ -23,6 +27,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any, Iterable, Mapping
 
@@ -40,7 +45,7 @@ from transaction_hash import hash_from_series  # noqa: E402  (loader clean.py와
 DEFAULT_MASTER = REPO_ROOT / "data" / "region_codes" / "법정동코드 전체자료(260701).txt"
 DEFAULT_BACKUP_MANIFEST = Path(r"D:\ch2\_db_backup\monthly-202612\MANIFEST.txt")
 DEFAULT_BASELINE = Path(r"D:\ch2\_db_backup\monthly-202612\reg002_baseline_pre.json")
-BASELINE_KIND = "reg002_incheon_baseline_v2"
+BASELINE_KIND = "reg002_incheon_baseline_v3"
 DB_NAMES = ("land_stats", "built_stats", "collective_stats", "rent_stats")
 REHEARSAL_SUFFIX = "_reg002r"
 MARKER = "reg002"
@@ -174,6 +179,10 @@ LINK_TABLE = "land_transaction_trait_link"
 LINK_CODE = "ledger_beopjungri_code"
 RAW_TABLE = "land_transactions_raw"
 RAW_ARCHIVE = "land_transactions_raw_reg002_removed"
+ARCHIVE_KIND = "reg002_raw_archive_v1"
+DEFAULT_PG_BIN = r"C:\Program Files\PostgreSQL\18\bin"
+# 옛 link를 새 hash로 옮겨 남기는 처리. hash 말고는 아무 열도 바꾸지 않는다.
+KEPT_LINK_ACTIONS = ("keep_old", "relocate", "rekey")
 # raw의 시군구 이름이 옛 인천 중·동·서구인가. 새 이름(제물포구 등)과 연수구 등은 맞지 않는다.
 OLD_NAME_RAW = r"^인천(광역시)?\s+(중구|동구|서구)(\s|$)"
 LAND_NOTES_MAX = 240  # land_transactions.mapping_notes varchar(240)
@@ -265,7 +274,6 @@ class LandPlanRow:
 class LinkPlanRow:
     old_hash: str
     new_hash: str
-    new_code: str
     # "delete"(짝에 link 있음) | "relocate"(삭제 행의 link를 짝에게) | "rekey"(이동 행의 link)
     # | "keep_old"(옛 link에만 공시가격 → 새 link를 지우고 옛 link의 hash만 바꿈)
     # | "delete_adopt"(이동 행의 새 hash에 고아 link가 이미 있음 → 그 link를 쓰고 옛 link 삭제)
@@ -330,10 +338,10 @@ def classify_links(
             action = "delete_adopt"
         else:
             action = "delete"
-        if action in ("rekey", "relocate", "keep_old"):
+        if action in KEPT_LINK_ACTIONS:
             taken[target] = priced
             from_old.add(target)
-        out.append(LinkPlanRow(row.old_hash, target, row.new_code, action))
+        out.append(LinkPlanRow(row.old_hash, target, action))
     return out
 
 
@@ -345,13 +353,34 @@ def price_balance(
     survivor = dict(new_priced)
     for item in links:
         before[item.new_hash] += old_priced[item.old_hash]
-        if item.action in ("rekey", "relocate", "keep_old"):
+        if item.action in KEPT_LINK_ACTIONS:
             survivor[item.new_hash] = old_priced[item.old_hash]
     targets = {item.new_hash for item in links}
     return {
         "removed_priced": sum(before[h] - survivor[h] for h in targets),
         "pairs_losing_price": sum(before[h] > 0 and not survivor[h] for h in targets),
     }
+
+
+OLD_CODE_BY_NAME = {(row[2], row[4]): row[0] for row in MAPPING_ROWS}
+
+
+def old_code_from_name(address: str) -> str:
+    """'인천광역시 중구 운서동' → 옛 코드. 대응표에 없는 이름이면 멈춘다."""
+    tokens = str(address).split()
+    code = OLD_CODE_BY_NAME.get((tokens[1], " ".join(tokens[2:]))) if len(tokens) > 2 else None
+    if code is None:
+        raise Undecidable(f"대응표에 없는 옛 이름 raw: {address}")
+    return code
+
+
+def classify_unlinked(old_hash: str, new_hash: str, old_ledger: set[str], new_ledger: set[str]) -> str:
+    """원장에 연결되지 않은 raw를 지우는 사유."""
+    if old_hash in old_ledger:
+        return "unlinked_dup"
+    if new_hash in new_ledger:
+        return "unlinked_dup_newcode"
+    return "unlinked_missing"
 
 
 def unlinked_after_apply(
@@ -701,27 +730,65 @@ def priced_incheon_links(conn) -> int:
     )
 
 
-def unlinked_old_name_raw(conn) -> set[int]:
+def unlinked_old_name_raw(conn) -> list[tuple]:
     """clean.py fetch_unprocessed_raw(--since 없음)가 집는 raw 중 옛 인천 이름인 것.
 
     미연결 id를 먼저 추린 뒤 raw_data를 읽는다(전체 raw_data를 읽으면 10분이 넘는다).
     """
-    return {
-        int(r[0])
-        for r in rows_of(
-            conn,
-            f"WITH u AS MATERIALIZED (SELECT r.id FROM {RAW_TABLE} r WHERE NOT EXISTS "
-            "(SELECT 1 FROM land_transactions lt WHERE lt.raw_id = r.id)) "
-            f"SELECT r.id FROM u JOIN {RAW_TABLE} r USING (id) WHERE r.raw_data->>'sigungu_name' ~ %s",
-            (OLD_NAME_RAW,),
+    return rows_of(
+        conn,
+        f"WITH u AS MATERIALIZED (SELECT r.id FROM {RAW_TABLE} r WHERE NOT EXISTS "
+        "(SELECT 1 FROM land_transactions lt WHERE lt.raw_id = r.id)) "
+        f"SELECT r.id, r.source_year, r.source_month, r.raw_data FROM u JOIN {RAW_TABLE} r USING (id) "
+        "WHERE r.raw_data->>'sigungu_name' ~ %s ORDER BY r.id",
+        (OLD_NAME_RAW,),
+    )
+
+
+def unlinked_reasons(conn, raws: list[tuple]) -> tuple[dict[int, str], list[dict[str, Any]]]:
+    """미연결 raw를 loader(clean.py)와 같은 방법으로 정제해 사유를 나눈다. 빠진 거래는 목록도 준다."""
+    if not raws:
+        return {}, []
+    import pandas as pd
+
+    import clean  # 무거운 모듈이라 필요할 때만 읽는다
+
+    frame = clean.clean_dataframe(
+        pd.DataFrame(
+            {"_raw_id": i, "_source_year": y, "_source_month": m, **data} for i, y, m, data in raws
         )
-    }
+    )
+    expect(len(frame), len(raws), "정제한 미연결 raw")
+    records = frame.to_dict("records")
+    hashed = []
+    for rec in records:
+        old_code = old_code_from_name(rec["sigungu_name"])
+        old_hash = land_hash_for_row({**rec, "beopjungri_code": old_code})
+        new_hash = land_hash_for_row({**rec, "beopjungri_code": OLD_TO_NEW[old_code]})
+        hashed.append((rec, old_hash, new_hash))
+    old_ledger = fetch_hashes(conn, "land_transactions", sorted({h[1] for h in hashed}))
+    new_ledger = fetch_hashes(conn, "land_transactions", sorted({h[2] for h in hashed}))
+    reasons: dict[int, str] = {}
+    missing = []
+    for rec, old_hash, new_hash in hashed:
+        reason = classify_unlinked(old_hash, new_hash, old_ledger, new_ledger)
+        reasons[int(rec["raw_id"])] = reason
+        if reason == "unlinked_missing":
+            missing.append({
+                "raw_id": int(rec["raw_id"]),
+                "contract": f"{int(rec['contract_year'])}-{int(rec['contract_month']):02d}",
+                "land_category": str(rec["land_category"]),
+                "area_sqm": float(rec["area_sqm"]),
+                "trade": old_hash[:8],  # 같은 거래끼리 묶어 보는 표시
+            })
+    return reasons, missing
 
 
-def raw_plan(conn, raw_ids: list[int]) -> dict[str, int]:
-    """지울 raw 건수와, apply 뒤 clean.py가 다시 집을 옛 이름 raw 건수."""
-    found = old_name = other_owner = 0
-    removed_old_name: set[int] = set()
+def build_raw_plan(conn, deleted: Mapping[int, str]) -> tuple[dict[int, str], dict[str, Any]]:
+    """지울 raw id → 사유, 그리고 건수 요약. deleted: 지우는 원장 행의 raw id → 토지 처리."""
+    raw_ids = sorted(deleted)
+    found = other_owner = 0
+    old_name: set[int] = set()
     for start in range(0, len(raw_ids), 5000):
         chunk = raw_ids[start:start + 5000]
         for raw_id, is_old in rows_of(
@@ -731,8 +798,7 @@ def raw_plan(conn, raw_ids: list[int]) -> dict[str, int]:
         ):
             found += 1
             if is_old:
-                old_name += 1
-                removed_old_name.add(int(raw_id))
+                old_name.add(int(raw_id))
         other_owner += int(
             one(
                 conn,
@@ -742,19 +808,25 @@ def raw_plan(conn, raw_ids: list[int]) -> dict[str, int]:
         )
     if found != len(raw_ids) or other_owner:
         raise Undecidable(f"지울 raw {len(raw_ids)} 중 존재 {found}, 다른 원장 행도 쓰는 것 {other_owner}")
-    now = unlinked_old_name_raw(conn)
-    return {
-        "delete": found,
-        "delete_old_name": old_name,
+    unlinked = unlinked_old_name_raw(conn)
+    reasons, missing = unlinked_reasons(conn, unlinked)
+    plan = {**deleted, **reasons}
+    expect(len(plan), len(deleted) + len(reasons), "연결·미연결 raw가 겹침")
+    now = {int(row[0]) for row in unlinked}
+    return plan, {
+        "delete": len(plan),
+        "by_reason": dict(sorted(Counter(plan.values()).items())),
         "unlinked_old_name_now": len(now),
-        "unlinked_old_name_if_raw_kept": len(unlinked_after_apply(now, removed_old_name, set())),
-        "unlinked_old_name_after_apply": len(
-            unlinked_after_apply(now, removed_old_name, set(raw_ids))
-        ),
+        "unlinked_old_name_if_raw_kept": len(unlinked_after_apply(now, old_name, set())),
+        "unlinked_old_name_after_apply": len(unlinked_after_apply(now, old_name, set(plan))),
+        "missing_trades": len({m["trade"] for m in missing}),
+        "unlinked_missing": missing,
     }
 
 
-def build_land_plan(conn) -> tuple[list[LandPlanRow], list[LinkPlanRow], dict[str, Any]]:
+def build_land_plan(
+    conn,
+) -> tuple[list[LandPlanRow], list[LinkPlanRow], dict[int, str], dict[str, Any]]:
     """토지 원장·raw·link 분류. 읽기만 한다."""
     records = fetch_land(conn, "sigungu_code = ANY(%s::char(5)[])", (list(OLD_SIGUNGU),))
     rows = []
@@ -814,9 +886,20 @@ def build_land_plan(conn) -> tuple[list[LandPlanRow], list[LinkPlanRow], dict[st
     )
     if overflow:
         raise Undecidable(f"mapping_notes 길이 초과 {overflow}건")
-    raw_ids = sorted(p.row.raw_id for p in plan if p.action != "move" and p.row.raw_id is not None)
-    if raw_ids and table_exists(conn, RAW_ARCHIVE):
-        raise RuntimeError(f"보관 표가 이미 있는데 지울 raw가 {len(raw_ids)}건 남음: {RAW_ARCHIVE}")
+    raws, raw_summary = build_raw_plan(
+        conn, {p.row.raw_id: p.action for p in plan if p.action != "move" and p.row.raw_id is not None}
+    )
+    if raws and table_exists(conn, RAW_ARCHIVE):
+        raise RuntimeError(f"보관 표가 이미 있는데 지울 raw가 {len(raws)}건 남음: {RAW_ARCHIVE}")
+    # 옛 대장 코드를 그대로 가진 채 남는 link 수(R4 기대값).
+    kept_old_code = int(
+        one(
+            conn,
+            f"SELECT count(*) FROM {LINK_TABLE} WHERE transaction_hash = ANY(%s::char(64)[]) "
+            f"AND left({LINK_CODE}::text, 5) = ANY(%s)",
+            ([p.old_hash for p in links if p.action in KEPT_LINK_ACTIONS], list(OLD_SIGUNGU)),
+        )[0]
+    )
     priced_before = priced_incheon_links(conn)
     summary = {
         "old_rows": len(rows),
@@ -827,19 +910,20 @@ def build_land_plan(conn) -> tuple[list[LandPlanRow], list[LinkPlanRow], dict[st
         "moved_by_new_code": dict(
             sorted(Counter(p.row.new_code for p in plan if p.action == "move").items())
         ),
-        "raw": raw_plan(conn, raw_ids),
+        "raw": raw_summary,
         "orphan_links_adopted": adopted,
         "links": {
             **{k: link_actions[k] for k in ("keep_old", "delete", "delete_adopt", "relocate", "rekey")},
             "orphan_code_only": orphan_old_links,
         },
+        "links_keeping_old_code": kept_old_code,
         "priced_links": {
             "before": priced_before,
             "expected_after": priced_before - balance["removed_priced"],
             **balance,
         },
     }
-    return plan, links, summary
+    return plan, links, raws, summary
 
 
 def link_pair_quality(conn, links: Iterable[LinkPlanRow]) -> dict[str, int]:
@@ -921,7 +1005,7 @@ def collect(conn, dbname: str, *, checksums: bool) -> dict[str, Any]:
         )[0]
         if relkind != "v":
             raise Undecidable(f"land_transactions_resolved가 뷰가 아님(relkind={relkind})")
-        _plan, links, summary = build_land_plan(conn)
+        _plan, links, _raws, summary = build_land_plan(conn)
         result["land_plan"] = summary
         result["link_pair_quality"] = link_pair_quality(conn, links)
         if checksums:
@@ -967,7 +1051,9 @@ def print_report(snapshot: Mapping[str, Any]) -> None:
                 f"{e['old_rows']}|{e['new_rows']}|{shown}"
             )
     land = snapshot["databases"]["land_stats"]["land_plan"]
-    print("\nLAND " + json.dumps({k: v for k, v in land.items() if k != "moved_by_new_code"}))
+    shown_land = {k: v for k, v in land.items() if k != "moved_by_new_code"}
+    shown_land["raw"] = {k: v for k, v in land["raw"].items() if k != "unlinked_missing"}
+    print("\nLAND " + json.dumps(shown_land))
     print("REGION_CODES " + json.dumps({d: e["region_codes"] for d, e in snapshot["databases"].items()}))
 
 
@@ -1046,19 +1132,10 @@ def land_statements() -> list[tuple[str, sql.Composable]]:
     """실행 순서대로. 고유키(hash)가 부딪치지 않도록 삭제를 먼저 한다."""
     link = sql.Identifier(LINK_TABLE)
     code = sql.Identifier(LINK_CODE)
-    link_update = (
-        "UPDATE {l} l SET transaction_hash = p.new_hash, {c} = p.new_code "
-        "FROM reg002_link_plan p WHERE l.transaction_hash = p.old_hash AND p.action = "
-    )
     return [
         ("links.keep_old.delete_new", sql.SQL(
             "DELETE FROM {l} l USING reg002_link_plan p "
             "WHERE l.transaction_hash = p.new_hash AND p.action = 'keep_old'"
-        ).format(l=link)),
-        # 대장 코드 열은 그 가격을 찾은 대장의 코드이므로 바꾸지 않는다.
-        ("links.keep_old.move_old", sql.SQL(
-            "UPDATE {l} l SET transaction_hash = p.new_hash FROM reg002_link_plan p "
-            "WHERE l.transaction_hash = p.old_hash AND p.action = 'keep_old'"
         ).format(l=link)),
         ("links.delete", sql.SQL(
             "DELETE FROM {l} l USING reg002_link_plan p "
@@ -1068,8 +1145,11 @@ def land_statements() -> list[tuple[str, sql.Composable]]:
             "DELETE FROM {l} l USING reg002_link_plan p "
             "WHERE l.transaction_hash = p.old_hash AND p.action = 'delete_adopt'"
         ).format(l=link)),
-        ("links.relocate", sql.SQL(link_update + "'relocate'").format(l=link, c=code)),
-        ("links.rekey", sql.SQL(link_update + "'rekey'").format(l=link, c=code)),
+        # hash만 바꾼다. 대장 코드·가격·판정 열은 그 값을 찾은 대장의 기록이므로 그대로 둔다.
+        ("links.rehash", sql.SQL(
+            "UPDATE {l} l SET transaction_hash = p.new_hash FROM reg002_link_plan p "
+            "WHERE l.transaction_hash = p.old_hash AND p.action = ANY({kept})"
+        ).format(l=link, kept=sql.Literal(list(KEPT_LINK_ACTIONS)))),
         # 원장 행이 원래 없던 link는 hash를 다시 만들 수 없어 코드만 바꾼다(화성과 같음).
         ("links.orphan_code_only", sql.SQL(
             "UPDATE {l} l SET {c} = m.new_code FROM {m} WHERE btrim(l.{c}::text) = m.old_code "
@@ -1082,7 +1162,7 @@ def land_statements() -> list[tuple[str, sql.Composable]]:
         )),
         # purge_land_contract_window.py와 같은 순서: 원장 행을 먼저 지워야 raw FK에 걸리지 않는다.
         ("raw.delete", sql.SQL(
-            "DELETE FROM {r} r USING reg002_land_plan p WHERE r.id = p.raw_id AND p.action <> 'move'"
+            "DELETE FROM {r} r USING reg002_raw_plan p WHERE r.id = p.raw_id"
         ).format(r=sql.Identifier(RAW_TABLE))),
         ("land.move", sql.SQL(
             "UPDATE land_transactions t SET beopjungri_code = p.new_code, "
@@ -1102,8 +1182,8 @@ def archive_insert_statement(raw_columns: list[str]) -> sql.Composed:
     cols = sql.SQL(", ").join(map(sql.Identifier, raw_columns))
     picked = sql.SQL(", ").join(sql.SQL("r.{}").format(sql.Identifier(c)) for c in raw_columns)
     return sql.SQL(
-        "INSERT INTO {a} ({cols}, reg002_reason) SELECT {picked}, p.action "
-        "FROM {r} r JOIN reg002_land_plan p ON p.raw_id = r.id WHERE p.action <> 'move'"
+        "INSERT INTO {a} ({cols}, reg002_reason) SELECT {picked}, p.reason "
+        "FROM {r} r JOIN reg002_raw_plan p ON p.raw_id = r.id"
     ).format(a=sql.Identifier(RAW_ARCHIVE), cols=cols, picked=picked, r=sql.Identifier(RAW_TABLE))
 
 
@@ -1155,13 +1235,14 @@ def expect(actual: int, expected: int, what: str) -> int:
 
 PLAN_KEYS = (
     "old_rows", "delete_duplicate", "delete_cancelled", "delete_internal_overlap", "move",
-    "moved_by_new_code", "raw", "orphan_links_adopted", "links", "priced_links",
+    "moved_by_new_code", "raw", "orphan_links_adopted", "links", "links_keeping_old_code",
+    "priced_links",
 )
 
 
 def check_plan_against_baseline(summary: Mapping[str, Any], baseline_plan: Mapping[str, Any]) -> None:
     """다시 계산한 분류가 baseline과 같아야 한다. 이미 적용된 뒤(옛 행·옛 link 0)면 할 일이 없다."""
-    if not summary["old_rows"] and not summary["links"]["orphan_code_only"]:
+    if not (summary["old_rows"] or summary["links"]["orphan_code_only"] or summary["raw"]["delete"]):
         return
     for key in PLAN_KEYS:
         if summary[key] != baseline_plan[key]:
@@ -1185,43 +1266,62 @@ def check_unlinked_raw(land_plan: Mapping[str, Any]) -> None:
         raise RuntimeError(f"apply 뒤에도 미연결인 옛 이름 raw {left}건 — 처리 방법을 정해야 함")
 
 
+LINK_BEFORE_SQL = (
+    "CREATE TEMP TABLE reg002_link_before ON COMMIT DROP AS "
+    "SELECT p.new_hash, to_jsonb(l) - 'transaction_hash' AS kept "
+    f"FROM reg002_link_plan p JOIN {LINK_TABLE} l ON l.transaction_hash = p.old_hash WHERE p.action = ANY(%s)"
+)
+
+
 def apply_land(conn, baseline_plan: Mapping[str, Any]) -> tuple[dict[str, int], list[LandPlanRow]]:
     # 분류와 변경 사이에 다른 쓰기가 끼어들지 못하게 한다(읽기는 허용).
     execute(conn, "SET LOCAL lock_timeout = '30s'")
     execute(conn, f"LOCK TABLE land_transactions, {RAW_TABLE}, {LINK_TABLE} IN SHARE ROW EXCLUSIVE MODE")
-    plan, links, summary = build_land_plan(conn)
+    plan, links, raws, summary = build_land_plan(conn)
     check_plan_against_baseline(summary, baseline_plan)
     check_unlinked_raw(summary)
     execute(
         conn,
         "CREATE TEMP TABLE reg002_land_plan (id bigint PRIMARY KEY, action text NOT NULL, "
-        "new_code text NOT NULL, new_hash text NOT NULL, raw_id bigint) ON COMMIT DROP",
+        "new_code text NOT NULL, new_hash text NOT NULL) ON COMMIT DROP",
     )
     execute(
         conn,
         "CREATE TEMP TABLE reg002_link_plan (old_hash char(64) PRIMARY KEY, action text NOT NULL, "
-        "new_hash char(64) NOT NULL, new_code text NOT NULL) ON COMMIT DROP",
+        "new_hash char(64) NOT NULL) ON COMMIT DROP",
+    )
+    execute(
+        conn,
+        "CREATE TEMP TABLE reg002_raw_plan (raw_id bigint PRIMARY KEY, reason text NOT NULL) ON COMMIT DROP",
     )
     with conn.cursor() as cur:
+        if raws:
+            execute_values(
+                cur, "INSERT INTO reg002_raw_plan (raw_id, reason) VALUES %s", sorted(raws.items()),
+                page_size=5000,
+            )
         if plan:
             execute_values(
                 cur,
-                "INSERT INTO reg002_land_plan (id, action, new_code, new_hash, raw_id) VALUES %s",
-                [(p.row.id, p.action, p.row.new_code, p.row.new_hash, p.row.raw_id) for p in plan],
+                "INSERT INTO reg002_land_plan (id, action, new_code, new_hash) VALUES %s",
+                [(p.row.id, p.action, p.row.new_code, p.row.new_hash) for p in plan],
                 page_size=5000,
             )
         if links:
             execute_values(
                 cur,
-                "INSERT INTO reg002_link_plan (old_hash, action, new_hash, new_code) VALUES %s",
-                [(p.old_hash, p.action, p.new_hash, p.new_code) for p in links],
+                "INSERT INTO reg002_link_plan (old_hash, action, new_hash) VALUES %s",
+                [(p.old_hash, p.action, p.new_hash) for p in links],
                 page_size=5000,
             )
     execute(conn, "ANALYZE reg002_land_plan")
     execute(conn, "ANALYZE reg002_link_plan")
+    execute(conn, "ANALYZE reg002_raw_plan")
+    # 남기는 옛 link의 hash 말고 모든 열. R4에서 그대로인지 본다.
+    execute(conn, LINK_BEFORE_SQL, (list(KEPT_LINK_ACTIONS),))
     want = {f"links.{k}": v for k, v in summary["links"].items()}
-    for step in ("links.keep_old.delete_new", "links.keep_old.move_old"):
-        want[step] = summary["links"]["keep_old"]
+    want["links.keep_old.delete_new"] = summary["links"]["keep_old"]
+    want["links.rehash"] = sum(summary["links"][k] for k in KEPT_LINK_ACTIONS)
     want["land.delete"] = deleted_land_rows(summary)
     want["raw.delete"] = summary["raw"]["delete"]
     want["land.move"] = summary["move"]
@@ -1262,8 +1362,8 @@ def validate_after(
         columns = table_columns(conn, table)
         ledger = before["kind"] == "ledger"
         now = code_counts(conn, table)
-        # 가격 때문에 남긴 옛 link만 옛 대장 코드를 가진다.
-        allowed = land_plan["links"]["keep_old"] if table == LINK_TABLE else 0
+        # hash만 바꿔 남긴 옛 link만 옛 대장 코드를 가진다.
+        allowed = land_plan["links_keeping_old_code"] if table == LINK_TABLE else 0
         expect(sum(n for c, n in now.items() if c[:5] in OLD_SIGUNGU), allowed, f"R4 old codes remain: {name}")
         if table not in READ_ONLY_LEDGERS and table != LINK_TABLE and stray_old_rows(conn, table, columns):
             raise RuntimeError(f"R4 old codes remain in a code column: {name}")
@@ -1293,21 +1393,19 @@ def validate_after(
             baseline_db["link_orphans"] - land_plan["orphan_links_adopted"],
             "R4 orphan links",
         )
-        mismatch = one(
+        changed = one(
             conn,
-            f"SELECT count(*) FROM reg002_link_plan p JOIN {LINK_TABLE} l ON l.transaction_hash = p.new_hash "
-            "LEFT JOIN land_transactions t ON t.transaction_hash = l.transaction_hash "
-            f"WHERE p.action IN ('relocate', 'rekey') AND l.{LINK_CODE} IS DISTINCT FROM t.beopjungri_code",
+            f"SELECT count(*) FROM reg002_link_before b LEFT JOIN {LINK_TABLE} l "
+            "ON l.transaction_hash = b.new_hash "
+            "WHERE (to_jsonb(l) - 'transaction_hash') IS DISTINCT FROM b.kept",
         )[0]
-        expect(int(mismatch), 0, "R4 link code differs from ledger")
+        expect(int(changed), 0, "R4 kept link columns changed")
         lost = one(
             conn,
             f"SELECT count(*) FROM reg002_link_plan p LEFT JOIN {LINK_TABLE} l "
             "ON l.transaction_hash = p.new_hash LEFT JOIN land_transactions t "
             "ON t.transaction_hash = p.new_hash WHERE l.transaction_hash IS NULL OR t.id IS NULL "
-            "OR (p.action = 'keep_old' AND (l.official_price_won IS NULL OR "
-            f"left(l.{LINK_CODE}::text, 5) <> ALL(%s)))",
-            (list(OLD_SIGUNGU),),
+            "OR (p.action = 'keep_old' AND l.official_price_won IS NULL)",
         )[0]
         expect(int(lost), 0, "R4 pairs without their link or price")
 
@@ -1322,6 +1420,12 @@ def validate_raw(conn, land_plan: Mapping[str, Any]) -> None:
             "count(*) FILTER (WHERE EXISTS (SELECT 1 FROM land_transactions t WHERE t.raw_id = a.id)) "
             f"FROM {RAW_ARCHIVE} a",
         )
+        reasons = {
+            str(k): int(n)
+            for k, n in rows_of(conn, f"SELECT reg002_reason, count(*) FROM {RAW_ARCHIVE} GROUP BY 1")
+        }
+        if reasons != land_plan["raw"]["by_reason"]:
+            raise RuntimeError(f"R4 archive reasons: {land_plan['raw']['by_reason']} -> {reasons}")
     expect(int(archived), land_plan["raw"]["delete"], "R4 archived raw rows")
     expect(int(raw_left) + int(ledger_left), 0, "R4 removed raw still present")
     expect(len(unlinked_old_name_raw(conn)), 0, "R4 unlinked old-name raw")
@@ -1386,6 +1490,102 @@ def apply_all(
                 conn.close()
 
 
+# ---------------------------------------------------------------- 보관 표 내보내기·DROP
+def pg_tool(name: str, *args: str) -> str:
+    tool = Path(os.environ.get("CH2_REG002_PG_BIN", DEFAULT_PG_BIN)) / f"{name}.exe"
+    done = subprocess.run([str(tool), *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if done.returncode:
+        raise RuntimeError(f"{name} exit={done.returncode}: {done.stderr.strip()[:500]}")
+    return done.stdout
+
+
+def archive_sidecar(path: Path) -> Path:
+    return path.with_name(path.name + ".json")
+
+
+def archive_content(conn) -> dict[str, Any]:
+    if not table_exists(conn, RAW_ARCHIVE):
+        raise RuntimeError(f"보관 표가 없음: {RAW_ARCHIVE}")
+    return checksum(conn, RAW_ARCHIVE, set(), sql.SQL("TRUE"), full_row=True)
+
+
+def check_archive_dump(path: Path) -> None:
+    """덤프 목록에 보관 표의 정의와 데이터가 있고 다른 표의 데이터는 없는지."""
+    data = [line for line in pg_tool("pg_restore", "--list", str(path)).splitlines() if " TABLE DATA " in line]
+    if len(data) != 1 or f" {RAW_ARCHIVE} " not in data[0]:
+        raise RuntimeError(f"덤프에 보관 표 데이터가 없거나 다른 표가 섞임: {data}")
+
+
+def export_archive(path: Path, *, timeout_ms: int, rehearsal: bool) -> dict[str, Any]:
+    """보관 표를 파일로 뜬다. DB는 읽기만 한다. 있는 파일은 덮어쓰지 않는다."""
+    sidecar = archive_sidecar(path)
+    for target in (path, sidecar):
+        if target.exists():
+            raise RuntimeError(f"이미 있는 파일은 덮어쓰지 않음: {target}")
+    # 보관 표는 적용 계정이 만든 표라 읽기 계정에 권한이 없을 수 있다. 적용 계정으로 READ ONLY 접속한다.
+    conn = connect("land_stats", read_only=False, timeout_ms=timeout_ms, rehearsal=rehearsal)
+    try:
+        begin(conn, read_only=True)
+        content = archive_content(conn)
+        info = conn.info
+        host, port, user, dbname = info.host, info.port, info.user, info.dbname
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pg_tool(
+            "pg_dump", "-h", host, "-p", str(port), "-U", user, "-d", dbname, "--no-password",
+            "-Fc", "--no-owner", "--no-acl", "-t", f"public.{RAW_ARCHIVE}", "-f", str(path),
+        )
+        if archive_content(conn) != content:
+            raise RuntimeError("내보내는 동안 보관 표가 바뀜")
+    finally:
+        conn.rollback()
+        conn.close()
+    check_archive_dump(path)
+    record = {
+        "kind": ARCHIVE_KIND, "database": dbname, "table": RAW_ARCHIVE, "file": path.name,
+        "bytes": path.stat().st_size, "sha256": file_sha256(path), **content,
+    }
+    with sidecar.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+    return record
+
+
+def ensure_drop_guards(path: Path, *, rehearsal: bool) -> dict[str, Any]:
+    sidecar = archive_sidecar(path)
+    missing = [str(p) for p in (path, sidecar) if not p.is_file()]
+    if missing:
+        raise RuntimeError(f"--drop-archive requires the exported file and its record: {missing}")
+    record = json.loads(sidecar.read_text(encoding="utf-8"))
+    if record.get("kind") != ARCHIVE_KIND or record.get("table") != RAW_ARCHIVE:
+        raise RuntimeError("archive record was not written by --export-archive")
+    if record.get("database") != target_dbname("land_stats", rehearsal=rehearsal):
+        raise RuntimeError(f"archive was exported from another database: {record.get('database')}")
+    if path.stat().st_size != record["bytes"] or file_sha256(path) != record["sha256"]:
+        raise RuntimeError("archive file SHA mismatch")
+    check_archive_dump(path)
+    return record
+
+
+def drop_archive(path: Path, *, timeout_ms: int, rehearsal: bool) -> None:
+    record = ensure_drop_guards(path, rehearsal=rehearsal)
+    conn = connect("land_stats", read_only=False, timeout_ms=timeout_ms, rehearsal=rehearsal)
+    try:
+        begin(conn, read_only=False)
+        if not table_exists(conn, RAW_ARCHIVE):
+            raise RuntimeError(f"보관 표가 없음: {RAW_ARCHIVE}")
+        execute(conn, "SET LOCAL lock_timeout = '30s'")
+        execute(conn, f"LOCK TABLE {RAW_ARCHIVE} IN ACCESS EXCLUSIVE MODE")
+        content = archive_content(conn)
+        if content != {k: record[k] for k in content}:
+            raise RuntimeError("보관 표 내용이 내보낸 파일과 다름")
+        execute(conn, f"DROP TABLE {RAW_ARCHIVE}")  # CASCADE 없음: 딸린 것이 있으면 실패한다
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1396,6 +1596,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="read-only preview (default)")
     parser.add_argument("--baseline", type=Path, help="write the read-only R4 baseline; with --apply, read it")
     parser.add_argument("--apply", action="store_true", help="apply guarded DB changes")
+    parser.add_argument("--export-archive", type=Path, help="pg_dump the raw archive table to this file")
+    parser.add_argument("--drop-archive", type=Path, help="drop the archive table if this export still matches")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_BACKUP_MANIFEST)
     parser.add_argument("--verify-sha", action="store_true", help="compare dump files with MANIFEST sha256")
     parser.add_argument(
@@ -1406,6 +1608,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.dry_run and (args.apply or args.baseline):
         parser.error("--dry-run cannot be combined with --apply or --baseline")
+    archive_modes = [p for p in (args.export_archive, args.drop_archive) if p]
+    if archive_modes:
+        if len(archive_modes) > 1 or args.apply or args.baseline or args.dry_run:
+            parser.error("--export-archive / --drop-archive must be used alone")
+        if args.export_archive:
+            record = export_archive(args.export_archive, timeout_ms=args.timeout_ms, rehearsal=args.rehearsal)
+            print("EXPORTED " + json.dumps(record, ensure_ascii=False))
+        else:
+            drop_archive(args.drop_archive, timeout_ms=args.timeout_ms, rehearsal=args.rehearsal)
+            print(f"DROPPED {RAW_ARCHIVE}")
+        return 0
     if args.apply:
         apply_all(
             master_path=args.master,

@@ -115,7 +115,7 @@ def test_priced_link_wins_among_several_old_links():
 
 
 def test_price_balance_detects_loss():
-    links = [reg.LinkPlanRow("old1", "a", "2812510800", "delete")]
+    links = [reg.LinkPlanRow("old1", "a", "delete")]
     assert reg.price_balance(links, {"old1": True}, {"a": False})["pairs_losing_price"] == 1
 
 
@@ -148,6 +148,168 @@ def test_unlinked_raw_simulation():
     assert reg.unlinked_after_apply({9}, {1}, {1}) == {9}  # 전부터 미연결이던 raw는 남는다
 
 
+def test_unlinked_reasons_three_ways(monkeypatch):
+    """원천 raw를 loader와 같은 함수로 정제해, 원장의 옛·새 hash와 견준다."""
+    import clean
+
+    def raw(i, lot):
+        return (i, 2020, 3, {
+            "sigungu_name": "인천광역시 중구 운서동", "lot_number": lot, "land_category": "대",
+            "zone_type": "자연녹지", "contract_year": "2020", "contract_month": "3", "contract_day": "7",
+            "area_sqm": "10.5", "total_price_10k": "2,000",
+        })
+
+    raws = [raw(1, "1*"), raw(2, "2*"), raw(3, "3*"), raw(4, "3*")]
+    frame = clean.clean_dataframe(clean.pd.DataFrame(
+        {"_raw_id": i, "_source_year": y, "_source_month": m, **d} for i, y, m, d in raws
+    )).to_dict("records")
+    ledger = {
+        reg.land_hash_for_row({**frame[0], "beopjungri_code": "2811014700"}),
+        reg.land_hash_for_row({**frame[1], "beopjungri_code": "2815510300"}),
+    }
+    monkeypatch.setattr(reg, "fetch_hashes", lambda _c, _t, hashes: ledger & set(hashes))
+    reasons, missing = reg.unlinked_reasons(None, raws)
+    assert reasons == {
+        1: "unlinked_dup", 2: "unlinked_dup_newcode", 3: "unlinked_missing", 4: "unlinked_missing",
+    }
+    assert [(m["raw_id"], m["contract"], m["land_category"], m["area_sqm"]) for m in missing] == [
+        (3, "2020-03", "대", 10.5), (4, "2020-03", "대", 10.5),
+    ]
+    assert missing[0]["trade"] == missing[1]["trade"]
+    assert "3*" not in json.dumps(missing)  # 지번은 싣지 않는다
+
+
+def test_unlinked_reasons_nothing_to_do():
+    assert reg.unlinked_reasons(None, []) == ({}, [])
+
+
+def test_old_code_from_name():
+    assert reg.old_code_from_name("인천광역시 동구 금곡동") == "2814010600"
+    assert reg.old_code_from_name("인천광역시 서구 금곡동") == "2826011800"
+    for bad in ("인천광역시 중구", "인천광역시 중구 없는동"):
+        with pytest.raises(reg.Undecidable, match="대응표에 없는"):
+            reg.old_code_from_name(bad)
+
+
+def test_raw_plan_covers_linked_and_unlinked(monkeypatch):
+    unlinked = [(7, 2020, 1, {}), (8, 2020, 1, {})]
+    monkeypatch.setattr(reg, "rows_of", lambda *_a: [(1, True), (2, True)])
+    monkeypatch.setattr(reg, "one", lambda *_a: (0,))
+    monkeypatch.setattr(reg, "unlinked_old_name_raw", lambda _c: unlinked)
+    monkeypatch.setattr(
+        reg, "unlinked_reasons", lambda _c, _r: ({7: "unlinked_dup", 8: "unlinked_missing"}, [{"trade": "x"}])
+    )
+    plan, summary = reg.build_raw_plan(None, {1: "delete", 2: "delete_cancelled"})
+    assert plan == {1: "delete", 2: "delete_cancelled", 7: "unlinked_dup", 8: "unlinked_missing"}
+    assert summary["delete"] == 4 and summary["unlinked_old_name_if_raw_kept"] == 4
+    assert summary["unlinked_old_name_after_apply"] == 0
+    monkeypatch.setattr(reg, "one", lambda *_a: (1,))  # 새 코드 행도 쓰는 raw
+    with pytest.raises(reg.Undecidable):
+        reg.build_raw_plan(None, {1: "delete", 2: "delete"})
+
+
+def test_kept_links_change_hash_only():
+    text = dict(reg.land_statements())["links.rehash"]
+    body = "".join(p.string for p in text.seq if isinstance(p, reg.sql.SQL))
+    assert body.split("SET", 1)[1].split("FROM")[0].strip() == "transaction_hash = p.new_hash"
+    assert set(reg.KEPT_LINK_ACTIONS) == {"keep_old", "relocate", "rekey"}
+
+
+# ---------------------------------------------------------------- 보관 표 내보내기·DROP
+class ArchiveConn:
+    info = type("I", (), {"host": "localhost", "port": 5432, "user": "postgres", "dbname": "land_stats"})
+
+    def __init__(self):
+        self.log = []
+
+    def commit(self):
+        self.log.append("commit")
+
+    def rollback(self):
+        self.log.append("rollback")
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def archive(monkeypatch):
+    conn = ArchiveConn()
+    conn.content = {"rows": 2, "checksum": "77"}
+    conn.listing = f"1; 0 2 TABLE DATA public {reg.RAW_ARCHIVE} postgres"
+    conn.exists = True
+
+    def tool(name, *args):
+        conn.log.append(name)
+        if name == "pg_dump":
+            assert args[args.index("-t") + 1] == f"public.{reg.RAW_ARCHIVE}"
+            Path(args[args.index("-f") + 1]).write_bytes(b"dump")
+        return conn.listing
+
+    monkeypatch.setattr(reg, "pg_tool", tool)
+    monkeypatch.setattr(reg, "connect", lambda *_a, **_k: conn)
+    monkeypatch.setattr(reg, "begin", lambda _c, *, read_only: conn.log.append(("read_only", read_only)))
+    monkeypatch.setattr(reg, "table_exists", lambda *_a: conn.exists)
+    monkeypatch.setattr(reg, "checksum", lambda *_a, **_k: dict(conn.content))
+    monkeypatch.setattr(reg, "execute", lambda _c, query, *_a: conn.log.append(query))
+    return conn
+
+
+def test_export_then_drop(tmp_path, archive):
+    path = tmp_path / "a.dump"
+    assert reg.main(["--export-archive", str(path)]) == 0
+    record = json.loads(reg.archive_sidecar(path).read_text(encoding="utf-8"))
+    assert record["sha256"] == hashlib.sha256(b"dump").hexdigest() and record["rows"] == 2
+    assert ("read_only", True) in archive.log and "commit" not in archive.log
+    with pytest.raises(RuntimeError, match="덮어쓰지 않음"):
+        reg.main(["--export-archive", str(path)])
+    archive.log.clear()
+    assert reg.main(["--drop-archive", str(path)]) == 0
+    assert archive.log[-2:] == [f"DROP TABLE {reg.RAW_ARCHIVE}", "commit"]
+
+
+@pytest.mark.parametrize("damage, message", [
+    ("no_file", "requires the exported file"), ("no_record", "requires the exported file"),
+    ("changed_file", "SHA mismatch"), ("other_db", "another database"),
+    ("other_table", "다른 표가 섞임"), ("changed_table", "내용이 내보낸 파일과 다름"),
+    ("no_table", "보관 표가 없음"),
+])
+def test_drop_refuses(tmp_path, archive, damage, message):
+    path = tmp_path / "a.dump"
+    reg.main(["--export-archive", str(path)])
+    archive.log.clear()
+    args = ["--drop-archive", str(path)]
+    if damage == "no_file":
+        args = ["--drop-archive", str(tmp_path / "none.dump")]
+    elif damage == "no_record":
+        path = tmp_path / "b.dump"
+        path.write_bytes(b"dump")
+        args = ["--drop-archive", str(path)]
+    elif damage == "changed_file":
+        path.write_bytes(b"dumq")
+    elif damage == "other_db":
+        args.append("--rehearsal")
+    elif damage == "other_table":
+        archive.listing = "1; 0 2 TABLE DATA public land_transactions postgres"
+    elif damage == "changed_table":
+        archive.content = {"rows": 2, "checksum": "78"}
+    else:
+        archive.exists = False
+    with pytest.raises(RuntimeError, match=message):
+        reg.main(args)
+    assert not any("DROP" in str(step) for step in archive.log) and "commit" not in archive.log
+
+
+def test_export_refuses_without_table_and_modes_do_not_mix(tmp_path, archive):
+    archive.exists = False
+    with pytest.raises(RuntimeError, match="보관 표가 없음"):
+        reg.main(["--export-archive", str(tmp_path / "a.dump")])
+    assert not (tmp_path / "a.dump").exists()
+    for extra in (["--apply"], ["--dry-run"], ["--drop-archive", "x"]):
+        with pytest.raises(SystemExit):
+            reg.main(["--export-archive", str(tmp_path / "a.dump"), *extra])
+
+
 def test_apply_stops_while_old_name_raw_stays_unlinked():
     reg.check_unlinked_raw({"raw": {"unlinked_old_name_after_apply": 0}})
     with pytest.raises(RuntimeError, match="미연결"):
@@ -175,15 +337,15 @@ def test_archive_copies_before_ledger_then_raw_delete(monkeypatch):
     """apply_land 순서: raw 복사 → 원장 삭제 → raw 삭제 → 이동."""
     names = [name for name, _sql in reg.land_statements()]
     assert names.index("land.delete") < names.index("raw.delete") < names.index("land.move")
-    assert names.index("links.keep_old.delete_new") < names.index("links.keep_old.move_old")
+    assert names.index("links.keep_old.delete_new") < names.index("links.rehash")
     steps = []
     summary = {
         "old_rows": 1, "delete_duplicate": 1, "delete_cancelled": 0, "delete_internal_overlap": 0,
-        "move": 0, "raw": {"delete": 1, "unlinked_old_name_after_apply": 0},
+        "move": 0, "links_keeping_old_code": 0, "raw": {"delete": 1, "unlinked_old_name_after_apply": 0},
         "links": dict.fromkeys(
             ("keep_old", "delete", "delete_adopt", "relocate", "rekey", "orphan_code_only"), 0),
     }
-    monkeypatch.setattr(reg, "build_land_plan", lambda _c: ([], [], summary))
+    monkeypatch.setattr(reg, "build_land_plan", lambda _c: ([], [], {}, summary))
     monkeypatch.setattr(reg, "check_plan_against_baseline", lambda *_a: None)
     monkeypatch.setattr(reg, "land_statements", lambda: [(n, n) for n in names])
     monkeypatch.setattr(reg, "archive_raw", lambda _c, n: steps.append("raw.archive") or n)
@@ -324,11 +486,12 @@ def test_plan_must_match_baseline_unless_already_applied():
     links = {"keep_old": 0, "delete": 1, "relocate": 0, "rekey": 0, "delete_adopt": 0, "orphan_code_only": 0}
     base = {"old_rows": 2, "delete_duplicate": 1, "move": 1, "delete_internal_overlap": 0,
             "delete_cancelled": 0, "raw": {"delete": 1}, "priced_links": {"before": 1},
-            "moved_by_new_code": {"2812510800": 1}, "orphan_links_adopted": 0, "links": links}
+            "moved_by_new_code": {"2812510800": 1}, "orphan_links_adopted": 0, "links": links,
+            "links_keeping_old_code": 0}
     reg.check_plan_against_baseline(base, base)
     with pytest.raises(RuntimeError, match="differs from baseline"):
         reg.check_plan_against_baseline({**base, "move": 2}, base)
-    done = {**base, "old_rows": 0, "links": {**links, "delete": 0}}
+    done = {**base, "raw": {"delete": 0}, "old_rows": 0, "links": {**links, "delete": 0}}
     reg.check_plan_against_baseline(done, base)  # 2회차: 할 일 없음
 
 
@@ -390,11 +553,11 @@ def test_live_connection_rejects_writes(ro_conn):
 
 PLAN_STAND_IN = {
     "reg002_land_plan p": (
-        "(SELECT 1::bigint id, ''::text action, ''::text new_code, "
-        "''::text new_hash, 1::bigint raw_id) p"
+        "(SELECT 1::bigint id, ''::text action, ''::text new_code, ''::text new_hash) p"
     ),
+    "reg002_raw_plan p": "(SELECT 1::bigint raw_id, ''::text reason) p",
     "reg002_link_plan p": (
-        "(SELECT ''::char(64) old_hash, ''::text action, ''::char(64) new_hash, ''::text new_code) p"
+        "(SELECT ''::char(64) old_hash, ''::text action, ''::char(64) new_hash) p"
     ),
 }
 
@@ -421,7 +584,7 @@ def test_apply_statements_parse_against_real_schema(ro_conn):
         text = statement.as_string(conn)
         for name, stand_in in PLAN_STAND_IN.items():
             text = text.replace(name, stand_in)
-        assert "reg002_l" not in text
+        assert not re.search(r"reg002_(land|link|raw)_plan", text)
         reg.execute(conn, f"PREPARE reg002_p{i} AS {text}")
 
 
