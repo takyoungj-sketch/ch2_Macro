@@ -308,7 +308,7 @@ def guard_files(tmp_path, *, bad_sha=False, **changes):
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
     baseline = tmp_path / "baseline.json"
     data = {"kind": reg.BASELINE_KIND, "with_checksums": True, "rehearsal": False,
-            "pairs_sha256": reg.PAIRS_SHA, **changes}
+            "pairs_sha256": reg.PAIRS_SHA, "link_orphans": {"incheon": [], "rest": []}, **changes}
     baseline.write_text(json.dumps(data), encoding="utf-8")
     return manifest, baseline
 
@@ -335,7 +335,7 @@ def test_apply_requires_both_files(tmp_path, no_connect):
 @pytest.mark.parametrize("changes, message", [
     ({"bad_sha": True}, "SHA mismatch"), ({"kind": "reg002_incheon_baseline_v3"}, "not written by reg003"),
     ({"with_checksums": False}, "not written by reg003"), ({"pairs_sha256": "x"}, "different mapping"),
-    ({"rehearsal": True}, "rehearsal database"),
+    ({"rehearsal": True}, "rehearsal database"), ({"link_orphans": {}}, "no orphan link keys"),
 ])
 def test_apply_refuses_wrong_files(tmp_path, no_connect, changes, message):
     with pytest.raises(RuntimeError, match=message):
@@ -399,7 +399,7 @@ def test_dry_run_and_baseline_are_read_only(monkeypatch):
     monkeypatch.setattr(reg, "begin", lambda _c, *, read_only: conn.log.append(("begin", read_only)))
     for name, value in {
         "load_history": [], "load_pairs": {}, "region_lookup": {}, "build_plan": plan, "scan_history": {},
-        "reg002_relation": {}, "outside_checksums": {},
+        "reg002_relation": {}, "outside_checksums": {}, "link_orphans": {},
     }.items():
         monkeypatch.setattr(reg, name, lambda *_a, _v=value, **_k: _v)
     reg.collect_snapshot(timeout_ms=0, checksums=True)
@@ -416,7 +416,7 @@ def test_apply_rolls_back_when_validation_fails(tmp_path, monkeypatch, capsys):
     for name, value in {
         "load_history": [], "load_pairs": {}, "region_lookup": {}, "build_plan": plan,
         "reg002_relation": {}, "check_reg002": None, "check_plan_against_baseline": None,
-        "load_plan_tables": None, "untouched_state": {}, "link_orphans": 0, "apply_plan": {},
+        "load_plan_tables": None, "untouched_state": {}, "link_orphans": {}, "apply_plan": {},
     }.items():
         monkeypatch.setattr(reg, name, lambda *_a, _n=name, _v=value, **_k: steps.append(_n) or _v)
 
@@ -433,6 +433,35 @@ def test_apply_rolls_back_when_validation_fails(tmp_path, monkeypatch, capsys):
     conn.log.clear()
     assert run_apply(*guard_files(tmp_path, plan={})) == 0
     assert conn.log == ["commit", "close"]
+
+
+# ---------------------------------------------------------------- R4 고아 link
+def test_orphans_pass_only_when_adopted_ones_disappear():
+    reg.check_orphans({"a", "b"}, {"a", "b", "d"}, {"d"}, {"d", "x"})
+    reg.check_orphans({"a"}, {"a"}, set(), set())
+
+
+@pytest.mark.parametrize("after, message", [
+    ({"a", "new"}, "새 고아 1"),  # b가 사라지고 new가 생겨 개수는 기대값과 같다
+    ({"a"}, "까닭 없이 사라짐 1"),
+    ({"a", "b", "d"}, "주인을 못 찾음 1"),
+    ({"a", "b", "new"}, "새 고아 1"),
+])
+def test_orphans_fail_even_if_count_matches(after, message):
+    with pytest.raises(RuntimeError, match=message):
+        reg.check_orphans(after, {"a", "b", "d"}, {"d"}, {"d"})
+
+
+def test_orphans_fail_on_bad_adoption_or_touched_link():
+    with pytest.raises(RuntimeError, match="전에 고아가 아니던 입양 1"):
+        reg.check_orphans({"a"}, {"a"}, {"z"}, set())
+    with pytest.raises(RuntimeError, match="이 작업이 남기거나 옮긴"):
+        reg.check_orphans({"a"}, {"a"}, set(), {"a"})
+
+
+def test_orphans_are_split_by_incheon(monkeypatch):
+    monkeypatch.setattr(reg, "rows_of", lambda *_a: [("b", False), ("i", True), ("a", False)])
+    assert reg.link_orphans(None) == {"incheon": ["i"], "rest": ["a", "b"]}
 
 
 # ---------------------------------------------------------------- raw 보관

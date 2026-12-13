@@ -44,7 +44,7 @@ from transaction_hash import hash_from_series  # noqa: E402  (loader clean.py와
 
 DEFAULT_BACKUP_MANIFEST = Path(r"D:\ch2\_db_backup\monthly-202612\MANIFEST.txt")
 DEFAULT_BASELINE = Path(r"D:\ch2\_db_backup\monthly-202612\reg003_baseline_pre.json")
-BASELINE_KIND = "reg003_land_dup_baseline_v2"
+BASELINE_KIND = "reg003_land_dup_baseline_v3"
 DB_NAME = "land_stats"
 # MANIFEST는 월간 M1이 만드는 네 DB 백업을 그대로 쓴다.
 DB_NAMES = ("land_stats", "built_stats", "collective_stats", "rent_stats")
@@ -697,6 +697,7 @@ def build_plan(conn, pairs: Mapping[str, str], lookup: dict) -> Plan:
             "old_links_in_trades": len(old_links),
             "old_links_in_trades_priced": sum(priced[h] for h in old_links),
             "orphans_taken": sum(p.target_hash in priced for p in moved),
+            "orphans_taken_keys": sorted(p.target_hash for p in moved if p.target_hash in priced),
             **balance,
         },
         "raw": {
@@ -784,6 +785,34 @@ def outside_checksums(conn, codes: list[str]) -> dict[str, Any]:
     return out
 
 
+def link_orphans(conn) -> dict[str, list[str]]:
+    """원장에 주인이 없는 link의 기본키(hash). 인천은 같은 밤 REG-002가 바꾸므로 따로 둔다."""
+    out: dict[str, list[str]] = {"incheon": [], "rest": []}
+    for key, incheon in rows_of(
+        conn,
+        "SELECT l.transaction_hash, coalesce(left(l.ledger_beopjungri_code::text, 2) = '28', FALSE) "
+        f"FROM {LINK_TABLE} l LEFT JOIN land_transactions t "
+        "ON t.transaction_hash = l.transaction_hash WHERE t.id IS NULL",
+    ):
+        out["incheon" if incheon else "rest"].append(str(key).strip())
+    return {side: sorted(keys) for side, keys in out.items()}
+
+
+def check_orphans(
+    after: Iterable[str], before: Iterable[str], adopted: Iterable[str], touched: Iterable[str]
+) -> None:
+    """R4. A == B − D. 개수가 같아도 새로 생기거나 엉뚱하게 사라진 고아가 있으면 멈춘다."""
+    a, b, d = set(after), set(before), set(adopted)
+    created, lost, unfounded = a - b, b - d - a, d - b
+    if created or lost or unfounded or a & d:
+        raise RuntimeError(
+            f"R4 orphan links: 새 고아 {len(created)} {sorted(created)[:3]}, 까닭 없이 사라짐 {len(lost)} "
+            f"{sorted(lost)[:3]}, 주인을 못 찾음 {len(a & d)}, 전에 고아가 아니던 입양 {len(unfounded)}"
+        )
+    still = a & set(touched)
+    expect(len(still), 0, f"R4 이 작업이 남기거나 옮긴 link의 고아 {sorted(still)[:3]}")
+
+
 def collect_snapshot(*, timeout_ms: int, checksums: bool, rehearsal: bool = False) -> dict[str, Any]:
     conn = connect(read_only=True, timeout_ms=timeout_ms, rehearsal=rehearsal)
     try:
@@ -804,6 +833,7 @@ def collect_snapshot(*, timeout_ms: int, checksums: bool, rehearsal: bool = Fals
         }
         if checksums:
             snapshot["outside"] = outside_checksums(conn, [*pairs, *pairs.values()])
+            snapshot["link_orphans"] = link_orphans(conn)
     finally:
         conn.rollback()
         conn.close()
@@ -856,6 +886,8 @@ def ensure_apply_guards(manifest: Path, baseline: Path, *, rehearsal: bool = Fal
     # 원래 DB의 기준값은 그 백업을 복원한 리허설에 써도 되지만, 반대는 안 된다.
     if data.get("rehearsal") is not False and not rehearsal:
         raise RuntimeError("baseline was taken from a rehearsal database")
+    if set(data.get("link_orphans", {})) != {"incheon", "rest"}:
+        raise RuntimeError("baseline has no orphan link keys")
     if data.get("pairs_sha256") != PAIRS_SHA:
         raise RuntimeError("baseline was written with a different mapping")
     return data
@@ -985,16 +1017,6 @@ def untouched_state(conn, codes: list[str]) -> dict[str, Any]:
     }
 
 
-def link_orphans(conn) -> int:
-    return int(
-        one(
-            conn,
-            f"SELECT count(*) FROM {LINK_TABLE} l LEFT JOIN land_transactions t "
-            "ON t.transaction_hash = l.transaction_hash WHERE t.id IS NULL",
-        )[0]
-    )
-
-
 def apply_plan(conn, plan: Plan) -> dict[str, int]:
     summary = plan.summary
     want = {
@@ -1012,7 +1034,7 @@ def apply_plan(conn, plan: Plan) -> dict[str, int]:
 
 def validate_after(
     conn, pairs: Mapping[str, str], lookup: dict, plan: Plan, baseline: Mapping[str, Any],
-    before: Mapping[str, Any], orphans_before: int,
+    before: Mapping[str, Any], orphans_before: Mapping[str, list[str]],
 ) -> None:
     """R4. 같은 트랜잭션 안에서 COMMIT 전에 검사한다."""
     want = baseline["plan"]
@@ -1039,7 +1061,16 @@ def validate_after(
         raise RuntimeError(f"R4 untouched rows changed: {before} -> {after}")
     if after["outside"]["rest"] != baseline["outside"]["rest"]:
         raise RuntimeError("R4 rows outside the targets differ from baseline")
-    expect(link_orphans(conn), orphans_before - plan.summary["links"]["orphans_taken"], "R4 orphan links")
+    # 같은 트랜잭션의 적용 전과는 전부, baseline과는 인천 밖만 견준다(인천 고아는 REG-002가 줄인다).
+    orphans = link_orphans(conn)
+    touched = {p.target_hash for p in plan.links}
+    check_orphans(
+        orphans["incheon"] + orphans["rest"], orphans_before["incheon"] + orphans_before["rest"],
+        plan.summary["links"]["orphans_taken_keys"], touched,
+    )
+    check_orphans(
+        orphans["rest"], baseline["link_orphans"]["rest"], want["links"]["orphans_taken_keys"], touched
+    )
     changed, lost = one(
         conn,
         "SELECT count(*) FILTER (WHERE (to_jsonb(l) - 'transaction_hash') IS DISTINCT FROM b.kept), "
