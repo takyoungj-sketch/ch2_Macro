@@ -42,6 +42,7 @@ if (-not (Test-Path $Key)) {
 }
 
 function Invoke-SshBashScript([string]$ScriptText) {
+  $normalizedScript = $ScriptText -replace "`r`n", "`n" -replace "`r", "`n"
   $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
   $startInfo = New-Object System.Diagnostics.ProcessStartInfo
   $startInfo.FileName = "ssh.exe"
@@ -58,7 +59,7 @@ function Invoke-SshBashScript([string]$ScriptText) {
   }
   $stdoutTask = $process.StandardOutput.ReadToEndAsync()
   $stderrTask = $process.StandardError.ReadToEndAsync()
-  $bytes = $utf8NoBom.GetBytes($ScriptText)
+  $bytes = $utf8NoBom.GetBytes($normalizedScript)
   $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
   $process.StandardInput.Close()
   $process.WaitForExit()
@@ -74,17 +75,23 @@ function Invoke-SshBashScript([string]$ScriptText) {
   }
 }
 
-$RemoteSafetyPreamble = @'
-:
-set -euo pipefail
-case $- in
-  *e*) ;;
-  *) printf 'REMOTE_ERREXIT_OFF\n' >&2; exit 97 ;;
-esac
-'@
+$RemoteSafetyPreamble = @(
+  ":"
+  "set -euo pipefail"
+  "case `$- in"
+  "  *e*) ;;"
+  "  *) printf 'REMOTE_ERREXIT_OFF\n' >&2; exit 97 ;;"
+  "esac"
+) -join "`n"
+$RemoteSafetyPreamble += "`n"
+
+function Join-RemoteBashScript([string]$Body) {
+  $normalizedBody = $Body -replace "`r`n", "`n" -replace "`r", "`n"
+  $RemoteSafetyPreamble + $normalizedBody
+}
 
 function Invoke-SafeSshBashScript([string]$ScriptText) {
-  Invoke-SshBashScript ($RemoteSafetyPreamble + $ScriptText)
+  Invoke-SshBashScript (Join-RemoteBashScript $ScriptText)
 }
 
 if ($ReadOnlyProbe) {
@@ -92,42 +99,46 @@ if ($ReadOnlyProbe) {
   Write-Output ("PS_EDITION=" + $PSVersionTable.PSEdition)
   Write-Output ("OUTPUT_ENCODING=" + [Console]::OutputEncoding.WebName)
   Write-Output ("INPUT_ENCODING=" + [Console]::InputEncoding.WebName)
-  $probeScript = @'
-:
-set -euo pipefail
-case $- in
-  *e*) ;;
-  *) printf 'REMOTE_ERREXIT_OFF\n' >&2; exit 97 ;;
-esac
-printf 'REMOTE_FLAGS=%s\n' "$-"
-printf 'REMOTE_READ_OK\n'
-'@
-  foreach ($probe in @(
-    [pscustomobject]@{ Name = "normal"; Script = $probeScript },
-    [pscustomobject]@{ Name = "bom"; Script = ([char]0xFEFF).ToString() + $probeScript }
-  )) {
-    $result = Invoke-SshBashScript $probe.Script
-    Write-Output ("PROBE=" + $probe.Name + " TEXT_BOM_COUNT=" + ([regex]::Matches($probe.Script, [char]0xFEFF).Count) + " INPUT_PREFIX=" + $result.InputPrefix + " EXIT=" + $result.ExitCode)
-    if ($result.Stdout) { Write-Output ("PROBE_STDOUT=" + ($result.Stdout.TrimEnd() -replace "`r?`n", "|")) }
-    if ($result.Stderr) { Write-Output ("PROBE_STDERR=" + ($result.Stderr.TrimEnd() -replace "`r?`n", "|")) }
-    if ($probe.Name -eq "normal" -and ($result.ExitCode -ne 0 -or $result.InputPrefix -notlike "3A *" -or $result.Stdout -notmatch "REMOTE_FLAGS=.*e")) {
-      throw "normal BOM probe failed"
-    }
-    if ($probe.Name -eq "bom" -and $result.ExitCode -notin @(0, 97)) {
-      throw "deliberate BOM probe returned an unexpected exit code"
-    }
+  $assemblySample = Join-RemoteBashScript "printf 'ASSEMBLY_BODY\n'"
+  if ($assemblySample.Contains("`r") -or $assemblySample.IndexOf("esac`nprintf", [System.StringComparison]::Ordinal) -lt 0) {
+    throw "remote safety preamble/body assembly is not LF-delimited"
   }
-  $markerScript = @'
-:
-set -euo pipefail
-case $- in
-  *e*) ;;
-  *) printf 'REMOTE_ERREXIT_OFF\n' >&2; exit 97 ;;
-esac
-printf 'BACKUP_PATH=/tmp/ops-027-read-only-probe\n'
-printf 'BACKUP_FILES=0\n'
+  Write-Output "ASSEMBLY_LF_ONLY=True"
+  Write-Output "ASSEMBLY_ESAC_LF=True"
+  $probeBody = @'
+printf 'REMOTE_WRAPPER_BODY_RAN\n'
+printf 'REMOTE_FLAGS=%s\n' "$-"
+for path in /health /api/billing/status /privacy/ /account-delete/ /learn/stats/; do
+  code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:8000$path")
+  printf 'GET_%s=%s\n' "${path#/}" "$code"
+done
 '@
-  $markerResult = Invoke-SshBashScript $markerScript
+  $normalResult = Invoke-SafeSshBashScript $probeBody
+  Write-Output ("PROBE=normal INPUT_PREFIX=" + $normalResult.InputPrefix + " EXIT=" + $normalResult.ExitCode)
+  if ($normalResult.Stdout) { Write-Output ("PROBE_STDOUT=" + ($normalResult.Stdout.TrimEnd() -replace "`r?`n", "|")) }
+  if ($normalResult.Stderr) { Write-Output ("PROBE_STDERR=" + ($normalResult.Stderr.TrimEnd() -replace "`r?`n", "|")) }
+  if ($normalResult.ExitCode -ne 0 -or $normalResult.InputPrefix -notlike "3A 0A *" -or $normalResult.Stdout -notmatch "REMOTE_WRAPPER_BODY_RAN" -or $normalResult.Stdout -notmatch "REMOTE_FLAGS=.*e") {
+    throw "normal wrapper probe failed"
+  }
+
+  $bomResult = Invoke-SshBashScript (([char]0xFEFF).ToString() + (Join-RemoteBashScript $probeBody))
+  Write-Output ("PROBE=bom INPUT_PREFIX=" + $bomResult.InputPrefix + " EXIT=" + $bomResult.ExitCode)
+  if ($bomResult.Stdout) { Write-Output ("PROBE_STDOUT=" + ($bomResult.Stdout.TrimEnd() -replace "`r?`n", "|")) }
+  if ($bomResult.Stderr) { Write-Output ("PROBE_STDERR=" + ($bomResult.Stderr.TrimEnd() -replace "`r?`n", "|")) }
+  if ($bomResult.ExitCode -notin @(0, 97) -or $bomResult.Stdout -notmatch "REMOTE_FLAGS=.*e") {
+    throw "deliberate BOM wrapper probe failed"
+  }
+
+  $disabledScript = (Join-RemoteBashScript $probeBody).Replace("set -euo pipefail", ":")
+  $disabledResult = Invoke-SshBashScript $disabledScript
+  Write-Output ("PROBE=disabled INPUT_PREFIX=" + $disabledResult.InputPrefix + " EXIT=" + $disabledResult.ExitCode)
+  if ($disabledResult.Stdout) { Write-Output ("PROBE_STDOUT=" + ($disabledResult.Stdout.TrimEnd() -replace "`r?`n", "|")) }
+  if ($disabledResult.Stderr) { Write-Output ("PROBE_STDERR=" + ($disabledResult.Stderr.TrimEnd() -replace "`r?`n", "|")) }
+  if ($disabledResult.ExitCode -ne 97 -or $disabledResult.Stdout -match "REMOTE_WRAPPER_BODY_RAN") {
+    throw "disabled safety guard probe failed"
+  }
+
+  $markerResult = Invoke-SafeSshBashScript "printf 'BACKUP_PATH=/tmp/ops-027-read-only-probe\n'; printf 'BACKUP_FILES=0\n'"
   $markerLines = @($markerResult.Stdout -split "`r?`n" | Where-Object { $_ -like "BACKUP_PATH=*" })
   Write-Output ("MARKER_PROBE_INPUT_PREFIX=" + $markerResult.InputPrefix + " EXIT=" + $markerResult.ExitCode + " COUNT=" + $markerLines.Count)
   if ($markerResult.Stdout) { Write-Output ("MARKER_STDOUT=" + ($markerResult.Stdout.TrimEnd() -replace "`r?`n", "|")) }
@@ -312,6 +323,7 @@ function Invoke-Pay003AHashGuard {
   Write-Host "==> PAY-003-A platform_backup SHA-256 guard (read-only)"
   $remoteResult = Invoke-SafeSshBashScript ($remoteLines -join "`n")
   if ($remoteResult.ExitCode -ne 0) {
+    if ($remoteResult.Stderr) { Write-Warning ("PAY-003-A remote stderr: " + $remoteResult.Stderr.Trim()) }
     throw "PAY-003-A 보호 확인 실패: 서버 해시 조회가 실패했습니다."
   }
   $remoteOutput = @($remoteResult.Stdout -split "`r?`n" | Where-Object { $_ -and $_.Trim() })
@@ -448,6 +460,7 @@ echo "ROLLBACK: restore files from $BACKUP to $ROOT, then restart the service; d
   Write-Host "==> server predeploy backup (scope=$SelectedScope; before any overwrite)"
   $backupResult = Invoke-SafeSshBashScript $backupScript
   if ($backupResult.ExitCode -ne 0) {
+    if ($backupResult.Stderr) { Write-Warning ("predeploy remote stderr: " + $backupResult.Stderr.Trim()) }
     throw "predeploy 보관 실패: 서버 파일을 덮어쓰지 않았습니다."
   }
   $backupOutput = @($backupResult.Stdout -split "`r?`n" | Where-Object { $_ -ne "" })
@@ -475,7 +488,10 @@ function Invoke-DependencyPreflight([string[]]$Covered, [string[]]$Start) {
         "if [ -f '$_' ]; then echo `"`$(tr -d '\r' < '$_' | sha256sum | cut -d' ' -f1) $_`"; else echo `"MISSING $_`"; fi"
       }) -join "`n")
   $remoteResult = Invoke-SafeSshBashScript $remoteScript
-  if ($remoteResult.ExitCode -ne 0) { throw "preflight: remote hash failed" }
+  if ($remoteResult.ExitCode -ne 0) {
+    if ($remoteResult.Stderr) { Write-Warning ("preflight remote stderr: " + $remoteResult.Stderr.Trim()) }
+    throw "preflight: remote hash failed"
+  }
   $remote = @($remoteResult.Stdout -split "`r?`n" | Where-Object { $_ -and $_.Trim() })
   $remoteMap = @{}
   foreach ($line in $remote) {
@@ -639,7 +655,17 @@ try {
     $verifyBash = @'
 set -euo pipefail
 ENV=/opt/ch2_Macro/backend/.env
-TOKEN=$(grep '^API_TOKEN=' "$ENV" | cut -d= -f2- | tr -d '\r')
+TOKEN_LINE=$(grep -m1 '^API_TOKEN=' "$ENV" || true)
+if [[ -z "$TOKEN_LINE" ]]; then
+  echo "FAIL: API_TOKEN is missing from $ENV" >&2
+  exit 1
+fi
+TOKEN=${TOKEN_LINE#API_TOKEN=}
+TOKEN=${TOKEN%$'\r'}
+if [[ -z "$TOKEN" ]]; then
+  echo "FAIL: API_TOKEN is empty in $ENV" >&2
+  exit 1
+fi
 HDR=(-H "X-Api-Token: $TOKEN")
 
 echo "==> health"
@@ -662,7 +688,8 @@ with open(sys.argv[1], encoding="utf-8") as health_file:
 raise SystemExit(0 if isinstance(payload, dict) and payload.get("status") == "ok" else 1)
 PY
   then
-    cat "$health_response" | head -c 200
+    health_body=$(<"$health_response")
+    printf '%s' "${health_body:0:200}"
     echo
     rm -f -- "$health_response"
     health_ok=1
@@ -688,11 +715,13 @@ if [[ "$N" -lt 1 ]]; then echo "FAIL: land regions search"; exit 1; fi
 echo "land hits: $N"
 
 echo "==> collective meta/filters"
-curl -sf "${HDR[@]}" http://127.0.0.1:8000/api/collective/meta/filters | head -c 120
+collective_filters=$(curl -sf "${HDR[@]}" http://127.0.0.1:8000/api/collective/meta/filters)
+printf '%s' "${collective_filters:0:120}"
 echo
 
 echo "==> collective commercial meta/filters"
-curl -sf "${HDR[@]}" http://127.0.0.1:8000/api/collective/commercial/meta/filters | head -c 120
+commercial_filters=$(curl -sf "${HDR[@]}" http://127.0.0.1:8000/api/collective/commercial/meta/filters)
+printf '%s' "${commercial_filters:0:120}"
 echo
 
 echo "==> built regression gate (anonymous 401)"
