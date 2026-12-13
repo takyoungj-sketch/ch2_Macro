@@ -45,7 +45,7 @@ from transaction_hash import hash_from_series  # noqa: E402  (loader clean.py와
 DEFAULT_MASTER = REPO_ROOT / "data" / "region_codes" / "법정동코드 전체자료(260701).txt"
 DEFAULT_BACKUP_MANIFEST = Path(r"D:\ch2\_db_backup\monthly-202612\MANIFEST.txt")
 DEFAULT_BASELINE = Path(r"D:\ch2\_db_backup\monthly-202612\reg002_baseline_pre.json")
-BASELINE_KIND = "reg002_incheon_baseline_v3"
+BASELINE_KIND = "reg002_incheon_baseline_v4"
 DB_NAMES = ("land_stats", "built_stats", "collective_stats", "rent_stats")
 REHEARSAL_SUFFIX = "_reg002r"
 MARKER = "reg002"
@@ -875,7 +875,7 @@ def build_land_plan(
             (list(OLD_SIGUNGU),),
         )[0]
     )
-    adopted = sum(p.action == "move" and p.row.new_hash in new_priced for p in plan)
+    adopted = sorted(p.row.new_hash for p in plan if p.action == "move" and p.row.new_hash in new_priced)
     by_id = {int(r["id"]): r for r in records}
     actions = Counter(p.action for p in plan)
     link_actions = Counter(p.action for p in links)
@@ -911,7 +911,8 @@ def build_land_plan(
             sorted(Counter(p.row.new_code for p in plan if p.action == "move").items())
         ),
         "raw": raw_summary,
-        "orphan_links_adopted": adopted,
+        "orphan_links_adopted": len(adopted),
+        "orphan_links_adopted_keys": adopted,
         "links": {
             **{k: link_actions[k] for k in ("keep_old", "delete", "delete_adopt", "relocate", "rekey")},
             "orphan_code_only": orphan_old_links,
@@ -949,14 +950,42 @@ def link_pair_quality(conn, links: Iterable[LinkPlanRow]) -> dict[str, int]:
     return dict(out.most_common())
 
 
-def link_orphans(conn) -> int:
-    return int(
-        one(
+def link_orphans(conn) -> dict[str, str]:
+    """원장에 주인이 없는 link: 기본키(hash) → 대장 코드."""
+    return {
+        str(h).strip(): str(c or "").strip()
+        for h, c in rows_of(
             conn,
-            f"SELECT count(*) FROM {LINK_TABLE} l LEFT JOIN land_transactions t "
+            f"SELECT l.transaction_hash, l.{LINK_CODE} FROM {LINK_TABLE} l LEFT JOIN land_transactions t "
             "ON t.transaction_hash = l.transaction_hash WHERE t.id IS NULL",
-        )[0]
-    )
+        )
+    }
+
+
+def orphan_record(orphans: Mapping[str, str]) -> dict[str, Any]:
+    """baseline에 남기는 고아 link 기준값 B. 인천 대상 코드의 것은 보고용으로 따로 센다."""
+    keys = sorted(orphans)
+    return {
+        "count": len(keys),
+        "in_target_codes": sum(c[:5] in OLD_SIGUNGU + NEW_SIGUNGU for c in orphans.values()),
+        "sha256": hashlib.sha256("\n".join(keys).encode("ascii")).hexdigest(),
+        "keys": keys,
+    }
+
+
+def check_orphans(
+    after: Iterable[str], before: Iterable[str], adopted: Iterable[str], touched: Iterable[str]
+) -> None:
+    """R4. A == B − D. 개수가 같아도 새로 생기거나 엉뚱하게 사라진 고아가 있으면 멈춘다."""
+    a, b, d = set(after), set(before), set(adopted)
+    created, lost, unfounded = a - b, b - d - a, d - b
+    if created or lost or unfounded or a & d:
+        raise RuntimeError(
+            f"R4 orphan links: 새 고아 {len(created)} {sorted(created)[:3]}, 까닭 없이 사라짐 {len(lost)} "
+            f"{sorted(lost)[:3]}, 주인을 못 찾음 {len(a & d)}, 전에 고아가 아니던 입양 {len(unfounded)}"
+        )
+    still = a & set(touched)
+    expect(len(still), 0, f"R4 이 작업이 남기거나 옮긴 link의 고아 {sorted(still)[:3]}")
 
 
 def collect(conn, dbname: str, *, checksums: bool) -> dict[str, Any]:
@@ -1009,7 +1038,7 @@ def collect(conn, dbname: str, *, checksums: bool) -> dict[str, Any]:
         result["land_plan"] = summary
         result["link_pair_quality"] = link_pair_quality(conn, links)
         if checksums:
-            result["link_orphans"] = link_orphans(conn)
+            result["link_orphans"] = orphan_record(link_orphans(conn))
     return result
 
 
@@ -1103,6 +1132,12 @@ def ensure_apply_guards(
         raise RuntimeError("baseline was written with a different mapping table")
     if set(data.get("databases", {})) != set(DB_NAMES):
         raise RuntimeError("baseline must contain all four databases")
+    orphans = data["databases"]["land_stats"].get("link_orphans", {})
+    keys = orphans.get("keys", [])
+    if orphans.get("count") != len(set(keys)) or orphans.get("sha256") != hashlib.sha256(
+        "\n".join(keys).encode("ascii")
+    ).hexdigest():
+        raise RuntimeError("baseline orphan link keys are missing or damaged")
     return data
 
 
@@ -1235,8 +1270,8 @@ def expect(actual: int, expected: int, what: str) -> int:
 
 PLAN_KEYS = (
     "old_rows", "delete_duplicate", "delete_cancelled", "delete_internal_overlap", "move",
-    "moved_by_new_code", "raw", "orphan_links_adopted", "links", "links_keeping_old_code",
-    "priced_links",
+    "moved_by_new_code", "raw", "orphan_links_adopted",
+    "orphan_links_adopted_keys", "links", "links_keeping_old_code", "priced_links",
 )
 
 
@@ -1386,12 +1421,11 @@ def validate_after(
         validate_land_hashes(conn, plan or [])
         validate_raw(conn, land_plan)
         expect(priced_incheon_links(conn), land_plan["priced_links"]["expected_after"], "R4 priced Incheon links")
-        # 이 작업과 무관한 기존 고아 link가 있으므로 0이 아니라 '전 − 주인을 찾은 link'와 같은지 본다.
+        # 이 작업과 무관한 기존 고아가 있으므로 0이 아니라, 키 집합이 '전 − 주인을 찾은 link'인지 본다.
         # 새 hash의 고아 link는 옛 link가 없는 이동 행에도 주인이 생길 수 있어 둘을 함께 센다.
-        expect(
-            link_orphans(conn),
-            baseline_db["link_orphans"] - land_plan["orphan_links_adopted"],
-            "R4 orphan links",
+        check_orphans(
+            link_orphans(conn), baseline_db["link_orphans"]["keys"], land_plan["orphan_links_adopted_keys"],
+            (str(h[0]).strip() for h in rows_of(conn, "SELECT new_hash FROM reg002_link_plan")),
         )
         changed = one(
             conn,

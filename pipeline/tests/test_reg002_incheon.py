@@ -396,7 +396,9 @@ def write_guard_files(tmp_path, *, bad_sha=False, mapping=None, rehearsal=False)
         json.dumps({
             "kind": reg.BASELINE_KIND, "with_checksums": True, "rehearsal": rehearsal,
             "mapping_sha256": mapping or reg.mapping_sha(),
-            "databases": {db: {} for db in reg.DB_NAMES},
+            "databases": {
+                db: {"link_orphans": reg.orphan_record({})} if db == "land_stats" else {} for db in reg.DB_NAMES
+            },
         }),
         encoding="utf-8",
     )
@@ -481,12 +483,50 @@ def test_rehearsal_baseline_cannot_drive_real_apply(tmp_path, no_connect):
     assert reg.ensure_apply_guards(manifest, baseline, rehearsal=True)
 
 
+# ---------------------------------------------------------------- R4 고아 link
+def test_orphans_pass_only_when_adopted_ones_disappear():
+    reg.check_orphans({"a", "b"}, {"a", "b", "d"}, {"d"}, {"d", "x"})
+    reg.check_orphans({"a"}, {"a"}, set(), set())
+
+
+@pytest.mark.parametrize("after, message", [
+    ({"a", "new"}, "새 고아 1"),  # b가 사라지고 new가 생겨 개수는 기대값과 같다
+    ({"a"}, "까닭 없이 사라짐 1"),
+    ({"a", "b", "d"}, "주인을 못 찾음 1"),
+    ({"a", "b", "new"}, "새 고아 1"),
+])
+def test_orphans_fail_even_if_count_matches(after, message):
+    with pytest.raises(RuntimeError, match=message):
+        reg.check_orphans(after, {"a", "b", "d"}, {"d"}, {"d"})
+
+
+def test_orphans_fail_on_bad_adoption_or_touched_link():
+    with pytest.raises(RuntimeError, match="전에 고아가 아니던 입양 1"):
+        reg.check_orphans({"a"}, {"a"}, {"z"}, set())
+    with pytest.raises(RuntimeError, match="이 작업이 남기거나 옮긴"):
+        reg.check_orphans({"a"}, {"a"}, set(), {"a"})
+
+
+def test_orphan_record_and_damaged_baseline(tmp_path):
+    record = reg.orphan_record({"b" * 64: "2826011900", "a" * 64: "1111010100"})
+    assert record["keys"] == ["a" * 64, "b" * 64]
+    assert (record["count"], record["in_target_codes"]) == (2, 1)
+    manifest, baseline = write_guard_files(tmp_path)
+    good = json.loads(baseline.read_text(encoding="utf-8"))
+    for broken in (1368, {**record, "keys": record["keys"][:1]}, {**record, "sha256": "x"}):  # 1368: v3 형식
+        good["databases"]["land_stats"]["link_orphans"] = broken if isinstance(broken, dict) else {"count": broken}
+        baseline.write_text(json.dumps(good), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="orphan link keys"):
+            reg.ensure_apply_guards(manifest, baseline)
+
+
 # ---------------------------------------------------------------- baseline 대조
 def test_plan_must_match_baseline_unless_already_applied():
     links = {"keep_old": 0, "delete": 1, "relocate": 0, "rekey": 0, "delete_adopt": 0, "orphan_code_only": 0}
     base = {"old_rows": 2, "delete_duplicate": 1, "move": 1, "delete_internal_overlap": 0,
             "delete_cancelled": 0, "raw": {"delete": 1}, "priced_links": {"before": 1},
-            "moved_by_new_code": {"2812510800": 1}, "orphan_links_adopted": 0, "links": links,
+            "moved_by_new_code": {"2812510800": 1}, "orphan_links_adopted": 0,
+            "orphan_links_adopted_keys": [], "links": links,
             "links_keeping_old_code": 0}
     reg.check_plan_against_baseline(base, base)
     with pytest.raises(RuntimeError, match="differs from baseline"):
