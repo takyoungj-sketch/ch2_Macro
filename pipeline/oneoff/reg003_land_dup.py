@@ -44,7 +44,7 @@ from transaction_hash import hash_from_series  # noqa: E402  (loader clean.py와
 
 DEFAULT_BACKUP_MANIFEST = Path(r"D:\ch2\_db_backup\monthly-202612\MANIFEST.txt")
 DEFAULT_BASELINE = Path(r"D:\ch2\_db_backup\monthly-202612\reg003_baseline_pre.json")
-BASELINE_KIND = "reg003_land_dup_baseline_v1"
+BASELINE_KIND = "reg003_land_dup_baseline_v2"
 DB_NAME = "land_stats"
 # MANIFEST는 월간 M1이 만드는 네 DB 백업을 그대로 쓴다.
 DB_NAMES = ("land_stats", "built_stats", "collective_stats", "rent_stats")
@@ -284,12 +284,17 @@ def group_trades(rows: Iterable[Mapping[str, Any]], pairs: Mapping[str, str]) ->
     return dict(trades)
 
 
+MOVE_ACTIONS = ("move_old_cancelled", "move_old_missing")
+
+
 @dataclass(frozen=True)
 class LandPlanRow:
     # "delete_duplicate"     옛 행. 새 코드에 같은 hash가 있음
     # "delete_old_valid"     옛 유효 행. 새 코드에는 해제 행만 있음
     # "delete_new_valid"     새 유효 행. 옛 코드에는 해제 행이 있고 새 코드에는 해제 행이 없음
     # "move_old_cancelled"   그 옛 해제 행. 새 코드로 옮김
+    # "move_old_missing"     옛 코드에 유효·해제 행이 둘 다 있고 새 코드에는 하나뿐일 때, 새 코드에 없는 쪽.
+    #                        원천에 두 줄로 신고된 거래라 새 코드에도 둘 다 남긴다(T 결정 2026-12-13)
     action: str
     id: int
     raw_id: int | None
@@ -299,7 +304,7 @@ class LandPlanRow:
 
 
 def classify_trade(trade: Trade, new_code: str) -> list[LandPlanRow]:
-    """해제 쪽 정보를 남긴다. 옛·새 한쪽에만 있는 거래는 건드리지 않는다."""
+    """옛·새 한쪽에만 있는 거래는 건드리지 않는다. 해제 여부만 어긋난 한 줄씩이면 해제 쪽을 남긴다."""
     old, new = trade.old, trade.new
     if not old or not new:
         return []
@@ -308,22 +313,24 @@ def classify_trade(trade: Trade, new_code: str) -> list[LandPlanRow]:
         raw_id = None if row["raw_id"] is None else int(row["raw_id"])
         return LandPlanRow(action, int(row["id"]), raw_id, new_code, row["transaction_hash"], target)
 
-    if True in old and True not in new:
-        # 새 유효 행을 지우므로, 옛 유효 행이 있으면 그 거래도 옮긴 해제 행이 대신한다.
-        moved = land_hash_for_row({**old[True], "beopjungri_code": new_code})
-        out = [
-            planned("move_old_cancelled", old[True], moved),
-            planned("delete_new_valid", new[False], moved),
-        ]
-        if False in old:
-            out.append(planned("delete_duplicate", old[False], moved))
-        return out
-    return [
-        planned("delete_duplicate", row, new[cancelled]["transaction_hash"])
-        if cancelled in new
-        else planned("delete_old_valid", row, new[True]["transaction_hash"])
-        for cancelled, row in old.items()
+    def moved_hash(row: Mapping[str, Any]) -> str:
+        return land_hash_for_row({**row, "beopjungri_code": new_code})
+
+    out = [
+        planned("delete_duplicate", old[c], new[c]["transaction_hash"]) for c in (False, True) if c in old and c in new
     ]
+    missing = [c for c in old if c not in new]
+    if not missing:
+        return out
+    row = old[missing[0]]  # 새 쪽에 하나는 있으므로 빠진 쪽은 많아야 하나다
+    if len(old) == 2:
+        return [*out, planned("move_old_missing", row, moved_hash(row))]
+    if row["is_cancelled"]:
+        return [
+            planned("move_old_cancelled", row, moved_hash(row)),
+            planned("delete_new_valid", new[False], moved_hash(row)),
+        ]
+    return [planned("delete_old_valid", row, new[True]["transaction_hash"])]
 
 
 # ---------------------------------------------------------------- link 분류
@@ -574,7 +581,7 @@ def ledger_after(rows: Iterable[Mapping[str, Any]], plan: Iterable[LandPlanRow])
         item = by_id.get(int(row["id"]))
         if item is None:
             out.append(dict(row))
-        elif item.action == "move_old_cancelled":
+        elif item.action in MOVE_ACTIONS:
             out.append({**row, "beopjungri_code": item.new_code, "transaction_hash": item.target_hash})
     return out
 
@@ -621,17 +628,16 @@ def classify_ledger(
             quality["same_hash.either_differs"] += category or zone
         actions = {p.action for p in items}
         for action, old_flag in (("move_old_cancelled", True), ("delete_old_valid", False)):
-            if action not in actions:
-                continue
-            old, new = trade.old[old_flag], trade.new[not old_flag]
-            quality[f"{action}.category_differs"] += old["land_category"] != new["land_category"]
-            # 옛 원장에 유효 행과 해제 행이 따로 있던 거래: 처리 뒤에는 유효 행이 남지 않는다.
-            quality[f"{action}.old_has_valid_and_cancelled"] += len(trade.old) == 2
+            if action in actions:
+                old, new = trade.old[old_flag], trade.new[not old_flag]
+                quality[f"{action}.category_differs"] += old["land_category"] != new["land_category"]
+        if "move_old_missing" in actions:
+            kind = "valid" if False not in trade.new else "cancelled"
+            quality[f"move_old_missing.{kind}_row_moved"] += 1
         if "move_old_cancelled" in actions:
             old = trade.old[True]
             moves.append({
                 "old_id": int(old["id"]), "new_id": int(trade.new[False]["id"]),
-                "old_valid_id": int(trade.old[False]["id"]) if False in trade.old else None,
                 "contract": str(old["contract_date"])[:7], "new_code": new_code,
                 "old_category": old["land_category"], "new_category": trade.new[False]["land_category"],
                 "area_sqm": float(old["area_sqm"]),
@@ -641,7 +647,7 @@ def classify_ledger(
     return land, {
         "regions": {label: dict(sorted(stat.items())) for label, stat in regions.items()},
         "actions": {a: actions[a] for a in (
-            "delete_duplicate", "delete_old_valid", "delete_new_valid", "move_old_cancelled")},
+            "delete_duplicate", "delete_old_valid", "delete_new_valid", *MOVE_ACTIONS)},
         "quality": dict(sorted(quality.items())),
         "move_sample": moves[:: max(1, len(moves) // 10)][:10],
     }
@@ -653,11 +659,11 @@ def build_plan(conn, pairs: Mapping[str, str], lookup: dict) -> Plan:
     rows = fetch_land(conn, [*pairs, *new_to_old])
     notes = {int(r["id"]): str(r["mapping_notes"] or "") for r in rows}
     land, land_summary = classify_ledger(rows, pairs)
-    moved = [p for p in land if p.action == "move_old_cancelled"]
-    deleted = [p for p in land if p.action != "move_old_cancelled"]
+    moved = [p for p in land if p.action in MOVE_ACTIONS]
+    deleted = [p for p in land if p.action not in MOVE_ACTIONS]
     hashes_now = {r["transaction_hash"] for r in rows}
     if len({p.target_hash for p in moved}) != len(moved) or {p.target_hash for p in moved} & hashes_now:
-        raise Undecidable("옮길 해제 행의 새 hash가 이미 있음")
+        raise Undecidable("옮길 행의 새 hash가 이미 있음")
     if any(len(notes[p.id]) + len(f"; {MARKER}") > LAND_NOTES_MAX for p in moved):
         raise Undecidable("mapping_notes 길이 초과")
     if any(p.raw_id is None for p in deleted) or len({p.raw_id for p in deleted}) != len(deleted):
@@ -880,7 +886,7 @@ def apply_statements() -> list[tuple[str, str]]:
         )),
         ("land.delete", (
             "DELETE FROM land_transactions t USING reg003_land_plan p "
-            "WHERE t.id = p.id AND p.action <> 'move_old_cancelled'"
+            "WHERE t.id = p.id AND p.action NOT IN ('move_old_cancelled', 'move_old_missing')"
         )),
         # 원장 행을 먼저 지워야 raw FK에 걸리지 않는다.
         ("raw.delete", f"DELETE FROM {RAW_TABLE} r USING reg003_raw_plan p WHERE r.id = p.raw_id"),
@@ -890,7 +896,7 @@ def apply_statements() -> list[tuple[str, str]]:
             f"WHEN btrim(coalesce(t.mapping_notes, '')) = '' THEN '{MARKER}' "
             f"WHEN position('{MARKER}' in t.mapping_notes) > 0 THEN t.mapping_notes "
             f"ELSE t.mapping_notes || '; {MARKER}' END "
-            "FROM reg003_land_plan p WHERE t.id = p.id AND p.action = 'move_old_cancelled'"
+            "FROM reg003_land_plan p WHERE t.id = p.id AND p.action IN ('move_old_cancelled', 'move_old_missing')"
         )),
     ]
 
@@ -996,7 +1002,7 @@ def apply_plan(conn, plan: Plan) -> dict[str, int]:
         "links.rehash": sum(summary["links"][a] for a in REHASH_ACTIONS),
         "land.delete": summary["deleted_rows"],
         "raw.delete": summary["raw"]["delete"],
-        "land.move": summary["actions"]["move_old_cancelled"],
+        "land.move": sum(summary["actions"][a] for a in MOVE_ACTIONS),
     }
     report = {"raw.archive": archive_raw(conn, summary["raw"]["delete"])}
     for step, statement in apply_statements():

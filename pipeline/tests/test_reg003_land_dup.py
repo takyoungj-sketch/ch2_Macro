@@ -103,22 +103,30 @@ def test_old_valid_new_cancelled_deletes_old():
 def test_old_cancelled_new_valid_swaps():
     old = ledger_row(1, cancelled=True)
     rows = [old, ledger_row(2, NEW)]
-    plan, summary = plan_of(*rows)
+    plan, _ = plan_of(*rows)
     assert {i: p.action for i, p in plan.items()} == {1: "move_old_cancelled", 2: "delete_new_valid"}
     moved = hash_from_series({**old, "beopjungri_code": NEW})
     assert plan[1].target_hash == plan[2].target_hash == moved != old["transaction_hash"]
-    assert summary["quality"]["move_old_cancelled.old_has_valid_and_cancelled"] == 0
     after = reg.ledger_after(rows, plan.values())
     assert [(r["id"], r["beopjungri_code"], r["is_cancelled"]) for r in after] == [(1, NEW, True)]
 
 
-def test_swap_with_old_valid_too_sends_every_link_to_moved_row():
-    plan, summary = plan_of(ledger_row(1), ledger_row(2, cancelled=True), ledger_row(3, NEW))
+@pytest.mark.parametrize("new_cancelled, moved_id, deleted_id", [(False, 2, 1), (True, 1, 2)])
+def test_two_old_states_both_survive_in_new_code(new_cancelled, moved_id, deleted_id):
+    """원천에 유효·해제가 두 줄로 있는 거래: 새 코드에 없는 쪽만 옮기고 새 행은 지우지 않는다."""
+    rows = [ledger_row(1), ledger_row(2, cancelled=True), ledger_row(3, NEW, cancelled=new_cancelled)]
+    plan, summary = plan_of(*rows)
     assert {i: p.action for i, p in plan.items()} == {
-        1: "delete_duplicate", 2: "move_old_cancelled", 3: "delete_new_valid",
+        moved_id: "move_old_missing", deleted_id: "delete_duplicate",
     }
-    assert len({p.target_hash for p in plan.values()}) == 1
-    assert summary["quality"]["move_old_cancelled.old_has_valid_and_cancelled"] == 1
+    assert plan[deleted_id].target_hash == rows[2]["transaction_hash"] != plan[moved_id].target_hash
+    kind = "valid" if new_cancelled else "cancelled"
+    assert summary["quality"][f"move_old_missing.{kind}_row_moved"] == 1
+    after = reg.ledger_after(rows, plan.values())
+    assert sorted((r["beopjungri_code"], r["is_cancelled"], r["is_valid"]) for r in after) == [
+        (NEW, False, True), (NEW, True, False),
+    ]
+    assert plan_of(*after)[0] == {}
 
 
 def test_both_states_on_both_sides_are_two_plain_duplicates():
@@ -136,7 +144,7 @@ def test_second_run_has_nothing_to_do():
     plan, _ = plan_of(*rows)
     after = reg.ledger_after(rows, plan.values())
     assert plan_of(*after)[0] == {}
-    assert len(after) == len(rows) - sum(p.action != "move_old_cancelled" for p in plan.values()) == 4
+    assert len(after) == len(rows) - sum(p.action not in reg.MOVE_ACTIONS for p in plan.values()) == 4
 
 
 def test_unknown_hash_formula_stops():
@@ -205,6 +213,8 @@ def test_statement_order_and_link_update_touches_hash_only():
     assert text.split("SET", 1)[1].split("FROM")[0].strip() == "transaction_hash = p.target_hash"
     for action in reg.REHASH_ACTIONS:
         assert f"'{action}'" in text
+    for step in ("land.delete", "land.move"):
+        assert all(f"'{action}'" in dict(reg.apply_statements())[step] for action in reg.MOVE_ACTIONS)
     for action in reg.DELETE_LINK_ACTIONS:
         assert f"'{action}'" in dict(reg.apply_statements())["links.delete"]
 
@@ -438,7 +448,7 @@ def test_apply_plan_archives_first_and_checks_every_count(monkeypatch):
     steps = []
     summary = {
         "links": {**dict.fromkeys(("keep_new", *reg.REHASH_ACTIONS, *reg.DELETE_LINK_ACTIONS), 1)},
-        "deleted_rows": 4, "raw": {"delete": 5}, "actions": {"move_old_cancelled": 6},
+        "deleted_rows": 4, "raw": {"delete": 5}, "actions": {"move_old_cancelled": 2, "move_old_missing": 4},
     }
     counts = {"links.delete": 2, "links.rehash": 3, "land.delete": 4, "raw.delete": 5, "land.move": 6}
     names = [name for name, _ in reg.apply_statements()]
