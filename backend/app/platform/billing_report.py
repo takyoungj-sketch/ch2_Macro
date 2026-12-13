@@ -51,7 +51,7 @@ KNOWN_REASONS = frozenset({
     "approved", "grant_recovered", "cancel_signal", "approved_after_void",
     "lookup_absent", "lookup_approved", "lookup_declined", "lookup_unknown",
     "transport_error", "unconfirmed_response", "absent_confirmed_cancel",
-    "refund_pending", "refund_applied", "refund_confirmed",
+    "refund_pending", "refund_applied",
 })
 OPEN_STATUSES = ("attempted", "unknown")
 SETTLED_STATUSES = ("approved", "canceled", "partial_canceled")

@@ -312,23 +312,20 @@ def flag_cancel_signal(db: Session, order_id: str, *, at: datetime, basis: str, 
 
 
 def flag_refund_pending(db: Session, order_id: str, *, at: datetime, actor: str) -> bool:
-    """운영자가 환불하기로 한 주문. 상태는 그대로 두고 확인 필요를 켠다. 이력은 한 번만."""
+    """운영자가 환불하기로 한 주문. 상태는 그대로 두고 확인 필요를 켠다. 걸 때마다 이력을 하나 남긴다.
+
+    표시가 켜져 있고 refund_pending 이력이 있으면 이미 건 것으로 보고 바꾸지 않는다.
+    """
     result = db.execute(
         text(
             """
             UPDATE payment_ledger
             SET review_needed = TRUE,
-                history = CASE
-                    WHEN EXISTS (
-                        SELECT 1 FROM jsonb_array_elements(history) AS item
-                        WHERE item->>'reason' = 'refund_pending'
-                    ) THEN history
-                    ELSE history || jsonb_build_array(jsonb_build_object(
-                        'at', CAST(:at_text AS text), 'from', status, 'to', status,
-                        'reason', 'refund_pending', 'basis', 'operator',
-                        'actor', CAST(:actor AS text)
-                    ))
-                END,
+                history = history || jsonb_build_array(jsonb_build_object(
+                    'at', CAST(:at_text AS text), 'from', status, 'to', status,
+                    'reason', 'refund_pending', 'basis', 'operator',
+                    'actor', CAST(:actor AS text)
+                )),
                 updated_at = now()
             WHERE order_id = :oid AND status IN ('approved', 'partial_canceled')
               AND NOT (
@@ -391,28 +388,6 @@ def record_cancel(
             "total": int(cancel_total_krw), "canceled_at": canceled_at, "at_text": _stamp(at),
             "basis": basis, "actor": actor,
         },
-    )
-    return result.rowcount == 1
-
-
-def clear_refund_review(db: Session, order_id: str, *, cancel_total_krw: int, at: datetime, actor: str) -> bool:
-    """이미 적힌 취소 합이 토스와 같다고 확인된 행의 확인 필요를 끈다."""
-    result = db.execute(
-        text(
-            """
-            UPDATE payment_ledger
-            SET review_needed = FALSE,
-                history = history || jsonb_build_array(jsonb_build_object(
-                    'at', CAST(:at_text AS text), 'from', status, 'to', status,
-                    'reason', 'refund_confirmed', 'basis', 'lookup',
-                    'actor', CAST(:actor AS text)
-                )),
-                updated_at = now()
-            WHERE order_id = :oid AND review_needed AND cancel_total_krw = :total
-              AND (status = 'canceled' OR (status = 'partial_canceled' AND period_end IS NOT NULL))
-            """
-        ),
-        {"oid": order_id, "total": int(cancel_total_krw), "at_text": _stamp(at), "actor": actor},
     )
     return result.rowcount == 1
 
