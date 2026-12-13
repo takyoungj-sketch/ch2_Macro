@@ -235,22 +235,49 @@ def test_hold_marks_the_ledger_and_nothing_else(cli, db, toss, monkeypatch, canc
     assert _everything(db) == after and toss.lookups == 0
 
 
-def test_hold_keeps_an_earlier_reason(cli, db, toss):  # noqa: F811
+def test_hold_keeps_an_earlier_reason_and_records_itself_once(cli, db, toss):  # noqa: F811
     _sub_id, order = _member(db)
     toss.refund(10000)
     assert _webhook(db, order) == (200, "cancel_signal")
     assert _apply(cli, "refund-hold", order)["changed"] == 1
     assert _reasons(_ledger_row(db, order))[-2:] == ["cancel_signal", "refund_pending"]
+    before = _everything(db)
+    assert _apply(cli, "refund-hold", order)["changed"] == 0
+    assert _everything(db) == before
 
 
-def test_holding_again_after_a_partial_refund_keeps_one_entry(cli, db, toss):  # noqa: F811
-    _sub_id, order = _member(db)
-    _apply(cli, "refund-hold", order)
+def _stays_on_hold(cli, db, sub_id, order):  # noqa: F811
+    """같은 합을 다시 확인해도 아무것도 바뀌지 않고 새 출금·해지 예약 취소가 막혀 있다(FIX1 F1)."""
+    before = _everything(db)
+    for body in (_preview(cli, "refund-apply", order), _apply(cli, "refund-apply", order)):
+        assert (body["reason"], body["review_needed"], body["committed"]) == ("already_applied", True, False)
+        assert body.get("will_change", body.get("changed")) == 0
+    assert _everything(db) == before
+    with pytest.raises(ValueError, match="review_pending"):
+        ws.set_cancel_at_period_end(db, 101, False)
+    _set(db, sub_id, "cancel_at_period_end = FALSE")
+    # 승인 호출이 나가면 대역이 시험을 실패시킨다
+    assert ws._process_due(db, sub_id, END + timedelta(hours=1)) == "blocked"
+
+
+@pytest.mark.parametrize("held_first", [False, True])
+@pytest.mark.parametrize("late_webhook", [False, True])
+def test_a_second_hold_survives_the_same_total(cli, db, toss, held_first, late_webhook):  # noqa: F811
+    sub_id, order = _member(db)
+    if held_first:
+        _apply(cli, "refund-hold", order)
     toss.refund(2000)
     assert _apply(cli, "refund-apply", order)["review_needed"] is False
     body = _apply(cli, "refund-hold", order)
     assert (body["changed"], body["review_needed"]) == (1, True)
-    assert _reasons(_ledger_row(db, order)).count("refund_pending") == 1
+    assert _reasons(_ledger_row(db, order))[-2:] == ["refund_applied", "refund_pending"]
+    assert _reasons(_ledger_row(db, order)).count("refund_pending") == 1 + held_first
+    if late_webhook:
+        assert _webhook(db, order) == (200, "cancel_signal")
+        assert _reasons(_ledger_row(db, order))[-1] == "cancel_signal"
+    _stays_on_hold(cli, db, sub_id, order)
+    toss.refund(2000, 3000)  # 이번 환불이 끝나면 풀린다
+    assert _apply(cli, "refund-apply", order)["review_needed"] is False
 
 
 @pytest.mark.parametrize("status", ["attempted", "unknown", "void", "declined", "canceled"])
@@ -352,7 +379,7 @@ def test_revoke_ends_only_this_subscription(cli, db, platform, toss):  # noqa: F
     assert after["entitlements"][2:] == before["entitlements"][2:] and after["users"] == before["users"]
     assert list_entitlements(db, 101) == {"macro": False, "fieldnote": True}
     db.rollback()
-    again = _apply(cli, "refund-apply", order, "--revoke")  # 같은 명령을 다시
+    again = _apply(cli, "refund-apply", order)  # 다시
     assert (again["reason"], again["committed"], again["changed"]) == ("already_applied", False, 0)
     assert _everything(db) == after and len(toss.delete.calls) == 1
 
@@ -398,9 +425,28 @@ def test_keep_access_changes_only_the_ledger(cli, db, toss, cancel):  # noqa: F8
     assert body["subscription"] == {"status": "active", "cancel_at_period_end": cancel}
     _only_ledger_changed(before, _everything(db))
     assert _ledger_row(db, order)["status"] == "canceled" and toss.delete.calls == []
-    assert _preview(cli, "refund-apply", order, "--keep-access")["reason"] == "already_applied"
-    # 이용권을 거두지 않았는데 거둔 것처럼 답하지 않는다
-    _refused(cli, db, "access_choice_not_applicable", "refund-apply", "--order", order, "--revoke")
+
+
+@pytest.mark.parametrize("now", ["active", "expired", "renewed"])
+@pytest.mark.parametrize("applied", ["--revoke", "--keep-access"])
+def test_flags_on_an_applied_refund_always_get_the_same_answer(cli, db, toss, applied, now):  # noqa: F811
+    """FIX1 I1: 구독이 그 뒤 어떻게 됐든 같다."""
+    sub_id, order = _member(db)
+    toss.refund(10000)
+    used = _preview(cli, "refund-apply", order, applied)["confirm"]
+    assert cli("refund-apply", "--order", order, applied, "--apply", "--confirm", used)[1]["changed"] == 1
+    _set(db, sub_id, {
+        "active": "status = 'active'", "expired": "status = 'expired'",
+        "renewed": "status = 'active', external_id = 'ch2-1-1767323045123459-20270101'",
+    }[now])
+    for flag in ("--revoke", "--keep-access"):
+        argv = ("refund-apply", "--order", order, flag)
+        _refused(cli, db, "access_choice_not_applicable", *argv)
+        _refused(cli, db, "access_choice_not_applicable", *argv, "--apply", "--confirm", used)
+    before = _everything(db)
+    body = _apply(cli, "refund-apply", order)
+    assert (body["reason"], body["access"], body["changed"]) == ("already_applied", "unchanged", 0)
+    assert _everything(db) == before
 
 
 # ---------------------------------------------------------------- refund-apply: 원장만
@@ -441,7 +487,7 @@ def test_refunds_accumulate(cli, db, toss):  # noqa: F811
         row = _ledger_row(db, order)
         assert (row["cancel_total_krw"], row["status"]) == (sum(amounts), body["toss_status"])
         before = _everything(db)
-        again = _apply(cli, "refund-apply", order, *flags)
+        again = _apply(cli, "refund-apply", order)
         assert (again["reason"], again["changed"], again["committed"]) == ("already_applied", 0, False)
         assert _everything(db) == before
     assert [item["cancel_krw"] for item in row["history"] if item["reason"] == "refund_applied"] == [2000, 3000, 5000]
@@ -515,11 +561,11 @@ def test_webhook_before_the_refund_is_applied(cli, db, toss, flag):  # noqa: F81
 
 
 @pytest.mark.parametrize("amounts", [(10000,), (3000,)])
-def test_webhook_after_the_refund_is_cleared_by_the_same_command(cli, db, toss, amounts):  # noqa: F811
+def test_a_late_webhook_mark_is_left_on(cli, db, toss, amounts):  # noqa: F811
     _sub_id, order = _member(db)
     toss.refund(*amounts)
     _apply(cli, "refund-apply", order, *(("--keep-access",) if amounts == (10000,) else ()))
-    for times in (1, 2):
+    for _time in (1, 2):
         assert _webhook(db, order) == (200, "cancel_signal")  # 지금 웹훅의 동작 그대로
         before = _everything(db)
         assert before["payment_ledger"][0]["review_needed"] is True
@@ -527,15 +573,11 @@ def test_webhook_after_the_refund_is_cleared_by_the_same_command(cli, db, toss, 
         for flag in ("--revoke", "--keep-access"):
             _refused(cli, db, "access_choice_not_applicable", "refund-apply", "--order", order, flag)
         body = _apply(cli, "refund-apply", order)
-        assert (body["reason"], body["changed"], body["review_needed"]) == ("review_cleared", 1, False)
-        after = _everything(db)
-        _only_ledger_changed(before, after)
-        row, old = after["payment_ledger"][0], before["payment_ledger"][0]
-        assert row == {**old, "review_needed": False, "history": row["history"], "updated_at": row["updated_at"]}
-        assert _reasons(row).count("refund_confirmed") == times and _reasons(row)[:-1] == _reasons(old)
+        assert (body["reason"], body["changed"], body["review_needed"]) == ("already_applied", 0, True)
+        assert _everything(db) == before
 
 
-def test_a_webhook_for_more_refund_is_not_just_cleared(cli, db, toss):  # noqa: F811
+def test_a_webhook_for_more_refund_is_applied(cli, db, toss):  # noqa: F811
     _sub_id, order = _member(db)
     toss.refund(2000)
     _apply(cli, "refund-apply", order)
@@ -755,7 +797,7 @@ def test_the_lookup_address_is_not_logged(cli, db, monkeypatch):  # noqa: F811
 
 
 def test_the_report_names_the_new_reasons():
-    for reason in ("refund_pending", "refund_applied", "refund_confirmed"):
+    for reason in ("refund_pending", "refund_applied"):
         assert billing_report._reason(reason) == reason
 
 
@@ -809,24 +851,6 @@ def test_an_unreadable_cancel_time_uses_now(cli, db, toss, stamp):  # noqa: F811
     assert _ledger_row(db, order)["retain_until"] >= NOW.replace(year=NOW.year + 5)
 
 
-@pytest.mark.parametrize(("status", "end", "total", "review", "done"), [
-    ("canceled", None, 5000, True, True), ("partial_canceled", END, 5000, True, True),
-    ("partial_canceled", None, 5000, True, False), ("partial_canceled", END, 4999, True, False),
-    ("canceled", END, 5000, False, False), ("approved", END, 5000, True, False),
-])
-def test_clear_refund_review_conditions(db, status, end, total, review, done):  # noqa: F811
-    _sub_id, order = _member(db, ledger_status=status, period_end=end)
-    _sql(db, "UPDATE payment_ledger SET cancel_total_krw = 5000, review_needed = :r", r=review)
-    before = _ledger_row(db, order)
-    assert pl.clear_refund_review(db, order, cancel_total_krw=total, at=NOW, actor="script") is done
-    db.commit()
-    row = _ledger_row(db, order)
-    if done:
-        assert row["review_needed"] is False and _reasons(row)[-1] == "refund_confirmed"
-    else:
-        assert row == before
-
-
 def test_recovering_a_grant_keeps_the_refund_mark(db):  # noqa: F811
     _sub_id, order = _member(db, period_end=None)
     assert pl.flag_refund_pending(db, order, at=NOW, actor="script") is True
@@ -839,6 +863,16 @@ def test_recovering_a_grant_keeps_the_refund_mark(db):  # noqa: F811
 
 
 # ---------------------------------------------------------------- 쓰기 범위
+
+def test_the_way_to_only_clear_the_mark_is_gone():
+    root = Path(orders.__file__).resolve().parents[2]
+    names = ("billing_refund", "billing_refund_orders", "billing_report", "payment_ledger")
+    for path in (*(root / "app" / "platform" / f"{name}.py" for name in names),
+                 root / "scripts" / "platform_billing_refund.py"):
+        source = path.read_text(encoding="utf-8")
+        for word in ("clear_refund_review", "refund_confirmed", "review_cleared"):
+            assert word not in source
+
 
 def test_the_refund_source_stays_in_its_tables():
     source = Path(orders.__file__).read_text(encoding="utf-8")

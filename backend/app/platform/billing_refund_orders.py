@@ -40,9 +40,8 @@ class _Toss(NamedTuple):
 
 
 class _Plan(NamedTuple):
-    step: str  # cancel: 원장 전이, clear: 확인 표시만 끔, none: 바꿀 것 없음
     access: str
-    n: int
+    n: int  # 1: 원장에 취소를 적는다, 0: 이미 적혀 있다
 
 
 def run(
@@ -59,7 +58,7 @@ def run(
         plan = _judge(ledger, sub, toss)
         with engine.connect() as conn:
             conn.execute(text("SET TRANSACTION READ ONLY"))
-            plan = _choose(conn, order, ledger, sub, plan, access)
+            plan = _choose(conn, order, ledger, plan, access)
         return _preview_refund(order, ledger, sub, toss, plan, access, prefix)
 
     sid = int(ledger["subscription_id"])
@@ -140,8 +139,8 @@ def _is_current(sub: dict[str, Any] | None) -> bool:
 def _judge(ledger: dict[str, Any], sub: dict[str, Any] | None, toss: _Toss) -> _Plan:
     recorded = int(ledger["cancel_total_krw"])
     if toss.total == recorded and toss.status == ledger["status"]:
-        clear = ledger["review_needed"] and (toss.status == "canceled" or ledger["period_end"] is not None)
-        return _Plan("clear", "unchanged", 1) if clear else _Plan("none", "unchanged", 0)
+        # 확인 표시가 켜져 있어도 끄지 않는다. 새로 건 대기인지 늦은 웹훅인지 금액으로는 알 수 없다.
+        return _Plan("unchanged", 0)
     if toss.total <= recorded or ledger["status"] == "canceled":
         raise Refused("lookup_unknown")
     if toss.status == "partial_canceled":
@@ -152,19 +151,13 @@ def _judge(ledger: dict[str, Any], sub: dict[str, Any] | None, toss: _Toss) -> _
         access = "unchanged_not_current"
     else:
         access = "choice_required"
-    return _Plan("cancel", access, 1)
+    return _Plan(access, 1)
 
 
-def _choose(
-    db, order: str, ledger: dict[str, Any], sub: dict[str, Any] | None, plan: _Plan, access: str | None
-) -> _Plan:
+def _choose(db, order: str, ledger: dict[str, Any], plan: _Plan, access: str | None) -> _Plan:
     """운영자가 고른 이용권 처리(revoke·keep)를 계획에 넣는다. 맞지 않으면 거절."""
     if access is None:
         return plan
-    if plan.step == "none" and ledger["status"] == "canceled" and sub is not None and sub["is_current"]:
-        # 같은 명령을 다시 돌린 경우만 받는다. keep으로 끝낸 주문에 revoke를 주면 거두지 않았으니 거절한다.
-        if _is_current(sub) == (access == "keep"):
-            return plan
     if plan.access != "choice_required":
         raise Refused("access_choice_not_applicable")
     if access == "revoke" and _other_payment_covers(db, order, ledger):
@@ -233,8 +226,8 @@ def _refund_body(order, before, after, sub, toss: _Toss, plan: _Plan) -> dict[st
         "review_needed": after["review_needed"],
         "subscription": _subscription(sub),
     }
-    if plan.step != "cancel":
-        body["reason"] = "review_cleared" if plan.step == "clear" else "already_applied"
+    if not plan.n:
+        body["reason"] = "already_applied"
     return body
 
 
@@ -322,10 +315,12 @@ def _apply_refund(engine, order, seen, toss: _Toss, access, prefix, confirm, sta
         ledger, sub = _load(db, "refund-apply", order, lock=True)
         judged = _judge(ledger, sub, toss)
         try:
-            plan = _choose(db, order, ledger, sub, judged, access)
+            plan = _choose(db, order, ledger, judged, access)
             if plan.access == "choice_required":
                 raise Refused("access_choice_required")
         except Refused:
+            if not judged.n:
+                raise  # 이미 반영된 주문의 플래그는 문구와 상관없이 같은 답을 한다
             # 플래그가 틀린 것인지, 미리보기 뒤 상태가 바뀌어 안 맞게 된 것인지 문구로 가른다.
             here = {_refund_phrase(prefix, order, ledger, sub, toss, judged, pick) for pick in (None, "revoke", "keep")}
             if confirm.startswith(f"{prefix}REFUND-APPLY sub=") and confirm not in here:
@@ -349,14 +344,10 @@ def _apply_refund(engine, order, seen, toss: _Toss, access, prefix, confirm, sta
 
 
 def _write(db, order: str, ledger: dict[str, Any], toss: _Toss, plan: _Plan, at: datetime) -> None:
-    if plan.step == "clear":
-        done = payment_ledger.clear_refund_review(db, order, cancel_total_krw=toss.total, at=at, actor=ACTOR)
-    else:
-        done = payment_ledger.record_cancel(
-            db, order, to_status=toss.status, cancel_total_krw=toss.total,
-            canceled_at=toss.canceled_at or at, at=at, basis="lookup", actor=ACTOR,
-        )
-    if not done:
+    if not payment_ledger.record_cancel(
+        db, order, to_status=toss.status, cancel_total_krw=toss.total,
+        canceled_at=toss.canceled_at or at, at=at, basis="lookup", actor=ACTOR,
+    ):
         raise Refused("state_changed")
     if plan.access != "revoke":
         return
