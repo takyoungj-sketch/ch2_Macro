@@ -105,7 +105,7 @@ export default function RegionChipPanel({
               key={o.id ?? o.name}
               title={disabled ? `거래 ${minN}건 미만` : undefined}
               className={clsx(
-                "flex items-center gap-0.5 text-sm px-2 py-1 rounded border",
+                "relative flex items-center gap-0.5 text-sm px-2 py-1 rounded border has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-blue-600 dark:has-[:focus-visible]:outline-blue-400",
                 disabled
                   ? "opacity-45 cursor-not-allowed bg-slate-50 dark:bg-slate-800 text-slate-400 border-slate-200 dark:border-slate-700"
                   : "cursor-pointer",
@@ -117,7 +117,7 @@ export default function RegionChipPanel({
             >
               <input
                 type="checkbox"
-                className="sr-only"
+                className="sr-only left-0 top-0"
                 checked={selected.includes(o.name)}
                 disabled={disabled}
                 onChange={() => {

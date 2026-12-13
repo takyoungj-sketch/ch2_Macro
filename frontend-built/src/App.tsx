@@ -449,7 +449,7 @@ function RegionChipPanel({
         <label
           key={o.id ?? o.name}
           className={clsx(
-            "flex items-center gap-1.5 text-sm px-2 py-1 rounded border cursor-pointer",
+            "relative flex items-center gap-1.5 text-sm px-2 py-1 rounded border cursor-pointer has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-blue-600 dark:has-[:focus-visible]:outline-blue-400",
             selected.includes(o.name)
               ? "bg-slate-800 text-white border-slate-800"
               : "bg-white text-slate-700 border-slate-200 hover:border-slate-400 dark:bg-slate-800 dark:text-slate-200 dark:border-slate-600",
@@ -457,7 +457,7 @@ function RegionChipPanel({
         >
           <input
             type="checkbox"
-            className="sr-only"
+            className="sr-only left-0 top-0"
             checked={selected.includes(o.name)}
             onChange={() => onToggle(o.name)}
           />
@@ -1508,7 +1508,7 @@ export default function App() {
                     <label
                       key={riKey(pick)}
                       className={clsx(
-                        "flex items-center gap-1.5 text-xs px-2 py-1 rounded border cursor-pointer",
+                        "relative flex items-center gap-1.5 text-xs px-2 py-1 rounded border cursor-pointer has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-blue-600 dark:has-[:focus-visible]:outline-blue-400",
                         selected
                           ? "bg-slate-800 text-white border-slate-800"
                           : "bg-white text-slate-700 border-slate-200 hover:border-slate-400",
@@ -1516,7 +1516,7 @@ export default function App() {
                     >
                       <input
                         type="checkbox"
-                        className="sr-only"
+                        className="sr-only left-0 top-0"
                         checked={selected}
                         onChange={() => toggleRi(pick)}
                       />
