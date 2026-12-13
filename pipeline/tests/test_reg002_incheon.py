@@ -73,7 +73,7 @@ def test_classify_links_three_cases():
     plan = reg.classify_land(
         [land_row(1, "a"), land_row(2, "b"), land_row(3, "c"), land_row(4, "d")], {"a", "b"}
     )
-    links = reg.classify_links(plan, {"old1", "old2", "old3"}, {"a"})
+    links = reg.classify_links(plan, dict.fromkeys(["old1", "old2", "old3"], False), {"a": False})
     assert {(x.old_hash, x.new_hash, x.action) for x in links} == {
         ("old1", "a", "delete"),  # 짝에 link 있음
         ("old2", "b", "relocate"),  # 짝에 link 없음
@@ -83,14 +83,127 @@ def test_classify_links_three_cases():
 
 def test_classify_links_never_gives_two_links_to_one_hash():
     plan = reg.classify_land([land_row(1, "x"), land_row(2, "x")], set())
-    links = reg.classify_links(plan, {"old1", "old2"}, set())
+    links = reg.classify_links(plan, {"old1": False, "old2": False}, {})
     assert [(x.old_hash, x.action) for x in links] == [("old1", "rekey"), ("old2", "delete")]
 
 
 def test_moved_row_adopts_orphan_link_already_on_new_hash():
     plan = reg.classify_land([land_row(1, "x")], set())
-    links = reg.classify_links(plan, {"old1"}, {"x"})
+    links = reg.classify_links(plan, {"old1": False}, {"x": False})
     assert [(x.old_hash, x.new_hash, x.action) for x in links] == [("old1", "x", "delete_adopt")]
+
+
+@pytest.mark.parametrize("old_priced, new_priced, action", [
+    (True, False, "keep_old"), (True, True, "delete"), (False, True, "delete"), (False, False, "delete"),
+])
+def test_link_with_price_is_kept(old_priced, new_priced, action):
+    plan = reg.classify_land([land_row(1, "a")], {"a"})
+    old, new = {"old1": old_priced}, {"a": new_priced}
+    links = reg.classify_links(plan, old, new)
+    assert [(x.old_hash, x.new_hash, x.action) for x in links] == [("old1", "a", action)]
+    assert reg.price_balance(links, old, new) == {
+        "removed_priced": int(old_priced and new_priced), "pairs_losing_price": 0,
+    }
+
+
+def test_priced_link_wins_among_several_old_links():
+    plan = reg.classify_land([land_row(1, "x"), land_row(2, "x")], set())
+    old = {"old1": False, "old2": True}
+    links = reg.classify_links(plan, old, {"x": False})
+    assert [(x.old_hash, x.action) for x in links] == [("old2", "keep_old"), ("old1", "delete")]
+    assert reg.price_balance(links, old, {"x": False})["pairs_losing_price"] == 0
+
+
+def test_price_balance_detects_loss():
+    links = [reg.LinkPlanRow("old1", "a", "2812510800", "delete")]
+    assert reg.price_balance(links, {"old1": True}, {"a": False})["pairs_losing_price"] == 1
+
+
+def cancel_row(i, category="도", cancelled_hash="gone"):
+    return reg.LandRow(i, f"old{i}", "2826011900", "2829010800", f"n{i}", cancelled_hash, category, i)
+
+
+def test_move_candidate_with_cancelled_new_row_is_deleted():
+    plan = reg.classify_land(
+        [
+            cancel_row(1),  # 같은 거래의 새 행이 해제
+            cancel_row(2, category="잡"),  # 지목이 달라 같은 거래가 아님
+            cancel_row(3, cancelled_hash="other"),  # 금액 등이 달라 hash가 다름
+            cancel_row(4, cancelled_hash=None),  # 옛 행도 해제
+        ],
+        set(), {"gone": "도"},
+    )
+    assert [p.action for p in plan] == ["delete_cancelled", "move", "move", "move"]
+    assert plan[0].target_hash == "gone" and plan[1].target_hash == "n2"
+
+
+def test_same_hash_in_ledger_comes_before_cancelled_match():
+    assert reg.classify_land([cancel_row(1)], {"n1"}, {"gone": "도"})[0].action == "delete"
+
+
+# ---------------------------------------------------------------- raw
+def test_unlinked_raw_simulation():
+    assert reg.unlinked_after_apply(set(), {1, 2}, set()) == {1, 2}  # raw를 남기면 되살아난다
+    assert reg.unlinked_after_apply(set(), {1, 2}, {1, 2, 3}) == set()
+    assert reg.unlinked_after_apply({9}, {1}, {1}) == {9}  # 전부터 미연결이던 raw는 남는다
+
+
+def test_apply_stops_while_old_name_raw_stays_unlinked():
+    reg.check_unlinked_raw({"raw": {"unlinked_old_name_after_apply": 0}})
+    with pytest.raises(RuntimeError, match="미연결"):
+        reg.check_unlinked_raw({"raw": {"unlinked_old_name_after_apply": 1}})
+
+
+@pytest.mark.parametrize("name, hit", [
+    ("인천광역시 중구 운서동", True), ("인천광역시 서구", True), ("인천 동구 송림동", True),
+    ("인천광역시 제물포구 사동", False), ("인천광역시 서해구 가정동", False),
+    ("인천광역시 남동구 구월동", False), ("부산광역시 중구 중앙동1가", False),
+])
+def test_old_name_pattern(name, hit):
+    assert bool(re.search(reg.OLD_NAME_RAW, name)) is hit
+
+
+def test_archive_refuses_existing_table_and_skips_when_nothing_to_do(monkeypatch):
+    monkeypatch.setattr(reg, "table_exists", lambda *_a: True)
+    monkeypatch.setattr(reg, "execute", lambda *_a: pytest.fail("쓰기를 시도함"))
+    assert reg.archive_raw(None, 0) == 0  # 2회차
+    with pytest.raises(RuntimeError, match="이미 있음"):
+        reg.archive_raw(None, 5)
+
+
+def test_archive_copies_before_ledger_then_raw_delete(monkeypatch):
+    """apply_land 순서: raw 복사 → 원장 삭제 → raw 삭제 → 이동."""
+    names = [name for name, _sql in reg.land_statements()]
+    assert names.index("land.delete") < names.index("raw.delete") < names.index("land.move")
+    assert names.index("links.keep_old.delete_new") < names.index("links.keep_old.move_old")
+    steps = []
+    summary = {
+        "old_rows": 1, "delete_duplicate": 1, "delete_cancelled": 0, "delete_internal_overlap": 0,
+        "move": 0, "raw": {"delete": 1, "unlinked_old_name_after_apply": 0},
+        "links": dict.fromkeys(
+            ("keep_old", "delete", "delete_adopt", "relocate", "rekey", "orphan_code_only"), 0),
+    }
+    monkeypatch.setattr(reg, "build_land_plan", lambda _c: ([], [], summary))
+    monkeypatch.setattr(reg, "check_plan_against_baseline", lambda *_a: None)
+    monkeypatch.setattr(reg, "land_statements", lambda: [(n, n) for n in names])
+    monkeypatch.setattr(reg, "archive_raw", lambda _c, n: steps.append("raw.archive") or n)
+
+    def fake_execute(_conn, query, params=None):
+        if query in names:
+            steps.append(query)
+        return int(query in ("land.delete", "raw.delete"))
+
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(reg, "execute", fake_execute)
+    report, _plan = reg.apply_land(type("C", (), {"cursor": lambda _s: Cursor()})(), {})
+    assert steps == ["raw.archive", *names]
+    assert report["raw.archive"] == report["raw.delete"] == report["land.delete"] == 1
 
 
 def test_new_hash_uses_loader_function():
@@ -107,7 +220,7 @@ def test_new_hash_uses_loader_function():
 
 
 # ---------------------------------------------------------------- apply 가드
-def write_guard_files(tmp_path, *, bad_sha=False, mapping=None):
+def write_guard_files(tmp_path, *, bad_sha=False, mapping=None, rehearsal=False):
     lines = ["db|bytes|sha256|pg_restore_list_items|path"]
     for db in reg.DB_NAMES:
         dump = tmp_path / f"{db}.dump"
@@ -119,7 +232,7 @@ def write_guard_files(tmp_path, *, bad_sha=False, mapping=None):
     baseline = tmp_path / "baseline.json"
     baseline.write_text(
         json.dumps({
-            "kind": reg.BASELINE_KIND, "with_checksums": True,
+            "kind": reg.BASELINE_KIND, "with_checksums": True, "rehearsal": rehearsal,
             "mapping_sha256": mapping or reg.mapping_sha(),
             "databases": {db: {} for db in reg.DB_NAMES},
         }),
@@ -186,10 +299,31 @@ def test_remote_host_is_refused(monkeypatch):
         reg.connect("land_stats", read_only=True, timeout_ms=1000)
 
 
+def test_rehearsal_targets_only_suffixed_local_databases(monkeypatch):
+    opened = []
+    monkeypatch.setattr(reg.psycopg2, "connect", lambda **kw: opened.append(kw["dbname"]))
+    reg.connect("land_stats", read_only=False, timeout_ms=1, rehearsal=True)
+    assert opened == ["land_stats_reg002r"]
+    with pytest.raises(RuntimeError, match="unknown database"):
+        reg.connect("postgres", read_only=False, timeout_ms=1, rehearsal=True)
+    monkeypatch.setenv("CH2_REG002_DB_HOST", "13.0.0.1")
+    with pytest.raises(RuntimeError, match="non-local"):
+        reg.connect("land_stats", read_only=False, timeout_ms=1, rehearsal=True)
+    assert len(opened) == 1
+
+
+def test_rehearsal_baseline_cannot_drive_real_apply(tmp_path, no_connect):
+    manifest, baseline = write_guard_files(tmp_path, rehearsal=True)
+    with pytest.raises(RuntimeError, match="rehearsal"):
+        run_apply(manifest, baseline)
+    assert reg.ensure_apply_guards(manifest, baseline, rehearsal=True)
+
+
 # ---------------------------------------------------------------- baseline 대조
 def test_plan_must_match_baseline_unless_already_applied():
-    links = {"delete": 1, "relocate": 0, "rekey": 0, "delete_adopt": 0, "orphan_code_only": 0}
+    links = {"keep_old": 0, "delete": 1, "relocate": 0, "rekey": 0, "delete_adopt": 0, "orphan_code_only": 0}
     base = {"old_rows": 2, "delete_duplicate": 1, "move": 1, "delete_internal_overlap": 0,
+            "delete_cancelled": 0, "raw": {"delete": 1}, "priced_links": {"before": 1},
             "moved_by_new_code": {"2812510800": 1}, "orphan_links_adopted": 0, "links": links}
     reg.check_plan_against_baseline(base, base)
     with pytest.raises(RuntimeError, match="differs from baseline"):
@@ -222,7 +356,8 @@ def test_dry_run_and_baseline_only_open_read_only(monkeypatch):
         def close(self):
             pass
 
-    def fake_connect(dbname, *, read_only, timeout_ms):
+    def fake_connect(dbname, *, read_only, timeout_ms, rehearsal):
+        assert rehearsal is False
         opened.append((dbname, read_only))
         return Conn()
 
@@ -254,7 +389,10 @@ def test_live_connection_rejects_writes(ro_conn):
 
 
 PLAN_STAND_IN = {
-    "reg002_land_plan p": "(SELECT 1::bigint id, ''::text action, ''::text new_code, ''::text new_hash) p",
+    "reg002_land_plan p": (
+        "(SELECT 1::bigint id, ''::text action, ''::text new_code, "
+        "''::text new_hash, 1::bigint raw_id) p"
+    ),
     "reg002_link_plan p": (
         "(SELECT ''::char(64) old_hash, ''::text action, ''::char(64) new_hash, ''::text new_code) p"
     ),
@@ -271,6 +409,11 @@ def test_apply_statements_parse_against_real_schema(ro_conn):
     ]
     if db == "land_stats":
         statements += [s for _name, s in reg.land_statements()]
+        # 보관 표는 아직 없으므로 INSERT의 SELECT 부분만 본다.
+        columns = sorted(reg.table_columns(conn, reg.RAW_TABLE))
+        assert columns == ["id", "loaded_at", "raw_data", "source_month", "source_year"]
+        insert = reg.archive_insert_statement(columns).as_string(conn)
+        statements.append(reg.sql.SQL(insert[insert.index("SELECT"):]))
     if reg.table_exists(conn, "region_code_history"):
         statements.append(reg.history_statement())
     assert statements
