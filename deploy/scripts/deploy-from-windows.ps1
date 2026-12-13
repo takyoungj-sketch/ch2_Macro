@@ -21,6 +21,8 @@ param(
   [switch]$SkipVerify,
   [switch]$SkipPreflight,
   [switch]$AllowDrift,
+  [switch]$ReadOnlyProbe,
+  [string]$KeyPath = "",
   [string]$AllowCommit = ""
 )
 
@@ -28,13 +30,112 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 . (Join-Path $PSScriptRoot "deploy-origin-guard.ps1")
-Invoke-DeployOriginGuard -RepoRoot $RepoRoot -AllowCommit $AllowCommit
-$Key = Join-Path $RepoRoot "LightsailDefaultKey-ap-northeast-2.pem"
+if (-not $ReadOnlyProbe) {
+  Invoke-DeployOriginGuard -RepoRoot $RepoRoot -AllowCommit $AllowCommit
+}
+$Key = if ($KeyPath) { (Resolve-Path -LiteralPath $KeyPath).Path } else { Join-Path $RepoRoot "LightsailDefaultKey-ap-northeast-2.pem" }
 $VpsHost = "ubuntu@13.209.203.178"
 $SshTarget = "${VpsHost}:/opt/ch2_Macro"
 
 if (-not (Test-Path $Key)) {
   Write-Error "SSH key not found: $Key"
+}
+
+function Invoke-SshBashScript([string]$ScriptText) {
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+  $startInfo.FileName = "ssh.exe"
+  $startInfo.Arguments = "-i `"$Key`" -o BatchMode=yes $VpsHost `"tr -d '\r' | bash`""
+  $startInfo.UseShellExecute = $false
+  $startInfo.CreateNoWindow = $true
+  $startInfo.RedirectStandardInput = $true
+  $startInfo.RedirectStandardOutput = $true
+  $startInfo.RedirectStandardError = $true
+  $process = New-Object System.Diagnostics.Process
+  $process.StartInfo = $startInfo
+  if (-not $process.Start()) {
+    throw "ssh 프로세스를 시작하지 못했습니다."
+  }
+  $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+  $stderrTask = $process.StandardError.ReadToEndAsync()
+  $bytes = $utf8NoBom.GetBytes($ScriptText)
+  $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+  $process.StandardInput.Close()
+  $process.WaitForExit()
+  $stdout = $stdoutTask.Result
+  $stderr = $stderrTask.Result
+  $exitCode = $process.ExitCode
+  $process.Dispose()
+  [pscustomobject]@{
+    ExitCode = $exitCode
+    Stdout = $stdout
+    Stderr = $stderr
+    InputPrefix = (($bytes[0..([Math]::Min(2, $bytes.Length - 1))] | ForEach-Object { $_.ToString("X2") }) -join " ")
+  }
+}
+
+$RemoteSafetyPreamble = @'
+:
+set -euo pipefail
+case $- in
+  *e*) ;;
+  *) printf 'REMOTE_ERREXIT_OFF\n' >&2; exit 97 ;;
+esac
+'@
+
+function Invoke-SafeSshBashScript([string]$ScriptText) {
+  Invoke-SshBashScript ($RemoteSafetyPreamble + $ScriptText)
+}
+
+if ($ReadOnlyProbe) {
+  Write-Output ("PS_VERSION=" + $PSVersionTable.PSVersion)
+  Write-Output ("PS_EDITION=" + $PSVersionTable.PSEdition)
+  Write-Output ("OUTPUT_ENCODING=" + [Console]::OutputEncoding.WebName)
+  Write-Output ("INPUT_ENCODING=" + [Console]::InputEncoding.WebName)
+  $probeScript = @'
+:
+set -euo pipefail
+case $- in
+  *e*) ;;
+  *) printf 'REMOTE_ERREXIT_OFF\n' >&2; exit 97 ;;
+esac
+printf 'REMOTE_FLAGS=%s\n' "$-"
+printf 'REMOTE_READ_OK\n'
+'@
+  foreach ($probe in @(
+    [pscustomobject]@{ Name = "normal"; Script = $probeScript },
+    [pscustomobject]@{ Name = "bom"; Script = ([char]0xFEFF).ToString() + $probeScript }
+  )) {
+    $result = Invoke-SshBashScript $probe.Script
+    Write-Output ("PROBE=" + $probe.Name + " TEXT_BOM_COUNT=" + ([regex]::Matches($probe.Script, [char]0xFEFF).Count) + " INPUT_PREFIX=" + $result.InputPrefix + " EXIT=" + $result.ExitCode)
+    if ($result.Stdout) { Write-Output ("PROBE_STDOUT=" + ($result.Stdout.TrimEnd() -replace "`r?`n", "|")) }
+    if ($result.Stderr) { Write-Output ("PROBE_STDERR=" + ($result.Stderr.TrimEnd() -replace "`r?`n", "|")) }
+    if ($probe.Name -eq "normal" -and ($result.ExitCode -ne 0 -or $result.InputPrefix -notlike "3A *" -or $result.Stdout -notmatch "REMOTE_FLAGS=.*e")) {
+      throw "normal BOM probe failed"
+    }
+    if ($probe.Name -eq "bom" -and $result.ExitCode -notin @(0, 97)) {
+      throw "deliberate BOM probe returned an unexpected exit code"
+    }
+  }
+  $markerScript = @'
+:
+set -euo pipefail
+case $- in
+  *e*) ;;
+  *) printf 'REMOTE_ERREXIT_OFF\n' >&2; exit 97 ;;
+esac
+printf 'BACKUP_PATH=/tmp/ops-027-read-only-probe\n'
+printf 'BACKUP_FILES=0\n'
+'@
+  $markerResult = Invoke-SshBashScript $markerScript
+  $markerLines = @($markerResult.Stdout -split "`r?`n" | Where-Object { $_ -like "BACKUP_PATH=*" })
+  Write-Output ("MARKER_PROBE_INPUT_PREFIX=" + $markerResult.InputPrefix + " EXIT=" + $markerResult.ExitCode + " COUNT=" + $markerLines.Count)
+  if ($markerResult.Stdout) { Write-Output ("MARKER_STDOUT=" + ($markerResult.Stdout.TrimEnd() -replace "`r?`n", "|")) }
+  if ($markerResult.Stderr) { Write-Output ("MARKER_STDERR=" + ($markerResult.Stderr.TrimEnd() -replace "`r?`n", "|")) }
+  if ($markerResult.ExitCode -ne 0 -or $markerLines.Count -ne 1) {
+    exit 1
+  }
+  exit 0
 }
 
 function Invoke-Scp([string[]]$Paths, [string]$RemoteSubdir) {
@@ -209,10 +310,11 @@ function Invoke-Pay003AHashGuard {
   }
 
   Write-Host "==> PAY-003-A platform_backup SHA-256 guard (read-only)"
-  $remoteOutput = @($remoteLines -join "`n" | & ssh -i $Key $VpsHost "tr -d '\r' | bash")
-  if ($LASTEXITCODE -ne 0) {
+  $remoteResult = Invoke-SafeSshBashScript ($remoteLines -join "`n")
+  if ($remoteResult.ExitCode -ne 0) {
     throw "PAY-003-A 보호 확인 실패: 서버 해시 조회가 실패했습니다."
   }
+  $remoteOutput = @($remoteResult.Stdout -split "`r?`n" | Where-Object { $_ -and $_.Trim() })
 
   $remoteHashes = @{}
   foreach ($line in $remoteOutput) {
@@ -344,10 +446,11 @@ echo "ROLLBACK: restore files from $BACKUP to $ROOT, then restart the service; d
 '@
   $backupScript = $backupScript.Replace("__DEPLOYMENT_NAME__", $deploymentName)
   Write-Host "==> server predeploy backup (scope=$SelectedScope; before any overwrite)"
-  $backupOutput = @($backupScript | & ssh -i $Key $VpsHost "tr -d '\r' | bash")
-  if ($LASTEXITCODE -ne 0) {
+  $backupResult = Invoke-SafeSshBashScript $backupScript
+  if ($backupResult.ExitCode -ne 0) {
     throw "predeploy 보관 실패: 서버 파일을 덮어쓰지 않았습니다."
   }
+  $backupOutput = @($backupResult.Stdout -split "`r?`n" | Where-Object { $_ -ne "" })
   $backupOutput | ForEach-Object { Write-Host "$_" }
   $markers = @($backupOutput | Where-Object { "$_".StartsWith("BACKUP_PATH=") })
   if ($markers.Count -ne 1) {
@@ -371,8 +474,9 @@ function Invoke-DependencyPreflight([string[]]$Covered, [string[]]$Start) {
   $remoteScript = "cd /opt/ch2_Macro`n" + (($deps | ForEach-Object {
         "if [ -f '$_' ]; then echo `"`$(tr -d '\r' < '$_' | sha256sum | cut -d' ' -f1) $_`"; else echo `"MISSING $_`"; fi"
       }) -join "`n")
-  $remote = $remoteScript | & ssh -i $Key $VpsHost "tr -d '\r' | bash"
-  if ($LASTEXITCODE -ne 0) { throw "preflight: remote hash failed" }
+  $remoteResult = Invoke-SafeSshBashScript $remoteScript
+  if ($remoteResult.ExitCode -ne 0) { throw "preflight: remote hash failed" }
+  $remote = @($remoteResult.Stdout -split "`r?`n" | Where-Object { $_ -and $_.Trim() })
   $remoteMap = @{}
   foreach ($line in $remote) {
     $parts = "$line".Split(" ", 2)
@@ -636,8 +740,10 @@ raise SystemExit(f"FAIL: expected 401 {expected!r}, got {code} detail={detail!r}
 PY
 '@
     $verifyBash = $verifyBash.Replace("__BACKUP_PATH__", $backupPath)
-    $verifyBash | & ssh -i $Key $VpsHost "tr -d '\r' | bash"
-    if ($LASTEXITCODE -ne 0) { throw "VPS smoke verify failed" }
+    $verifyResult = Invoke-SafeSshBashScript $verifyBash
+    if ($verifyResult.Stdout) { $verifyResult.Stdout.TrimEnd() | Write-Host }
+    if ($verifyResult.Stderr) { $verifyResult.Stderr.TrimEnd() | Write-Warning }
+    if ($verifyResult.ExitCode -ne 0) { throw "VPS smoke verify failed" }
   }
 
   Write-Host ""
