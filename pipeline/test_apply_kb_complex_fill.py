@@ -177,7 +177,7 @@ def test_dry_run_stops_above_preview(files, monkeypatch, capsys):
 
 @pytest.mark.parametrize("argv", [
     [], ["--apply"], ["--apply", "--out-dir", "x"], ["--apply", "--expect-rows", "5"],
-    ["--apply", "--expect-rows", "0", "--out-dir", "x"], ["--apply", "--expect-rows", "7083", "--out-dir", "x"],
+    ["--apply", "--expect-rows", "0", "--out-dir", "x"], ["--apply", "--expect-rows", "7093", "--out-dir", "x"],
     ["--dry-run", "--expect-rows", "5"], ["--dry-run", "--apply"], ["--revert", "x.csv"],
 ])
 def test_incomplete_arguments_are_refused(no_db, argv):

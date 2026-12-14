@@ -39,8 +39,8 @@ FILES = [
 ]
 Q = Decimal("0.001")
 BUILDER_MAX = 200
-# 2026-12-12 미리보기에서 바뀔 행. 빈칸만 채우므로 이보다 늘 수 없다.
-PREVIEW_ROWS = 7082
+# 바뀔 행의 상한. 12-12 미리보기 7,082에, 12-14 집합 적재로 속성 행이 새로 생긴 완료 키 10을 더했다(T 승인).
+PREVIEW_ROWS = 7092
 
 DEFAULT_DB_URL = "postgresql://localhost:5432/collective_stats"
 ALLOWED_HOSTS = {"localhost", "127.0.0.1"}
@@ -369,7 +369,7 @@ def dry_run(url, *, timeout_ms):
     print_plan(done, by_key, skip)
     print(f"now flag_builder {flags[0]} flag_parking {flags[1]}")
     if len(by_key) > PREVIEW_ROWS:
-        print(f"STOP 바뀔 행 {len(by_key)}이 12-12 미리보기 {PREVIEW_ROWS}보다 많음")
+        print(f"STOP 바뀔 행 {len(by_key)}이 승인된 상한 {PREVIEW_ROWS}보다 많음")
         return 2
     return 0
 
