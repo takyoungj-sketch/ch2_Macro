@@ -45,6 +45,13 @@ import MatrixCellTransactionTable from "./MatrixCellTransactionTable";
 import MatrixCellTransactionAggregate from "./MatrixCellTransactionAggregate";
 import MatrixYearlyTrendChart from "./MatrixYearlyTrendChart";
 import LandRegressionResults from "./LandRegressionResults";
+import {
+  availableCategoryFlags,
+  CATEGORY_FLAG_LABEL,
+  DEFAULT_CATEGORY_CHOICE,
+  withCategoryFlags,
+  type CategoryChoice,
+} from "./LandRegressionCategory";
 import LandRegressionScatterSection from "./LandRegressionScatterSection";
 import LandPredictPanel from "./LandPredictPanel";
 import ZoneCaution from "./ZoneCaution";
@@ -224,6 +231,7 @@ export default function PaidMatrixYearlyModal({
     beopjungri_fe: false,
     assessed_land_price: false,
   });
+  const [categoryChoice, setCategoryChoice] = useState<CategoryChoice>(DEFAULT_CATEGORY_CHOICE);
   const [regModelType, setRegModelType] = useState<"log" | "linear">("log");
   const [categoricalMissing, setCategoricalMissing] = useState<"keep_unknown" | "drop">("keep_unknown");
   const [regExcludeOutlier, setRegExcludeOutlier] = useState(false);
@@ -291,14 +299,23 @@ export default function PaidMatrixYearlyModal({
     }
   }, [open, zoneType, landCategory]);
 
+  useEffect(() => {
+    // 앞 칸에서 끈 선택이 다음 칸·모드에 남지 않게 한다.
+    setCategoryChoice(DEFAULT_CATEGORY_CHOICE);
+  }, [open, zoneType, landCategory, matrixMode, rowAxis]);
+  const categoryFlags = useMemo(
+    () => availableCategoryFlags({ rowAxis, matrixMode, landCategory, zoneComposition }),
+    [rowAxis, matrixMode, landCategory, zoneComposition],
+  );
+
   const currentRegRequest = useMemo<LandRegressionRequest | null>(() => filterRequest ? ({
     ...filterRequest,
-    variables: regVars,
+    variables: withCategoryFlags(regVars, categoryFlags, categoryChoice),
     model_type: regModelType,
     categorical_missing: categoricalMissing,
     exclude_outliers_iqr: !filterRequest.exclude_outlier && regExcludeOutlier,
     min_n: 15,
-  }) : null, [filterRequest, regVars, regModelType, categoricalMissing, regExcludeOutlier]);
+  }) : null, [filterRequest, regVars, categoryFlags, categoryChoice, regModelType, categoricalMissing, regExcludeOutlier]);
   const analysisPeriod = filterRequest?.rolling_matrix_period_start && filterRequest.rolling_matrix_period_end
     ? `${filterRequest.rolling_matrix_period_start} ~ ${filterRequest.rolling_matrix_period_end}`
     : filterRequest?.years?.length
@@ -1358,6 +1375,19 @@ export default function PaidMatrixYearlyModal({
                       />
                       <span>{label}</span>
                       {key === "assessed_land_price" && <PrivateFeatureBadge feature="land_ledger_link" />}
+                    </label>
+                  ))}
+                  {categoryFlags.map((flag) => (
+                    <label key={flag} className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={categoryChoice[flag]}
+                        onChange={(e) =>
+                          setCategoryChoice((v) => ({ ...v, [flag]: e.target.checked }))
+                        }
+                        className="accent-blue-600"
+                      />
+                      <span>{CATEGORY_FLAG_LABEL[flag]}</span>
                     </label>
                   ))}
                 </div>

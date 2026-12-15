@@ -380,6 +380,9 @@ export interface LandRegressionVariables {
   year_trend: boolean;
   beopjungri_fe: boolean;
   assessed_land_price?: boolean;
+  /** 칸 안 용도지역·지목 구분. 켤 때만 싣는다. */
+  zone_type_fe?: boolean;
+  land_category_fe?: boolean;
 }
 
 export interface LandRegressionRequest extends MatrixYearlyRequest {
@@ -442,6 +445,8 @@ export interface LandRegressionResponse {
   categorical_missing?: "keep_unknown" | "drop";
   n_excluded_missing?: number;
   missing_treatment_label?: string;
+  /** 적합 표본의 범주별 건수(용도지역·지목 구분을 켰을 때만) */
+  category_counts?: Record<string, Record<string, number>>;
 }
 
 export interface LandModelCandidate {
@@ -482,6 +487,10 @@ export interface LandPredictOptions {
   beopjungri_names: string[];
   beopjungri_reference?: string | null;
   partial_ownership_enabled: boolean;
+  zone_types?: string[];
+  zone_type_reference?: string;
+  land_categories?: string[];
+  land_category_reference?: string;
 }
 
 export interface LandRegressionPredictRequest extends LandRegressionRequest {
@@ -493,6 +502,9 @@ export interface LandRegressionPredictRequest extends LandRegressionRequest {
   partial_ownership?: boolean;
   beopjungri_name?: string | null;
   assessed_land_price?: number | null;
+  /** 칸 조건 zone_type·land_category 와 별개인 예측 입력 */
+  predict_zone_type?: string;
+  predict_land_category?: string;
 }
 
 export interface LandRegressionPredictResponse {

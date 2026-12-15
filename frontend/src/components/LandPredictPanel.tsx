@@ -46,6 +46,12 @@ function defaultPredictInputs(opts?: LandPredictOptions | null): Record<string, 
   if (opts?.beopjungri_names?.length) {
     out.beopjungri_name = opts.beopjungri_reference ?? opts.beopjungri_names[0];
   }
+  if (opts?.zone_types?.length) {
+    out.predict_zone_type = opts.zone_type_reference ?? opts.zone_types[0];
+  }
+  if (opts?.land_categories?.length) {
+    out.predict_land_category = opts.land_category_reference ?? opts.land_categories[0];
+  }
   out.partial_ownership = "0";
   return out;
 }
@@ -85,6 +91,8 @@ export default function LandPredictPanel({
       road_condition: opts?.road_conditions ?? [],
       deal_type: opts?.deal_types ?? [],
       beopjungri_name: opts?.beopjungri_names ?? [],
+      predict_zone_type: opts?.zone_types ?? [],
+      predict_land_category: opts?.land_categories ?? [],
     }));
     setData(null);
     setResultSignature(null);
@@ -135,6 +143,12 @@ export default function LandPredictPanel({
       if (vars.beopjungri_fe && opts.beopjungri_names.length) {
         body.beopjungri_name =
           inputs.beopjungri_name || opts.beopjungri_reference || undefined;
+      }
+      if (opts.zone_types?.length) {
+        body.predict_zone_type = inputs.predict_zone_type || opts.zone_type_reference;
+      }
+      if (opts.land_categories?.length) {
+        body.predict_land_category = inputs.predict_land_category || opts.land_category_reference;
       }
       if (opts.partial_ownership_enabled) {
         body.partial_ownership = inputs.partial_ownership === "1";
@@ -262,6 +276,42 @@ export default function LandPredictPanel({
                 <option key={z} value={z}>
                   {z}
                   {z === opts.beopjungri_reference ? " (기준)" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        {(opts.zone_types?.length ?? 0) > 0 && (
+          <label className="space-y-1 shrink-0">
+            <span className="text-slate-500 block whitespace-nowrap">용도지역</span>
+            <select
+              className="w-[8rem] rounded border border-slate-300 px-2 py-1 text-xs"
+              value={inputs.predict_zone_type ?? ""}
+              onChange={(e) => setInputs((prev) => ({ ...prev, predict_zone_type: e.target.value }))}
+            >
+              {opts.zone_types?.map((z) => (
+                <option key={z} value={z}>
+                  {z}
+                  {z === opts.zone_type_reference ? " (기준)" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        {(opts.land_categories?.length ?? 0) > 0 && (
+          <label className="space-y-1 shrink-0">
+            <span className="text-slate-500 block whitespace-nowrap">지목</span>
+            <select
+              className="w-[8rem] rounded border border-slate-300 px-2 py-1 text-xs"
+              value={inputs.predict_land_category ?? ""}
+              onChange={(e) => setInputs((prev) => ({ ...prev, predict_land_category: e.target.value }))}
+            >
+              {opts.land_categories?.map((z) => (
+                <option key={z} value={z}>
+                  {z}
+                  {z === opts.land_category_reference ? " (기준)" : ""}
                 </option>
               ))}
             </select>

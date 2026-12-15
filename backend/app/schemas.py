@@ -789,7 +789,7 @@ class MatrixCellTransactionsResponse(BaseModel):
 # 토지 단가 회귀 분석 (매트릭스 칸 원거래 → 단가 헤도닉 OLS)
 # ---------------------------------------------------------------------------
 
-class LandRegressionVariables(BaseModel):
+class LandRegressionVariables(_OmitNoneFields):
     """사용자가 선택하는 회귀 투입 변수 플래그."""
     area_sqm: bool = True
     log_area: bool = True
@@ -799,6 +799,16 @@ class LandRegressionVariables(BaseModel):
     year_trend: bool = True
     beopjungri_fe: bool = False
     assessed_land_price: bool = False
+    # 칸 안 용도지역·지목 구분(LREG-001). 끄면 None 으로 두고 직렬화에서 키를 뺀다.
+    zone_type_fe: Optional[bool] = None
+    land_category_fe: Optional[bool] = None
+
+    omit_if_none: ClassVar[tuple[str, ...]] = ("zone_type_fe", "land_category_fe")
+
+    @field_validator("zone_type_fe", "land_category_fe")
+    @classmethod
+    def _false_to_none(cls, v):
+        return v or None
 
 
 class LandRegressionRequest(MatrixYearlyRequest):
@@ -828,7 +838,7 @@ class LandPredictContinuous(BaseModel):
     max: Optional[float] = None
 
 
-class LandPredictOptions(BaseModel):
+class LandPredictOptions(_OmitNoneFields):
     """회귀 실행 결과의 예측 입력 옵션 (복합 OLS와 동일 패턴)."""
     continuous: list[LandPredictContinuous] = Field(default_factory=list)
     road_conditions: list[str] = Field(default_factory=list)
@@ -838,6 +848,18 @@ class LandPredictOptions(BaseModel):
     beopjungri_names: list[str] = Field(default_factory=list)
     beopjungri_reference: Optional[str] = None
     partial_ownership_enabled: bool = False
+    # 더미가 실제로 들어간 모형에서만 채운다(기준 범주 포함).
+    zone_types: Optional[list[str]] = None
+    zone_type_reference: Optional[str] = None
+    land_categories: Optional[list[str]] = None
+    land_category_reference: Optional[str] = None
+
+    omit_if_none: ClassVar[tuple[str, ...]] = (
+        "zone_types",
+        "zone_type_reference",
+        "land_categories",
+        "land_category_reference",
+    )
 
 
 class CorrelationPoint(BaseModel):
@@ -866,7 +888,7 @@ class PartialRegressionSeries(BaseModel):
     y_axis_label: Optional[str] = None
 
 
-class LandRegressionResponse(BaseModel):
+class LandRegressionResponse(_OmitNoneFields):
     analysis: RegressionAnalysisContext | None = None
     n: int
     model_type: Literal["log", "linear"]
@@ -884,6 +906,10 @@ class LandRegressionResponse(BaseModel):
     categorical_missing: Literal["keep_unknown", "drop"] = "keep_unknown"
     n_excluded_missing: int = 0
     missing_treatment_label: str = ""
+    # 적합 표본의 범주별 건수. {"용도지역": {"농림": 601, ...}, "지목": {...}} — 켠 변수만.
+    category_counts: Optional[dict[str, dict[str, int]]] = None
+
+    omit_if_none: ClassVar[tuple[str, ...]] = ("category_counts",)
 
 
 class LandModelCandidate(BaseModel):
@@ -918,6 +944,15 @@ class LandRegressionPredictRequest(LandRegressionRequest):
     partial_ownership: bool = False
     beopjungri_name: Optional[str] = None
     assessed_land_price: Optional[float] = None
+    # 칸 조건 zone_type·land_category 와 별개인 예측 입력. 생략하면 기준 범주.
+    predict_zone_type: Optional[str] = None
+    predict_land_category: Optional[str] = None
+
+    omit_if_none: ClassVar[tuple[str, ...]] = (
+        "row_axis",
+        "predict_zone_type",
+        "predict_land_category",
+    )
 
 
 class LandRegressionPredictResponse(BaseModel):
