@@ -41,6 +41,7 @@ PHRASE = re.compile(r"TEST REFUND-(HOLD|APPLY) sub=[0-9]+ n=[01] fp=[0-9a-f]{12}
 KEYS = {
     "ok", "command", "committed", "reason", "order", "sub", "ledger", "toss_status", "access", "review_needed",
     "subscription", "will_change", "changed", "confirm", "needs", "key_left", "targets",
+    "billing", "charge_warning",
 }
 
 
@@ -273,8 +274,8 @@ def test_a_second_hold_survives_the_same_total(cli, db, toss, held_first, late_w
     assert _reasons(_ledger_row(db, order))[-2:] == ["refund_applied", "refund_pending"]
     assert _reasons(_ledger_row(db, order)).count("refund_pending") == 1 + held_first
     if late_webhook:
-        assert _webhook(db, order) == (200, "cancel_signal")
-        assert _reasons(_ledger_row(db, order))[-1] == "cancel_signal"
+        assert _webhook(db, order) == (200, "already_recorded")
+        assert _reasons(_ledger_row(db, order))[-1] == "refund_pending"
     _stays_on_hold(cli, db, sub_id, order)
     toss.refund(2000, 3000)  # 이번 환불이 끝나면 풀린다
     assert _apply(cli, "refund-apply", order)["review_needed"] is False
@@ -360,6 +361,7 @@ def test_revoke_ends_only_this_subscription(cli, db, platform, toss):  # noqa: F
         "ledger": {"from": "approved", "to": "canceled", "cancel_total_krw": 10000}, "toss_status": "canceled",
         "access": "revoke", "review_needed": False, "changed": 1, "key_left": False,
         "subscription": {"status": "expired", "cancel_at_period_end": True},
+        "billing": {"next_billing_at": admin._iso(END), "has_key": False, "other_locks": False},
     }
     assert toss.delete.calls == [f"{KEY}-1"] and held == [(True, "expired", "canceled")]  # 커밋 뒤, 잠금 안, 한 번
     after = _everything(db)
@@ -556,7 +558,7 @@ def test_webhook_before_the_refund_is_applied(cli, db, toss, flag):  # noqa: F81
     toss.refund(10000)
     assert _webhook(db, order) == (200, "cancel_signal")
     body = _apply(cli, "refund-apply", order, flag)
-    assert body["review_needed"] is False and body["subscription"]["cancel_at_period_end"] is True
+    assert body["review_needed"] is False and body["subscription"]["cancel_at_period_end"] is (flag == "--revoke")
     assert _ledger_row(db, order)["review_needed"] is False
 
 
@@ -566,14 +568,14 @@ def test_a_late_webhook_mark_is_left_on(cli, db, toss, amounts):  # noqa: F811
     toss.refund(*amounts)
     _apply(cli, "refund-apply", order, *(("--keep-access",) if amounts == (10000,) else ()))
     for _time in (1, 2):
-        assert _webhook(db, order) == (200, "cancel_signal")  # 지금 웹훅의 동작 그대로
+        assert _webhook(db, order) == (200, "already_recorded")
         before = _everything(db)
-        assert before["payment_ledger"][0]["review_needed"] is True
-        assert before["subscriptions"][0]["cancel_at_period_end"] is True
+        assert before["payment_ledger"][0]["review_needed"] is False
+        assert before["subscriptions"][0]["cancel_at_period_end"] is False
         for flag in ("--revoke", "--keep-access"):
             _refused(cli, db, "access_choice_not_applicable", "refund-apply", "--order", order, flag)
         body = _apply(cli, "refund-apply", order)
-        assert (body["reason"], body["changed"], body["review_needed"]) == ("already_applied", 0, True)
+        assert (body["reason"], body["changed"], body["review_needed"]) == ("already_applied", 0, False)
         assert _everything(db) == before
 
 

@@ -222,7 +222,7 @@ def test_cancel_lookup_flags_review_and_reserves_cancel_once(db, hook, monkeypat
     subs, ents, (row,) = _snapshot(db)
     assert ents == ents_before
     assert subs[0]["status"] == subs_before[0]["status"] == "active"
-    assert subs[0]["cancel_at_period_end"] is True
+    assert subs[0]["cancel_at_period_end"] is subs_before[0]["cancel_at_period_end"] is False
     assert subs[0]["current_period_end"] == subs_before[0]["current_period_end"]
     assert (row["status"], row["review_needed"]) == ("approved", True)
     assert row["period_end"] == ledger_before["period_end"]
@@ -761,7 +761,8 @@ def test_webhook_db_error_is_503_without_key_in_logs(db, platform, hook, monkeyp
     _, sub_id, order_id = _keyed_member(db)
     monkeypatch.setattr(toss_webhook, "get_payment_by_order", _canceled_lookup)
     before = _snapshot(db)
-    db.execute(text("ALTER TABLE subscriptions ADD CONSTRAINT fix1_reject CHECK (NOT cancel_at_period_end)"))
+    table, column = ("payment_ledger", "review_needed") if event == "payment" else ("subscriptions", "cancel_at_period_end")
+    db.execute(text(f"ALTER TABLE {table} ADD CONSTRAINT fix1_reject CHECK (NOT {column})"))
     db.commit()
     try:
         with caplog.at_level(logging.DEBUG):
@@ -776,7 +777,7 @@ def test_webhook_db_error_is_503_without_key_in_logs(db, platform, hook, monkeyp
         ws._release_billing_lock(lock, sub_id)
     finally:
         db.rollback()
-        db.execute(text("ALTER TABLE subscriptions DROP CONSTRAINT fix1_reject"))
+        db.execute(text(f"ALTER TABLE {table} DROP CONSTRAINT fix1_reject"))
         db.commit()
     assert _snapshot(db) == before
 
