@@ -7,6 +7,7 @@ import {
   countSignificantCoefficients,
   fmtDecimal,
 } from "../utils/landRegressionFormat";
+import { CATEGORY_FLAG_LABEL, formatCategoryComposition, type CategoryFlag } from "./LandRegressionCategory";
 import LandRegressionEquation from "./LandRegressionEquation";
 import LandRegressionEffectsTable from "./LandRegressionEffectsTable";
 import ZoneCaution from "./ZoneCaution";
@@ -14,6 +15,15 @@ import ZoneCaution from "./ZoneCaution";
 export default function LandRegressionResults({ data }: { data: LandRegressionResponse }) {
   const sigCount = data.significant_count ?? countSignificantCoefficients(data.coefficients);
   const modelLabel = data.model_type === "log" ? "log(단가)" : "단가(선형)";
+  const composition = formatCategoryComposition(data);
+  // 공용 요약에는 새 변수의 이름표가 없어 화면 이름으로 바꿔 넘긴다.
+  const summaryAnalysis = data.analysis && {
+    ...data.analysis,
+    variables: data.analysis.variables.map((v) => ({
+      ...v,
+      name: CATEGORY_FLAG_LABEL[v.name as CategoryFlag] ?? v.name,
+    })),
+  };
   const shareGroups = (data.analysis?.sample_groups ?? []).filter((group) => group.structural_excluded_n != null);
   const shareExcluded = shareGroups.reduce((sum, group) => sum + (group.structural_excluded_n ?? 0), 0);
   const shareLinked = shareGroups.reduce((sum, group) => sum + (group.linked_n ?? 0), 0);
@@ -51,13 +61,14 @@ export default function LandRegressionResults({ data }: { data: LandRegressionRe
           지분 제외 {shareExcluded.toLocaleString("ko-KR")}건 · 공시지가 연결 {shareLinked.toLocaleString("ko-KR")}건 / 미연결 {shareUnlinked.toLocaleString("ko-KR")}건
         </p>
       )}
+      {composition && <p className="text-[11px] text-slate-600">{composition}</p>}
       {data.missing_treatment_label && (
         <p className="text-[11px] text-slate-500">{data.missing_treatment_label}</p>
       )}
       </section>
 
       <DetailAnalysis>
-      <AnalysisSummary analysis={data.analysis} />
+      <AnalysisSummary analysis={summaryAnalysis} />
 
       {data.coefficients.length > 0 && (
         <div className="space-y-1">

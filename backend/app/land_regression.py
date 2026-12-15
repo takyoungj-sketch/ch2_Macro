@@ -15,6 +15,7 @@ import pandas as pd
 import statsmodels.api as sm
 
 from app.regression_missing import (
+    UNKNOWN,
     categorical_dummies,
     drop_unknown_rows,
     normalize_categories,
@@ -40,6 +41,50 @@ _COEF_LABELS: dict[str, str] = {
     "year_trend": "연도 추세",
     "log_assessed_land_price": "log(개별공시지가)",
 }
+
+
+MIN_CATEGORY_N = 5  # 칸 안 용도지역·지목 더미를 만드는 최소 건수
+
+
+@dataclass(frozen=True)
+class _CategoryBlock:
+    """칸 안 범주 구분 하나(용도지역·지목)."""
+
+    flag: str  # LandRegressionVariables 필드
+    column: str  # 거래 행 열
+    prefix: str  # 설계행렬 열 접두
+    label: str  # 화면·기준 범주 이름
+    predict_field: str  # 예측 요청 필드
+
+
+_CATEGORY_BLOCKS = (
+    _CategoryBlock("zone_type_fe", "zone_type", "zone", "용도지역", "predict_zone_type"),
+    _CategoryBlock("land_category_fe", "land_category", "jimok", "지목", "predict_land_category"),
+)
+
+
+def _active_category_blocks(df: pd.DataFrame, variables: Any) -> list[_CategoryBlock]:
+    """켜져 있고 행에 열도 있는 구분. 열이 없으면 오류 없이 더미 0개다."""
+    return [b for b in _CATEGORY_BLOCKS if getattr(variables, b.flag) and b.column in df.columns]
+
+
+def _category_values(series: pd.Series) -> pd.Series:
+    """조회가 빈 용도지역을 채운 '미지정'도 미상으로 본다."""
+    return normalize_categories(series).replace("미지정", UNKNOWN)
+
+
+def _category_dummies(
+    df: pd.DataFrame, block: _CategoryBlock
+) -> tuple[pd.DataFrame, str | None, dict[str, int]]:
+    """(더미, 기준 범주, 5건 미만이라 뺀 범주의 건수)."""
+    values = _category_values(df[block.column])
+    dummies, _, ref = categorical_dummies(values, block.prefix)
+    small = {
+        str(c)[len(block.prefix) + 1 :]: int(dummies[c].sum())
+        for c in dummies.columns
+        if dummies[c].sum() < MIN_CATEGORY_N
+    }
+    return dummies.drop(columns=[f"{block.prefix}_{name}" for name in small]), ref, small
 
 
 def _duan_smearing(residuals: Any) -> float:
@@ -74,6 +119,8 @@ class _DesignBundle:
     use_partial: bool = False
     use_beop: bool = False
     use_assessed: bool = False
+    # 더미가 들어간 구분만. 접두 → [기준, 더미 범주…]
+    category_levels: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _prepare_df(rows: list[dict], req: "LandRegressionRequest") -> tuple[pd.DataFrame, list[str]]:
@@ -149,6 +196,9 @@ def _apply_categorical_missing(
         cat_cols.append("deal_type")
     if req.variables.beopjungri_fe:
         cat_cols.append("beopjungri_name")
+    for block in _active_category_blocks(df, req.variables):
+        df = df.assign(**{block.column: _category_values(df[block.column])})
+        cat_cols.append(block.column)
     return drop_unknown_rows(df, cat_cols)
 
 
@@ -230,6 +280,21 @@ def _build_design(df: pd.DataFrame, req: "LandRegressionRequest", base_warnings:
             use_partial = True
         else:
             warnings.append("지분 여부 단일값 — 더미 제외")
+
+    category_levels: dict[str, list[str]] = {}
+    for block in _active_category_blocks(df, v):
+        dummies, ref, small = _category_dummies(df, block)
+        if small:
+            detail = " · ".join(f"{name} {count}건" for name, count in small.items())
+            warnings.append(
+                f"{block.label} {MIN_CATEGORY_N}건 미만 범주는 따로 구분하지 않고 기준({ref})에 포함: {detail}"
+            )
+        if ref and not dummies.empty:
+            reference_categories[block.label] = ref
+            X_parts.append(dummies)
+            category_levels[block.prefix] = [ref] + [
+                str(c)[len(block.prefix) + 1 :] for c in dummies.columns
+            ]
 
     beop_cats: list[str] = []
     use_beop = False
@@ -326,6 +391,7 @@ def _build_design(df: pd.DataFrame, req: "LandRegressionRequest", base_warnings:
         use_partial=use_partial,
         use_beop=use_beop,
         use_assessed=use_assessed,
+        category_levels=category_levels,
     )
 
 
@@ -361,6 +427,10 @@ def _to_predict_options(bundle: _DesignBundle) -> "Any":
         beopjungri_names=bundle.beop_cats if bundle.use_beop else [],
         beopjungri_reference=bundle.reference_categories.get("법정동"),
         partial_ownership_enabled=bundle.use_partial,
+        zone_types=bundle.category_levels.get("zone"),
+        zone_type_reference=bundle.reference_categories.get("용도지역"),
+        land_categories=bundle.category_levels.get("jimok"),
+        land_category_reference=bundle.reference_categories.get("지목"),
     )
 
 
@@ -468,6 +538,33 @@ def _land_partial_plots(bundle: _DesignBundle) -> list:
     return out
 
 
+def _category_counts(df: pd.DataFrame, variables: Any) -> dict[str, dict[str, int]] | None:
+    """적합 표본의 범주별 건수(많은 순). 켠 구분이 없으면 None."""
+    out = {
+        block.label: {
+            str(name): int(count)
+            for name, count in sorted(
+                _category_values(df[block.column]).value_counts().items(),
+                key=lambda item: (-item[1], str(item[0])),
+            )
+        }
+        for block in _active_category_blocks(df, variables)
+    }
+    return out or None
+
+
+def _mark_category_states(analysis: Any, columns: Any) -> Any:
+    """공용 문맥은 새 변수의 열 이름을 모르므로 실제 더미에 맞춰 상태를 바로잡는다."""
+    prefixes = {block.flag: f"{block.prefix}_" for block in _CATEGORY_BLOCKS}
+    for state in analysis.variables:
+        prefix = prefixes.get(state.name)
+        if prefix is None:
+            continue
+        state.columns = [str(c) for c in columns if str(c).startswith(prefix)]
+        state.state = "included" if state.columns else "not_in_model"
+    return analysis
+
+
 def run_land_regression(
     rows: list[dict],
     req: "LandRegressionRequest",
@@ -537,7 +634,7 @@ def run_land_regression(
     if r_squared is None or adj_r_squared is None:
         raise HTTPException(status_code=422, detail="선택한 변수가 모두 같은 값이라 회귀 통계를 산출하지 못했습니다.")
     return LandRegressionResponse(
-        analysis=build_analysis_context(request=req, rows=df.loc[model.model.data.row_labels],
+        analysis=_mark_category_states(build_analysis_context(request=req, rows=df.loc[model.model.data.row_labels],
             sample_groups=group_details,
             reference_categories=bundle.reference_categories,
             sample_steps=[dict(label="조회 조건에 맞는 입력 거래", n=len(rows), excluded=0),
@@ -547,6 +644,7 @@ def run_land_regression(
                 dict(label="범주 결측·설계행렬 확인 후 적합", n=int(model.nobs), excluded=n_assessed-int(model.nobs))],
             coefficients=coefs, observation_unit="transaction", target="unit_price", target_unit="만원/㎡",
             response_scale=bundle.model_type, fit_n=int(model.nobs), exog=model.model.exog, source_n=len(rows)),
+            bundle.X_const.columns),
         n=int(model.nobs),
         model_type=bundle.model_type,  # type: ignore[arg-type]
         r_squared=r_squared,
@@ -563,6 +661,7 @@ def run_land_regression(
         categorical_missing=req.categorical_missing,
         n_excluded_missing=n_excluded,
         missing_treatment_label=treatment_label(req.categorical_missing, n_excluded),
+        category_counts=_category_counts(df.loc[model.model.data.row_labels], req.variables),
     )
 
 
@@ -607,6 +706,16 @@ def suggest_land_regression(
         if column and column in base.columns:
             source_columns.append(column)
     sample = base.dropna(subset=list(dict.fromkeys(source_columns))).copy()
+    fixed_blocks = _active_category_blocks(sample, req.variables)
+    if fixed_blocks:
+        # 다른 범주처럼 값이 있는 거래만 비교한다.
+        sample, _ = drop_unknown_rows(
+            sample.assign(**{b.column: _category_values(sample[b.column]) for b in fixed_blocks}),
+            [b.column for b in fixed_blocks],
+        )
+        fixed_labels = [b.label for b in fixed_blocks if not _category_dummies(sample, b)[0].empty]
+        if fixed_labels:
+            warnings.append(f"{'·'.join(fixed_labels)} 구분은 모든 후보에 똑같이 넣고 비교했습니다.")
     selection_n = len(sample)
     min_n = max(MIN_N, int(req.min_n))
     if selection_n < min_n:
@@ -744,6 +853,16 @@ def _input_to_x_row(bundle: _DesignBundle, req: "LandRegressionPredictRequest") 
                 raise HTTPException(status_code=400, detail=f"알 수 없는 법정동: {beop}")
             row[key] = 1.0
 
+    for block in _CATEGORY_BLOCKS:
+        levels = bundle.category_levels.get(block.prefix)
+        if not levels:
+            continue
+        value = (getattr(req, block.predict_field) or levels[0]).strip()
+        if value not in levels:
+            raise HTTPException(status_code=400, detail=f"알 수 없는 {block.label}: {value}")
+        if value != levels[0]:
+            row[f"{block.prefix}_{value}"] = 1.0
+
     return pd.DataFrame([row], columns=cols)
 
 
@@ -847,6 +966,9 @@ def _make_label(name: str) -> str:
         return f"유형:{name[5:].replace('_', ' ')}"
     if name.startswith("beop_"):
         return f"지역:{name[5:].replace('_', ' ')}"
+    for block in _CATEGORY_BLOCKS:
+        if name.startswith(f"{block.prefix}_"):
+            return f"{block.label}:{name[len(block.prefix) + 1:]}"
     if name == "partial_own":
         return "지분거래"
     return name
