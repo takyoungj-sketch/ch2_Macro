@@ -41,6 +41,7 @@ import AnalysisHelpPanel from "./AnalysisHelpPanel";
 import RegionalProfileLink from "./RegionalProfileLink";
 import { PublishAiContext } from "@ch2/ai-assistant/ActiveAiView";
 import { buildLandMatrixContext, landRegionFullLabel } from "../api/aiContext";
+import { ai2LandBasicScope } from "@ch2/ai2-screen/landEvidence";
 
 export default function FreeStatsPanel() {
   const narrow = useNarrowScreen();
@@ -197,6 +198,42 @@ export default function FreeStatsPanel() {
 
   const aiRegion = useMemo(() => landRegionFullLabel(tierSelection, regions), [tierSelection, regions]);
 
+  /** 운영 AI와 AI2가 같이 쓰는 화면 근거 */
+  const buildAiContext = useCallback((data: FreeStatsV2Response) => buildLandMatrixContext({
+    resultKind: "basic",
+    scope: {
+      regionLabel: aiRegion.label || data.beopjungri_name,
+      regionLevel: aiRegion.level,
+      regionCodes: resolvedCodes,
+      period: {
+        kind: "rolling",
+        period_start: data.period_start,
+        period_end: data.period_end,
+        window_years: data.window_years ?? freeStatsWindowYears,
+      },
+      filters: { exclude_outlier: false, exclude_partial: false },
+      asOfMonth: data.as_of_month,
+      statsReferenceDate: data.stats_reference_date,
+    },
+    matrixMode: data.matrix_mode ?? matrixMode,
+    matrix: data.matrix ?? [],
+    byZone: data.by_zone,
+    byLandCategory: data.by_land_category,
+    byYear: yearlyRowsFreeReference,
+    total: data.total,
+  }), [aiRegion, resolvedCodes, freeStatsWindowYears, matrixMode, yearlyRowsFreeReference]);
+
+  const setAi2LandEvidence = useAppStore((s) => s.setAi2LandEvidence);
+  const statsShown = enabled && !isLoading && !isError;
+  useEffect(() => {
+    if (!statsShown || !data) return;
+    setAi2LandEvidence({
+      context: buildAiContext(data),
+      queryScope: ai2LandBasicScope(data, useUpper ? upperSingle : null, resolvedCodes),
+    });
+    return () => setAi2LandEvidence(null);
+  }, [statsShown, data, buildAiContext, useUpper, upperSingle, resolvedCodes, setAi2LandEvidence]);
+
   const closeTrend = () => {
     setTrendModal(null);
     setTrendRequest(null);
@@ -348,29 +385,7 @@ export default function FreeStatsPanel() {
   return (
     <div className={narrow ? "bg-white rounded-xl shadow-sm p-2 space-y-2" : "bg-white rounded-xl shadow-sm p-5 space-y-5"}>
         <PublishAiContext
-          context={buildLandMatrixContext({
-            resultKind: "basic",
-            scope: {
-              regionLabel: aiRegion.label || data.beopjungri_name,
-              regionLevel: aiRegion.level,
-              regionCodes: resolvedCodes,
-              period: {
-                kind: "rolling",
-                period_start: data.period_start,
-                period_end: data.period_end,
-                window_years: data.window_years ?? freeStatsWindowYears,
-              },
-              filters: { exclude_outlier: false, exclude_partial: false },
-              asOfMonth: data.as_of_month,
-              statsReferenceDate: data.stats_reference_date,
-            },
-            matrixMode: data.matrix_mode ?? matrixMode,
-            matrix: data.matrix ?? [],
-            byZone: data.by_zone,
-            byLandCategory: data.by_land_category,
-            byYear: yearlyRowsFreeReference,
-            total: data.total,
-          })}
+          context={buildAiContext(data)}
         />
         {useUpper &&
           upperSingle?.level === "eupmyeondong" &&

@@ -7,6 +7,13 @@ import { useUiColorScheme } from "@ch2/macro-shell/useUiColorScheme";
 import { useUiFontScale } from "@ch2/macro-shell/useUiFontScale";
 import AiAssistantPanel from "@ch2/ai-assistant/AiAssistantPanel";
 import { Ai2HeaderSlot } from "@ch2/ai2-entry/Ai2Entry";
+import Ai2ScreenButton from "@ch2/ai2-screen/Ai2ScreenButton";
+import {
+  AI2_LAND_EMPTY,
+  AI2_LAND_INTRO,
+  AI2_LAND_PLACEHOLDER,
+  ai2LandEvidenceStatus,
+} from "@ch2/ai2-screen/landEvidence";
 import { ActiveAiViewProvider, emptyAiContext } from "@ch2/ai-assistant/ActiveAiView";
 import { CH2_AI_ACTION_EVENT, type AiScreenAction } from "@ch2/ai-assistant/aiActions";
 import { fetchRegions } from "./api/client";
@@ -56,6 +63,7 @@ export default function App() {
     staleTime: 6 * 60 * 60 * 1000,
   });
   const screenRegion = useMemo(() => landScreenRegion(tierSelection, regions), [tierSelection, regions]);
+  const ai2LandEvidence = useAppStore((s) => s.ai2LandEvidence);
   const [mapPanelMode, setMapPanelMode] = useState<MapPanelMode>("normal");
   const { contentZoom, fontPct, fontStepMin, fontStepMax, bumpUiFontScale } = useUiFontScale();
   const { isDark, toggleUiColorScheme } = useUiColorScheme();
@@ -109,6 +117,15 @@ export default function App() {
   const aiSlot = entitled && !narrow ? (
     <Ai2HeaderSlot domain="land" screenRegion={screenRegion}>
       <AiAssistantPanel />
+      <Ai2ScreenButton
+        context={ai2LandEvidence?.context ?? null}
+        queryScope={ai2LandEvidence?.queryScope ?? {}}
+        intro={AI2_LAND_INTRO}
+        placeholder={AI2_LAND_PLACEHOLDER}
+        evidenceStatus={ai2LandEvidenceStatus}
+        showRowTable={false}
+        emptyNotice={AI2_LAND_EMPTY}
+      />
     </Ai2HeaderSlot>
   ) : null;
 
