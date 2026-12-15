@@ -110,6 +110,8 @@ class ScreenData:
     sensitive_values: tuple[str, ...]
     evidence_context: dict[str, Any]
     transaction_view: str | None
+    # 서버가 만든 지역 이름. 있으면 JSONL의 지역 값으로 쓴다.
+    region_label: str = field(default="", kw_only=True)
 
 
 @dataclass(frozen=True)

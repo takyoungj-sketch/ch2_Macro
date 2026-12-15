@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import logging
+import os.path
 import time
+from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from typing import Annotated, Any, Iterator, Literal, Optional, Union
 
@@ -38,6 +40,8 @@ MAX_BULK_CODES = 200
 # 전국 법정동·리(2026-12 로컬 활성 18,865곳)를 모두 골라도 들어가는 값.
 MAX_FILTER_CODES = 25_000
 _MAX_FILTER_VALUES = 200
+_MAX_REGION_NAMES = 10
+REGION_UNKNOWN = "이름 확인 안 됨"
 _CODE_LENGTH = {"sido": 2, "sigungu": 5, "city": 5, "eupmyeondong": 8}
 
 BasicResponse = Union[FreeStatsV2Response, UpperStatsV2Response]
@@ -121,6 +125,15 @@ def _is_text(value: object) -> bool:
 
 
 @dataclass(frozen=True)
+class RegionName:
+    """조회 코드로 만든 지역 이름. 브라우저가 보낸 이름표는 쓰지 않는다."""
+
+    label: str = REGION_UNKNOWN
+    # 이름표에 적힌 "N곳"의 숫자.
+    counts: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
 class LandResult:
     """서버가 다시 계산한 화면 응답."""
 
@@ -128,6 +141,7 @@ class LandResult:
     response: Union[BasicResponse, PaidAnalysisResponse]
     region_count: int
     cache_hit: bool = False
+    region: RegionName = RegionName()
 
 
 class _DeadlineExceeded(Exception):
@@ -159,6 +173,7 @@ def recalculate(db: Session, query: Query, *, gate: str) -> LandResult:
     try:
         with _deadline_session(db, deadline) as session:
             result = _basic(session, query) if isinstance(query, BasicQuery) else _filtered(session, query, gate)
+            result = replace(result, region=_region_name(session, query))
         if time.monotonic() >= deadline:
             raise _DeadlineExceeded
         return result
@@ -219,6 +234,77 @@ def _filtered(db: Session, query: FilteredQuery, gate: str) -> LandResult:
         update={"as_of_month": as_of, "stats_reference_date": stats_ui_reference_date(as_of) if as_of else None}
     )
     return LandResult(query, response, len(codes), cache_hit)
+
+
+def _region_rows(db: Session, sido_codes: list[str]) -> list[Any]:
+    sql = (
+        "SELECT beopjungri_code AS code, sido_name, sigungu_name, eupmyeondong_name, beopjungri_name, "
+        "COALESCE(is_active, TRUE) AS active FROM region_codes WHERE sido_code = ANY(:sido_codes) "
+        "ORDER BY beopjungri_code"
+    )
+    return list(db.execute(text(sql), {"sido_codes": sido_codes}).fetchall())
+
+
+def _name_path(*names: str | None) -> tuple[str, ...]:
+    """시도부터 리까지의 이름. 빈 이름과 바로 위와 같은 이름(리가 없는 법정동)은 뺀다."""
+    path: list[str] = []
+    for name in names:
+        name = (name or "").strip()
+        if name and name not in path[-1:]:
+            path.append(name)
+    return tuple(path)
+
+
+def _region_name(db: Session, query: Query) -> RegionName:
+    level = query.level if isinstance(query, BasicQuery) else None
+    codes = list(dict.fromkeys(query.region_codes if isinstance(query, BasicQuery) else query.request.region_codes))
+    rows = _region_rows(db, sorted({code[:2] for code in codes}))
+    if level is not None:
+        return _upper_region_name(rows, level, codes[0])
+    by_code = {row.code: row for row in rows}
+
+    def path_of(row: Any) -> tuple[str, ...]:
+        return _name_path(row.sido_name, row.sigungu_name, row.eupmyeondong_name, row.beopjungri_name)
+
+    paths = [path_of(by_code[code]) for code in codes if code in by_code]
+    if not any(paths):
+        return RegionName()
+    common = tuple(os.path.commonprefix(paths))
+    depth = len(common) + 1
+    # 이름 아래 활성 지역을 다 골랐는지 본다. 일부만 골랐으면 전체로 읽히지 않게 적는다.
+    chosen = set(codes)
+    left_out = Counter(
+        path[:size] for row in rows if row.active and row.code not in chosen
+        for path in (path_of(row),) for size in (depth - 1, depth)
+    )
+    heads = list(dict.fromkeys(path[:depth] for path in paths if len(path) >= depth))
+    if common and not left_out[common]:
+        heads = []
+    names = [head[-1] + (" 일부" if left_out[head] else "") for head in heads]
+    label = " ".join([*common, ", ".join(names[:_MAX_REGION_NAMES])]).strip()
+    counts = []
+    if (hidden := len(names) - _MAX_REGION_NAMES) > 0:
+        label += f" 외 {hidden}곳"
+        counts.append(hidden)
+    if missing := len(codes) - len(paths):
+        label += f", {REGION_UNKNOWN} {missing}곳"
+        counts.append(missing)
+    return RegionName(label, tuple(counts))
+
+
+def _upper_region_name(rows: list[Any], level: str, code: str) -> RegionName:
+    """상위 지역 하나. 시 단위 코드(43110)는 그 시의 구들(43111~43114)을 묶은 값이다."""
+    prefix = code[:4] if level == "city" else code
+    rows = [row for row in rows if row.code.startswith(prefix)]
+    rows = [row for row in rows if row.active] or rows
+    paths = []
+    for row in rows:
+        sigungu = row.sigungu_name or ""
+        if level == "city":
+            sigungu = sigungu.split(" ")[0]
+        names = (row.sido_name, sigungu, row.eupmyeondong_name)
+        paths.append(_name_path(*names[:{"sido": 1, "sigungu": 2, "city": 2, "eupmyeondong": 3}[level]]))
+    return RegionName(" ".join(os.path.commonprefix(paths)) or REGION_UNKNOWN) if paths else RegionName()
 
 
 def _select_one(db: Session, sql: str, key: str) -> Any:
