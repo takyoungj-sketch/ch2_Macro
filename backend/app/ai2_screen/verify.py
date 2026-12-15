@@ -142,6 +142,8 @@ def verify_answer(
     values = evidence.numbers
     year_bounds = evidence.years
     primary = evidence.primary
+    # 날짜·행 번호와 함께 적힌 값은 거래 행과 맞춘다. 거래 행을 보내지 않는 화면은 화면 근거와 맞춘다.
+    has_transactions = evidence.has_transactions
     warning = primary.get("warning")
     warning_claims = claims_in(warning) if isinstance(warning, str) else []
     lookup = rows or {}
@@ -160,7 +162,7 @@ def verify_answer(
         normalized = _without_category_labels(normalized, labels)
     for group in answer_groups(normalized):
         linked = linked_rows(group, lookup)
-        anchored = any(claim.kind in ("date", "row") for claim in group)
+        anchored = has_transactions and any(claim.kind in ("date", "row") for claim in group)
         row_numbers.update(linked)
         for claim in group:
             if claim.kind in ("date", "row"):

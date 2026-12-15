@@ -122,6 +122,8 @@ class AnswerEvidence:
     category_labels: list[dict[str, list[str]] | None] = field(default_factory=list)
     # 회귀 화면의 결정계수·경고. 없으면 빈 값.
     primary: dict[str, Any] = field(default_factory=dict)
+    # 거래 행을 보내는 화면인지. 조회 결과가 0행인 것과는 다르다.
+    has_transactions: bool = True
 
 
 class ScreenLoadError(Exception):
