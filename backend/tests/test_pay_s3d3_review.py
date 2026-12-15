@@ -671,7 +671,8 @@ def test_no_warning_and_no_charge(cli, db, toss, charges, case, why_not):  # noq
         if why_not == "other_mark":
             _flag(db, second)
     for body in _both(cli, case, order):
-        assert "charge_warning" not in body
+        # 다른 잠금이 있어도 경고한다(PAY-S3D4 FIX1). 나머지는 경고하지 않는다
+        assert ("charge_warning" in body) is why_not.startswith("other")
         assert body["billing"]["has_key"] is (why_not != "no_key")
         assert body["billing"]["other_locks"] is why_not.startswith("other")
     assert ws.renew_due_subscriptions(db) == 0

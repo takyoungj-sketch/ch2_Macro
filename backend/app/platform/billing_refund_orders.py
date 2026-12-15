@@ -11,7 +11,7 @@ billing_refund.run이 부른다. 접속·확인 문구 머리말·예외 처리�
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, NamedTuple
 
 from sqlalchemy import text
@@ -39,6 +39,9 @@ _SETTLED = {
     "absent": "void", "declined": "declined",
     "approved": "approved", "partial_canceled": "approved", "canceled": "approved",
 }
+_FAILED_STATUSES = ("ABORTED", "EXPIRED")  # 실패로 닫을 때 원장에 적는 코드. 토스의 실패 코드는 적지 않는다
+# 거래 없음으로 닫으려면 지나야 하는 시간. 닫은 직후 같은 신청이 같은 주문번호를 다시 쓰면 구독이 멈춘다.
+_ABSENT_AFTER = timedelta(hours=24)
 
 
 class _Toss(NamedTuple):
@@ -113,7 +116,7 @@ def _load(
         text(
             f"""
             SELECT user_id, subscription_id, amount_krw, status, review_needed, cancel_total_krw,
-                   period_end, updated_at,
+                   period_end, updated_at, attempted_at,
                    history @> CAST('[{{"reason": "refund_pending"}}]' AS jsonb) AS hold_recorded,
                    EXISTS (
                        SELECT 1 FROM payment_ledger o
@@ -209,7 +212,12 @@ def _ask_settle(order: str, ledger: dict[str, Any]) -> _Settle:
     total: int | None = 0
     if payment is not None:
         total = billing_report._consistent_cancel_total(payment, str(payment.get("status") or ""))
-    if kind not in _SETTLED or total is None or (kind == "declined" and total):
+    if kind not in _SETTLED or total is None:
+        raise Refused("lookup_unknown")
+    # 실패라면서 취소나 승인의 흔적이 있으면 실패로 보지 않는다.
+    if kind == "declined" and (
+        total or payment.get("approvedAt") not in (None, "") or payment["status"] not in _FAILED_STATUSES
+    ):
         raise Refused("lookup_unknown")
     return _Settle(kind, total, _SETTLED[kind], payment)
 
@@ -269,10 +277,17 @@ def _check_review(ledger: dict[str, Any], toss: _Toss | None) -> None:
         raise Refused("lookup_unknown")
 
 
-def _check_settle(order: str, sub: dict[str, Any] | None, toss: _Settle) -> None:
-    """갱신이 이 주문을 처리할 것이면 거절한다. 부분 취소는 갱신이 풀지 못해 받는다."""
+def _check_settle(order: str, ledger: dict[str, Any], sub: dict[str, Any] | None, toss: _Settle) -> None:
+    """갱신이 이 주문을 처리할 것이면 거절한다. 부분 취소는 갱신이 풀지 못해 받는다.
+
+    거래 없음으로는 시도한 지 하루가 지나야 닫는다. 확인 표시가 켜진 행은 승인으로만 닫는다(다른 상태에서는 표시를 끌 수 없다).
+    """
     if toss.status != "partial_canceled" and _renewal_handles(order, sub):
         raise Refused("renewal_will_handle")
+    if toss.status == "absent" and datetime.now(timezone.utc) - ledger["attempted_at"] < _ABSENT_AFTER:
+        raise Refused("too_recent")
+    if ledger["review_needed"] and toss.to != "approved":
+        raise Refused("flagged_needs_check")
 
 
 def _renewal_handles(order: str, sub: dict[str, Any] | None) -> bool:
@@ -358,6 +373,7 @@ def _billing(
     """청구에 관한 지금 값. billing은 이 주문의 구독, 경고는 그 회원의 모든 구독을 본다(잠금이 회원 단위다).
 
     unlocks는 이 실행으로 이 주문이 만든 잠금이 없어지는가, ending은 이 실행이 끝내는 구독이다.
+    other_locks가 있어도 경고한다. 갱신은 자기 회차 주문의 미확정을 잠금으로 세지 않는다.
     """
     body: dict[str, Any] = {
         "billing": None if sub is None else {
@@ -366,7 +382,7 @@ def _billing(
         },
     }
     charged = [sid for sid in ledger["due_subs"] if sid != ending]
-    if unlocks and not ledger["other_locks"] and charged:
+    if unlocks and charged:
         body.update(charge_warning="due_within_48h", charge_subs=charged)
     return body
 
@@ -425,7 +441,7 @@ def _settle_body(order, before, after, sub, toss: _Settle) -> dict[str, Any]:
         "toss_status": toss.status,
         "review_needed": after["review_needed"],
         "subscription": _subscription(sub),
-        # 미확정 행이 만든 잠금은 표시가 꺼진 채 닫힐 때만 없어진다.
+        # 승인으로 적으면 표시가 켜져 잠금이 남는다.
         **_billing(after, sub, unlocks=not after["review_needed"]),
     }
     if toss.to == "approved":
@@ -474,9 +490,9 @@ def _preview_review(order, ledger, sub, toss: _Toss | None, why: str, prefix: st
 
 
 def _preview_settle(order, ledger, sub, toss: _Settle, prefix: str) -> dict[str, Any]:
-    """review_needed는 반영 뒤 값이다. 승인으로 적으면 켜지고, 그 밖에는 지금 값 그대로다."""
-    _check_settle(order, sub, toss)
-    after = {**ledger, "review_needed": ledger["review_needed"] or toss.to == "approved"}
+    """review_needed는 반영 뒤 값이다. 승인으로 적을 때만 켜진다."""
+    _check_settle(order, ledger, sub, toss)
+    after = {**ledger, "review_needed": toss.to == "approved"}
     return {
         **_settle_body(order, ledger, after, sub, toss), "will_change": 1,
         "confirm": _settle_phrase(prefix, order, ledger, sub, toss),
@@ -593,7 +609,7 @@ def _apply_settle(engine, order, seen, toss: _Settle, prefix, confirm, state) ->
     with _Writing(engine, seen["user_id"], state) as tx:
         try:
             ledger, sub = _load(tx.conn, "attempt-settle", order, lock=True)
-            _check_settle(order, sub, toss)
+            _check_settle(order, ledger, sub, toss)
         except Refused:
             # 미리보기는 닫을 수 있을 때만 문구를 준다. 이 명령의 문구를 들고 왔으면 그 뒤에 바뀐 것이다.
             if confirm.startswith(f"{prefix}ATTEMPT-SETTLE sub="):
@@ -614,7 +630,7 @@ def _write_settle(db, order: str, toss: _Settle, at: datetime) -> None:
     if toss.to == "void":
         payment_ledger.record_void(db, order, reason="settled_absent", **common)
     elif toss.to == "declined":
-        payment_ledger.record_declined(db, order, code=ws._failure_code(toss.payment), **common)
+        payment_ledger.record_declined(db, order, code=toss.payment["status"], **common)
     else:
         payment_key = toss.payment.get("paymentKey")
         payment_ledger.record_grant_failed(

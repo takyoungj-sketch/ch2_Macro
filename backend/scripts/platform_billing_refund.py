@@ -44,9 +44,13 @@ attempt-settle은 저절로 풀리지 않는 미확정 결제 한 건을 토스 
 refund-apply로 닫는다. 이미 전액 취소돼 있으면 바로 refund-apply를 한다. 부분 환불로는 닫히지 않는다.
 refund-hold는 다시 걸지 않아도 된다.
 갱신 작업이 처리할 주문은 거절한다(renewal_will_handle). 기다리면 갱신이 처리한다.
+토스에 거래가 없다는 답으로 닫는 것은 시도한 지 24시간이 지난 것만 된다(too_recent).
+닫은 직후 같은 신청이 같은 주문번호를 다시 쓰면 구독이 멈추기 때문이다.
+확인 표시가 켜진 주문을 토스가 거래 없음·실패라고 답하면 거절한다(flagged_needs_check). 상점관리자에서 직접 확인한다.
 
 charge_warning은 이 실행으로 그 회원의 잠금이 풀려 다음 갱신 작업에서 10,000원이 청구될 수 있다는 뜻이다.
 같은 회원의 다른 구독도 본다. charge_subs의 구독이 청구되면 안 되면 반영 전에 그 구독을 block한다.
+other_locks가 true여도 경고가 뜰 수 있다. 남은 잠금이 그 구독 자신의 이번 회차 미확정뿐이면 갱신은 막히지 않는다.
 """
 
 from __future__ import annotations
