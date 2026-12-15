@@ -1,7 +1,7 @@
 """복합 회귀 화면(built / RegressionCard) 어댑터.
 
-라우터가 쓰는 것: validate_query_scope, load, SYSTEM_PROMPT, build_text_parts,
-verification_rows, screen_checks, evidence_summary.
+라우터가 쓰는 것: validate_query_scope, load, sanitize_context, evidence_text, SYSTEM_PROMPT,
+answer_evidence, verification_rows, screen_checks, evidence_summary.
 """
 
 from __future__ import annotations
@@ -18,13 +18,15 @@ from app.built.schemas import RegressionRunRequest
 from .evidence import with_built_labels
 from .prompt import SYSTEM_PROMPT, build_text_parts
 from .rows import fetch_built_rows_with_ids, model_row_lookup
-from .schemas import Ai2ContextEnvelope, Ai2VerificationItem, ScreenData
+from .schemas import Ai2ContextEnvelope, Ai2VerificationItem, AnswerEvidence, ScreenData
+from .screen_facts import sanitize_context_for_model as sanitize_context
 from .transaction_view import INVALID as TRANSACTION_VIEW_INVALID
 from .transaction_view import build_transaction_view_text
+from .verify import built_answer_evidence
 
 __all__ = [
-    "SYSTEM_PROMPT", "build_text_parts", "evidence_summary", "load",
-    "screen_checks", "validate_query_scope", "verification_rows",
+    "SYSTEM_PROMPT", "answer_evidence", "build_text_parts", "evidence_summary", "evidence_text", "load",
+    "sanitize_context", "screen_checks", "validate_query_scope", "verification_rows",
 ]
 
 
@@ -59,7 +61,7 @@ def validate_query_scope(scope: dict) -> None:
             raise HTTPException(422, "적용된 회귀 요청 지역 조건이 너무 많습니다.")
 
 
-def load(db: Session, envelope: Ai2ContextEnvelope) -> ScreenData:
+def load(db: Session, envelope: Ai2ContextEnvelope, *, gate: str = "") -> ScreenData:
     """거래 행을 조회하고 모델에 넣을 자료를 만든다. 원장 id는 이 함수 밖으로 나가지 않는다."""
     seed_text = json.dumps(envelope.query_scope, ensure_ascii=False, sort_keys=True)
     rows, total_rows, row_lookup, id_to_row_no = fetch_built_rows_with_ids(
@@ -78,6 +80,19 @@ def load(db: Session, envelope: Ai2ContextEnvelope) -> ScreenData:
         evidence_context=with_built_labels(envelope.context.model_dump(mode="json"), envelope.query_scope),
         transaction_view=view_text,
     )
+
+
+def evidence_text(context: dict[str, Any], data: ScreenData) -> tuple[str, str, list[dict[str, Any]]]:
+    return build_text_parts(
+        context=context,
+        rows=data.rows,
+        total_rows=data.total_rows,
+        transaction_view=data.transaction_view,
+    )
+
+
+def answer_evidence(data: ScreenData) -> AnswerEvidence:
+    return built_answer_evidence(data.evidence_context)
 
 
 def verification_rows(data: ScreenData) -> dict[int, dict[str, Any]]:

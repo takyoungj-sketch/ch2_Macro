@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from . import model_input
-from .model_input import sanitize_context_for_model
+from .screen_facts import sanitize_context_for_model
 from .transaction_view import INVALID_TEXT as TRANSACTION_VIEW_INVALID_TEXT
 
 

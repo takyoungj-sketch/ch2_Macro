@@ -5,20 +5,24 @@ from __future__ import annotations
 import json
 import math
 import uuid
+from types import ModuleType
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.admin_auth import require_admin_access
 from app.ai.structured_context import signatures_match, structured_bundle
 from app.built.db import get_built_db
 from app.config import settings
-from app.feature_gates import AI2_SCREEN, require_feature
+from app.db import get_db
+from app.feature_gates import AI2_SCREEN, gate_profile, require_feature
 
-from . import built_regression, log
-from .model_input import build_messages, sanitize_context_for_model
+from . import built_regression, land_matrix, log
+from .final_check import identifier_rules
+from .model_input import build_messages
 from .provider import MODEL, call
 from .schemas import (
     Ai2AskResponse,
@@ -27,6 +31,7 @@ from .schemas import (
     Ai2RowLookup,
     Ai2Status,
     Ai2Usage,
+    ScreenLoadError,
 )
 from .transaction_view import INVALID as TRANSACTION_VIEW_INVALID
 from .transaction_view import MAX_BYTES as TRANSACTION_VIEW_MAX_BYTES
@@ -47,8 +52,11 @@ _MAX_OUTPUT_TOKENS = 2_000
 _WARNING_KRW = 5_000.0
 _STOP_KRW = 10_000.0
 
-# (app, panel) -> 화면 어댑터 모듈
-_SCREENS = {("built", "RegressionCard"): built_regression}
+# (app, panel) -> (화면 어댑터 모듈, 쓰는 DB 세션 이름)
+_SCREENS = {
+    ("built", "RegressionCard"): (built_regression, "built"),
+    ("land", "LandMatrix"): (land_matrix, "land"),
+}
 
 
 @router.get("/status", response_model=Ai2Status)
@@ -64,6 +72,7 @@ async def ask(
     query_scope_json: Annotated[str, Form()] = "{}",
     images: Annotated[list[UploadFile], File()] = [],
     db: Session = Depends(get_built_db),
+    land_db: Session = Depends(get_db),
 ) -> Ai2AskResponse:
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
     envelope = _parse_context(context_json, query_scope_json)
@@ -71,21 +80,62 @@ async def ask(
     envelope.transaction_view = view if isinstance(view, TransactionView) else None
     envelope.transaction_view_invalid = view is TRANSACTION_VIEW_INVALID
     context = envelope.context
-    screen = _SCREENS.get((context.app, context.panel))
-    if screen is None:
+    registered = _SCREENS.get((context.app, context.panel))
+    if registered is None:
         raise HTTPException(400, "현재 1차 AI2는 복합 회귀 화면만 지원합니다.")
+    screen, session_name = registered
     _verify_signed_context(context.model_dump(mode="json"))
     screen.validate_query_scope(envelope.query_scope)
     image_data = await _read_images(images)
-    data = screen.load(db, envelope)
-    context_data = context.model_dump(mode="json")
-    # 어댑터의 글 조립에는 공통 비식별화를 거친 화면 근거만 넘긴다.
-    evidence_text, question_label, evidence_blocks = screen.build_text_parts(
-        context=sanitize_context_for_model(data.evidence_context),
-        rows=data.rows,
-        total_rows=data.total_rows,
-        transaction_view=data.transaction_view,
+    # DB 조회와 모델 호출은 오래 걸린다. 이벤트 루프를 막지 않게 작업 스레드 하나에서 끝까지 돈다.
+    # 호출과 기록이 같은 스레드에 있어 기다리던 요청이 끊겨도 기록은 남는다.
+    return await run_in_threadpool(
+        _answer,
+        screen=screen,
+        db={"built": db, "land": land_db}[session_name],
+        gate=gate_profile(request),
+        request_id=request_id,
+        question=question,
+        envelope=envelope,
+        image_data=image_data,
     )
+
+
+def _answer(
+    *,
+    screen: ModuleType,
+    db: Session,
+    gate: str,
+    request_id: str,
+    question: str,
+    envelope: Ai2ContextEnvelope,
+    image_data: list[tuple[str, bytes]],
+) -> Ai2AskResponse:
+    """화면 자료 조회 → 근거 글 → 모델 호출 → 답 검증 → 기록."""
+    context_data = envelope.context.model_dump(mode="json")
+    try:
+        data = screen.load(db, envelope, gate=gate)
+        # 어댑터의 글 조립에는 공통 비식별화를 거친 화면 근거만 넘긴다.
+        evidence_text, question_label, evidence_blocks = screen.evidence_text(
+            screen.sanitize_context(data.evidence_context), data
+        )
+    except ScreenLoadError as exc:
+        log.record(
+            request_id=request_id, question=question, answer=None, context=context_data,
+            row_total=0, row_sent=0, image_count=len(image_data),
+            prompt_tokens=0, completion_tokens=0, cost_krw=0, elapsed_ms=0,
+            verification="failed", error=exc.error,
+        )
+        raise HTTPException(exc.status_code, exc.detail) from None
+    if blocked_rules := identifier_rules(evidence_text):
+        log.record(
+            request_id=request_id, question=question, answer=None, context=context_data,
+            row_total=data.total_rows, row_sent=len(data.rows), image_count=len(image_data),
+            prompt_tokens=0, completion_tokens=0, cost_krw=0, elapsed_ms=0,
+            verification="failed", error="sanitize_blocked", sensitive_values=data.sensitive_values,
+            blocked_rules=blocked_rules,
+        )
+        raise HTTPException(500, "AI2 근거의 비식별 검사에 걸려 모델을 호출하지 않았습니다.")
     messages = build_messages(
         system_prompt=screen.SYSTEM_PROMPT,
         evidence=evidence_text,
@@ -139,7 +189,7 @@ async def ask(
         provider_error = _provider_error(result.error)
         answer = result.text or ""
         verification, matched_rows = verify_answer(
-            answer, data.evidence_context, rows=screen.verification_rows(data)
+            answer, screen.answer_evidence(data), rows=screen.verification_rows(data)
         )
         answer_row_lookup = {
             str(row_no): Ai2RowLookup.model_validate(data.row_lookup[row_no]) for row_no in sorted(matched_rows)
