@@ -279,7 +279,7 @@ def build_text(
     lines += ["", "전체 합계:", _STAT_HEADER, _stat_line([], response.total, None)]
 
     note = (
-        "달력연도 전체·해제 거래 포함, 셀 표본과 다름" if view.basic else "필터 결과 표본, 화면 위쪽 연도표와 다름"
+        "달력연도 전체, 셀 표본과 기간이 다름" if view.basic else "필터 결과 표본, 화면 위쪽 연도표와 다름"
     )
     lines += ["", f"연도표({note}):", "연도|건수|총거래액(억)|총면적(만㎡)|단가(만원/㎡)"]
     for row in view.yearly:

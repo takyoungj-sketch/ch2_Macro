@@ -210,7 +210,7 @@ def test_basic_text_has_every_server_cell(ai2, basic, row_axis, matrix_mode):
     assert ("용도군 구성:" in ai2.evidence) is (row_axis == "zone_group")
     assert ("지목군 구성:" in ai2.evidence) is (matrix_mode == "group")
     assert ("구성(용도지역별 건수)" in ai2.evidence) is (row_axis == "zone_group")
-    assert "달력연도 전체·해제 거래 포함, 셀 표본과 다름" in ai2.evidence
+    assert "달력연도 전체, 셀 표본과 기간이 다름" in ai2.evidence
     assert "화면 대조: 일치" in ai2.evidence
     blocks = {block["name"]: block for block in result.json()["evidence"]["blocks"]}
     assert blocks["matrix_cells"] == {
