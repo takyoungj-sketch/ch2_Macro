@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""구독 해지 예약 걸기·남은 빌링키 지우기·환불 대기 걸기·환불 반영·확인 표시 끄기. 운영 반영은 실행마다 T의 승인이 필요하다.
+"""구독 해지 예약 걸기·남은 빌링키 지우기·환불 대기 걸기·환불 반영·확인 표시 끄기·멈춘 결제 시도 닫기.
+
+운영 반영은 실행마다 T의 승인이 필요하다.
 
     python scripts/platform_billing_refund.py block --sub <구독ID>
     python scripts/platform_billing_refund.py block-all
@@ -8,6 +10,7 @@
     python scripts/platform_billing_refund.py refund-hold --order <주문번호>
     python scripts/platform_billing_refund.py refund-apply --order <주문번호> [--revoke | --keep-access]
     python scripts/platform_billing_refund.py review-off --order <주문번호> --why <no-refund | late-signal>
+    python scripts/platform_billing_refund.py attempt-settle --order <주문번호>
 
 기본은 미리보기다. 반영은 --apply --confirm "<미리보기가 준 문구>"를 붙인다(leftover-keys는 읽기만 한다).
 접속은 서버 설정의 회원 DB다. 접속 인자는 받지 않는다. 출력은 한 줄 JSON, 정상 0, 거절·실패 2(출력 실패 포함).
@@ -27,13 +30,23 @@ refund-apply는 토스가 취소라고 답한 만큼만 원장에 적는다. 환
 이번 기간의 전액 환불은 --revoke(이용 종료·구독 종료·카드 키 삭제)와 --keep-access(이용 유지, 중복 출금 환급 등)
 중 하나를 적어야 반영된다.
 환불 명령은 회원의 해지 예약을 바꾸지 않는다(--revoke로 구독을 끝낼 때만 예외).
+refund-apply의 금액 칸(amounts): increase_krw가 방금 한 환불 금액과 맞는지 보고 반영한다. remaining_krw는 더 환불할 수
+있는 금액, recorded_cancel_krw는 전에 적은 누적 취소액이다.
 환불 대기는 그 회원의 다음 결제일 전에 끝낸다. 결제 예정 시각에서 48시간이 지나면 구독이 청구 없이 끝난다.
 
 review-off는 토스와 원장이 이미 맞는 주문의 확인 표시만 끈다. 환불이 덜 반영됐으면 거절하니 refund-apply를 먼저 한다.
 구독·이용권·해지 예약은 바꾸지 않는다. --why는 환불을 안 하기로 했으면 no-refund, 반영 뒤 남은 표시면 late-signal이다.
 표시를 꺼도 같은 회원의 다른 주문에 표시가 남아 있으면 그 회원은 계속 잠겨 있다(other_locks).
 끝난 구독은 표시를 꺼도 되살아나지 않는다.
-charge_warning이 보이면 표시가 꺼진 뒤 다음 갱신 작업에서 10,000원이 청구될 수 있다. 원치 않으면 먼저 그 구독을 block한다.
+
+attempt-settle은 저절로 풀리지 않는 미확정 결제 한 건을 토스 조회 결과대로 닫는다. 구독·이용권은 바꾸지 않고 이용권을 주지 않는다.
+토스에 결제가 있으면 "승인됐지만 이용권을 못 준 결제"로 적힌다(확인 표시 켜짐). T가 상점관리자에서 전액 환불한 뒤
+refund-apply로 닫는다. 이미 전액 취소돼 있으면 바로 refund-apply를 한다. 부분 환불로는 닫히지 않는다.
+refund-hold는 다시 걸지 않아도 된다.
+갱신 작업이 처리할 주문은 거절한다(renewal_will_handle). 기다리면 갱신이 처리한다.
+
+charge_warning은 이 실행으로 그 회원의 잠금이 풀려 다음 갱신 작업에서 10,000원이 청구될 수 있다는 뜻이다.
+같은 회원의 다른 구독도 본다. charge_subs의 구독이 청구되면 안 되면 반영 전에 그 구독을 block한다.
 """
 
 from __future__ import annotations

@@ -41,7 +41,7 @@ PHRASE = re.compile(r"TEST REFUND-(HOLD|APPLY) sub=[0-9]+ n=[01] fp=[0-9a-f]{12}
 KEYS = {
     "ok", "command", "committed", "reason", "order", "sub", "ledger", "toss_status", "access", "review_needed",
     "subscription", "will_change", "changed", "confirm", "needs", "key_left", "targets",
-    "billing", "charge_warning",
+    "billing", "charge_warning", "charge_subs", "amounts", "next",
 }
 
 
@@ -359,6 +359,8 @@ def test_revoke_ends_only_this_subscription(cli, db, platform, toss):  # noqa: F
     assert body == {
         "ok": True, "command": "refund-apply", "committed": True, "order": f"ch2-{sub_id}-...-20261201", "sub": sub_id,
         "ledger": {"from": "approved", "to": "canceled", "cancel_total_krw": 10000}, "toss_status": "canceled",
+        "amounts": {"paid_krw": 10000, "recorded_cancel_krw": 0, "toss_cancel_krw": 10000, "increase_krw": 10000,
+                    "remaining_krw": 0},
         "access": "revoke", "review_needed": False, "changed": 1, "key_left": False,
         "subscription": {"status": "expired", "cancel_at_period_end": True},
         "billing": {"next_billing_at": admin._iso(END), "has_key": False, "other_locks": False},

@@ -23,9 +23,10 @@ from app.platform.billing_period import KST
 from app.platform.db import _normalize_url
 from app.platform.toss_client import toss_configured
 
-COMMANDS = ("block", "block-all", "leftover-keys", "drop-key", "refund-hold", "refund-apply", "review-off")
+COMMANDS = ("block", "block-all", "leftover-keys", "drop-key", "refund-hold", "refund-apply", "review-off",
+            "attempt-settle")
 SINGLE = frozenset({"block", "drop-key"})
-ORDER = frozenset({"refund-hold", "refund-apply", "review-off"})
+ORDER = frozenset({"refund-hold", "refund-apply", "review-off", "attempt-settle"})
 WHYS = ("no-refund", "late-signal")  # review-off의 이유
 _LOCK_TIMEOUT = "3s"  # block·block-all이 행 잠금·표 잠금을 기다리는 상한
 _BUSY_CODES = frozenset({"55P03", "40P01"})  # 잠금 상한을 넘김, 교착으로 끊김. 둘 다 전부 되돌아간다
@@ -91,7 +92,7 @@ def _run(
         raise Refused("confirm_required")
     if command == "block-all" and ws.billing_gate() != "paused":
         raise Refused("billing_not_paused")
-    if command in ("drop-key", "refund-apply", "review-off") and not toss_configured():
+    if command in ("drop-key", "refund-apply", "review-off", "attempt-settle") and not toss_configured():
         raise Refused("toss_unconfigured")
     url, prefix = _destination()
     if apply and not confirm.startswith(prefix):
