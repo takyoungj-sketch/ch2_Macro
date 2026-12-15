@@ -275,6 +275,58 @@ def test_comparison_uses_screen_digits_and_reports_unknown_or_missing(ai2, basic
     assert result.json()["evidence"]["blocks"][-2]["status"] == "unavailable"
 
 
+@pytest.mark.parametrize("field, shown, status", [
+    ("mean", 250.1, "match"), ("mean", 249.9, "match"), ("mean", 250.2, "mismatch"), ("mean", 249.8, "mismatch"),
+    ("median", 249.1, "match"), ("median", 249.2, "mismatch"), ("mean", None, "mismatch"),
+    ("count", 1201, "mismatch"), ("count", 1199, "mismatch"),
+])
+def test_comparison_allows_one_display_step_for_prices_only(ai2, basic, field, shown, status):
+    response = _basic()
+    basic(response)
+    context = _browser(response)
+    cell = context["facts"]["cells"][0]
+    assert (cell["count"], cell["mean"], round(cell["median"], 1)) == (1200, 250.04, 249.0)
+    cell[field] = shown
+    result = ai2.ask(context, _basic_scope()).json()
+    assert {block["name"]: block for block in result["evidence"]["blocks"]}["comparison"]["status"] == status
+    assert ("화면 대조: 일치" in ai2.evidence) is (status == "match")
+    assert len(result["verification"]["items"]) == (status == "mismatch")
+
+
+def test_one_sided_price_is_a_difference():
+    found = []
+    land_matrix._check_price(found, "평균", 0.1, None)
+    land_matrix._check_price(found, "평균", None, 0.0)
+    assert [(item.screen, item.server) for item in found] == [("0.1", "없음"), ("없음", "0.0")]
+
+
+def _state(evidence):
+    return json.loads(evidence.split("\n")[0].split(": ", 1)[1])
+
+
+@pytest.mark.parametrize("row_axis", ["zone", "zone_group"])
+def test_basic_state_names_the_fixed_conditions(ai2, basic, row_axis):
+    response = _basic(row_axis)
+    basic(response)
+    assert ai2.ask(_browser(response), _basic_scope(row_axis=row_axis)).status_code == 200
+    assert _state(ai2.evidence)["필터 조건"] == ["지분거래 포함", "이상치 제외 안 함", "해제 거래 제외"]
+
+
+@pytest.mark.parametrize("options, partial, outlier", [
+    ({}, "지분거래 포함", "이상치 제외 안 함"),
+    ({"exclude_partial": True}, "지분거래 제외", "이상치 제외 안 함"),
+    ({"exclude_outlier": True}, "지분거래 포함", "이상치 제외(IQR 3배)"),
+])
+def test_filter_state_names_conditions_that_are_off(ai2, filtered, options, partial, outlier):
+    filtered()
+    scope = _filter_scope(**options)
+    response = _filtered(PaidAnalysisRequest.model_validate(scope["request"]))
+    assert ai2.ask(_browser(response), scope).status_code == 200
+    assert _state(ai2.evidence)["필터 조건"] == [
+        "용도지역 전체", "지목 전체", "도로조건 전체", "면적구분 전체", "거래유형 전체", "계약면적 전체",
+        partial, outlier, "해제 거래 제외"]
+
+
 def test_answer_numbers_match_cells_beyond_the_screen_limit_and_years(ai2, basic):
     cells = [{"zone_type": "2주", "land_category": f"분류{chr(0xAC00 + i)}", "stats": _stats(1000 - i, 1000.5 + i)}
              for i in range(130)]
@@ -303,8 +355,8 @@ def test_filtered_text_follows_the_executed_request(ai2, filtered):
     assert state == {
         "결과 종류": "필터 결과", "지역": "흥덕구", "지역 수": 2, "기간": {"계약연도": "2023·2025"}, "모드": "용도지역×지목",
         # 면적을 직접 적으면 서버는 면적구분을 쓰지 않는다.
-        "필터 조건": ["용도지역 2주", "지목 대·전", "도로조건 8m미만", "거래유형 중개거래", "계약면적 100㎡ 이상 2,000.5㎡ 이하",
-                   "지분거래 제외", "이상치 제외(IQR 1.5배)"],
+        "필터 조건": ["용도지역 2주", "지목 대·전", "도로조건 8m미만", "면적구분 전체", "거래유형 중개거래", "계약면적 100㎡ 이상 2,000.5㎡ 이하",
+                   "지분거래 제외", "이상치 제외(IQR 1.5배)", "해제 거래 제외"],
         "필터 입력 변경 후 미실행": True,
     }
     assert "이상치 제외: 전체·연도·셀마다 따로 제외해 건수 합이 서로 다를 수 있음." in ai2.evidence

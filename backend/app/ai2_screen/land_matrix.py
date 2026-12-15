@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -29,6 +30,7 @@ log = logging.getLogger(__name__)
 # 운영 AI 화면 근거(aiContext.ts)가 싣는 셀 상한. 이보다 많이 온 값은 보지 않는다.
 _SCREEN_CELL_LIMIT = 120
 _SHOWN_DIFFERENCES = 10
+_PRICE_TOLERANCE = Decimal("0.1")
 _FAILED = (500, "screen_data_failed", "화면 통계를 다시 계산하지 못했습니다.")
 
 
@@ -198,8 +200,8 @@ def _check_price(found: list[Difference], label: str, screen: object, server: fl
     expected = display_number(server)
     if shown == expected:
         return
-    # 반올림 경계에서 부동소수 끝자리만 다른 값은 같은 값이다.
-    if shown is not None and expected is not None and abs(screen - server) < 1e-6:
+    # 같은 통계를 다시 계산해도 반올림 경계에서 표시값이 0.1 갈릴 수 있다.
+    if shown is not None and expected is not None and abs(shown - expected) <= _PRICE_TOLERANCE:
         return
     found.append(Difference(
         label, "없음" if shown is None else f"{shown:,}", "없음" if expected is None else f"{expected:,}"
