@@ -1,6 +1,7 @@
 """토스 웹훅 판정. 설계 PAY-P1 §3 S15, PAY-P5A 지시서 1.
 
 불변 규칙: 웹훅은 이용권을 주지 않는다. 구독을 active로 만들지 않는다. 원장 status를 바꾸지 않는다.
+결제 상태 변경은 구독 행을 바꾸지 않는다. 취소가 확인되면 원장의 확인 필요 표시만 켜고, 어떤 경우에도 끄지 않는다.
 본문은 믿지 않는다. 결제 상태 변경은 주문번호만 꺼내 토스 조회로 확인한다.
 
 서명(토스 문서 webhook-events): tosspayments-webhook-signature 의 각 "v1:" 값을 base64로 풀어
@@ -163,6 +164,9 @@ def _payment_status_changed(db: Session, order_id, *, now: datetime) -> tuple[in
     if not _is_amount(payment.get("totalAmount"), row["amount_krw"]):
         return 503, "lookup_unconfirmed"
 
+    from app.platform import billing_report  # 그쪽이 이 모듈을 쓰므로 부를 때 가져온다
+
+    cancel_total = billing_report._consistent_cancel_total(payment, status)
     sub_id = int(row["subscription_id"])
     try:
         lock = _acquire_billing_lock(_engine_of(db), sub_id)
@@ -171,21 +175,16 @@ def _payment_status_changed(db: Session, order_id, *, now: datetime) -> tuple[in
     if lock is None:
         return 503, "busy"
     failure: SQLAlchemyError | None = None
+    recorded = False
     try:
         # 잠금 순서: 구독 advisory lock → 회원 행. 갱신의 새 승인 직전 판정과 같은 회원 행을 잡는다.
         db.execute(text("SELECT 1 FROM users WHERE id = :uid FOR UPDATE"), {"uid": int(row["user_id"])})
-        payment_ledger.flag_cancel_signal(db, order_id, at=now, basis=BASIS, actor=ACTOR)
-        db.execute(
-            text(
-                """
-                UPDATE subscriptions
-                SET cancel_at_period_end = TRUE, updated_at = now()
-                WHERE id = :sid AND status IN ('pending', 'active') AND cancel_at_period_end = FALSE
-                """
-            ),
-            {"sid": sub_id},
-        )
-        db.commit()
+        recorded = _already_recorded(db, order_id, status, cancel_total)
+        if recorded:
+            db.rollback()  # 쓴 것이 없다. 회원 행 잠금만 푼다
+        else:
+            payment_ledger.flag_cancel_signal(db, order_id, at=now, basis=BASIS, actor=ACTOR)
+            db.commit()
     except SQLAlchemyError as exc:
         failure = exc
         _rollback_quietly(db, "cancel_signal")
@@ -193,8 +192,24 @@ def _payment_status_changed(db: Session, order_id, *, now: datetime) -> tuple[in
         _release_quietly(lock, sub_id)
     if failure is not None:
         return _db_failed(db, failure, "cancel_signal", rolled_back=True)
+    if recorded:
+        return 200, "already_recorded"
     _log.warning("BILLING_REVIEW cancel_signal order=%s", order_label(order_id))
     return 200, "cancel_signal"
+
+
+def _already_recorded(db: Session, order_id: str, status: str, cancel_total: int | None) -> bool:
+    """토스의 상태와 누적 취소액이 원장에 이미 그대로 적혀 있는가. 취소 합을 못 구했으면 아니다."""
+    if cancel_total is None:
+        return False
+    ledger = db.execute(
+        text("SELECT status, cancel_total_krw FROM payment_ledger WHERE order_id = :oid"), {"oid": order_id}
+    ).mappings().first()
+    return (
+        ledger is not None
+        and ledger["status"] == status.lower()
+        and int(ledger["cancel_total_krw"]) == cancel_total
+    )
 
 
 def _release_quietly(lock, sub_id: int) -> None:

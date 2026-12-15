@@ -1,4 +1,6 @@
-"""주문 하나의 환불 대기 걸기(refund-hold)와 환불 반영(refund-apply). 지시서 PAY-S3D2 v2.
+"""주문 하나의 환불 대기 걸기(refund-hold), 환불 반영(refund-apply), 확인 표시 끄기(review-off).
+
+지시서 PAY-S3D2 v2, PAY-S3D3 v1.
 
 billing_refund.run이 부른다. 접속·확인 문구 머리말·예외 처리는 그쪽 것을 쓴다.
 잠금 순서는 갱신·웹훅과 같다: 구독 잠금(advisory) → 회원 행. 토스 조회는 구독 잠금을 쥔 채 트랜잭션 밖에서 한다.
@@ -8,7 +10,7 @@ billing_refund.run이 부른다. 접속·확인 문구 머리말·예외 처리�
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, NamedTuple
 
 from sqlalchemy import text
@@ -28,11 +30,12 @@ ACTOR = "script"
 _ELIGIBLE = {
     "refund-hold": (("approved", "partial_canceled"), "not_holdable"),
     "refund-apply": (("approved", "partial_canceled", "canceled"), "not_refundable"),
+    "review-off": (("approved", "partial_canceled", "canceled"), "not_reviewable"),
 }
 
 
 class _Toss(NamedTuple):
-    """토스 조회로 확인한 취소. status는 원장 상태 이름이다."""
+    """토스 조회로 확인한 결제. status는 원장 상태 이름, total은 누적 취소액이다."""
 
     status: str
     total: int
@@ -45,7 +48,8 @@ class _Plan(NamedTuple):
 
 
 def run(
-    engine: Engine, command: str, order: str, access: str | None, prefix: str, confirm: str | None, state
+    engine: Engine, command: str, order: str, access: str | None, why: str | None, prefix: str,
+    confirm: str | None, state,
 ) -> dict[str, Any]:
     """confirm이 None이면 미리보기."""
     with engine.connect() as conn:
@@ -53,6 +57,8 @@ def run(
         ledger, sub = _load(conn, command, order)
         if confirm is None and command == "refund-hold":
             return _preview_hold(order, ledger, sub, prefix)
+    if confirm is None and command == "review-off":
+        return _preview_review(order, ledger, sub, _ask_review(order, ledger), why, prefix)
     if confirm is None:
         toss = _ask_toss(order, ledger)
         plan = _judge(ledger, sub, toss)
@@ -68,6 +74,8 @@ def run(
     try:
         if command == "refund-hold":
             return _apply_hold(engine, order, ledger, prefix, confirm, state)
+        if command == "review-off":
+            return _apply_review(engine, order, ledger, _ask_review(order, ledger), why, prefix, confirm, state)
         toss = _ask_toss(order, ledger)
         return _apply_refund(engine, order, ledger, toss, access, prefix, confirm, state)
     finally:
@@ -83,8 +91,13 @@ def _load(db, command: str, order: str, *, lock: bool = False) -> tuple[dict[str
             f"""
             SELECT user_id, subscription_id, amount_krw, status, review_needed, cancel_total_krw,
                    period_end, updated_at,
-                   history @> CAST('[{{"reason": "refund_pending"}}]' AS jsonb) AS hold_recorded
-            FROM payment_ledger WHERE order_id = :oid
+                   history @> CAST('[{{"reason": "refund_pending"}}]' AS jsonb) AS hold_recorded,
+                   EXISTS (
+                       SELECT 1 FROM payment_ledger o
+                       WHERE o.user_id = l.user_id AND o.order_id <> l.order_id
+                         AND (o.review_needed OR o.status IN ('attempted', 'unknown'))
+                   ) AS other_locks
+            FROM payment_ledger l WHERE order_id = :oid
             {for_update}
             """
         ),
@@ -93,10 +106,13 @@ def _load(db, command: str, order: str, *, lock: bool = False) -> tuple[dict[str
     allowed, reason = _ELIGIBLE[command]
     if ledger is None or ledger["status"] not in allowed:
         raise Refused(reason)
+    if command == "review-off" and ledger["status"] != "canceled" and ledger["period_end"] is None:
+        raise Refused(reason)  # 승인 뒤 이용기간을 못 넣은 건은 다른 길로 푼다
     sub = db.execute(
         text(
             f"""
-            SELECT id, status, cancel_at_period_end, external_id = :oid AS is_current, updated_at
+            SELECT id, status, cancel_at_period_end, external_id = :oid AS is_current, updated_at,
+                   next_billing_at, {admin._HAS_KEY} AS has_key
             FROM subscriptions WHERE id = :sid AND user_id = :uid AND source = 'web_toss'
             {for_update}
             """
@@ -106,12 +122,18 @@ def _load(db, command: str, order: str, *, lock: bool = False) -> tuple[dict[str
     return dict(ledger), None if sub is None else dict(sub)
 
 
-def _ask_toss(order: str, ledger: dict[str, Any]) -> _Toss:
-    """취소가 확인된 응답만 돌려준다. 판정은 billing_report의 것을 그대로 쓴다."""
+def _lookup(order: str, ledger: dict[str, Any]) -> tuple[str, dict]:
+    """토스 판정과 응답. 총액이 원장과 같은 응답만. 판정은 billing_report의 것을 그대로 쓴다."""
     billing_report.quiet_http_logs()  # 조회 주소에 주문번호가 들어 있다
     kind, payment = billing_report.toss_state(order)
     if payment is None or not _is_amount(payment.get("totalAmount"), ledger["amount_krw"]):
         raise Refused("lookup_unknown")
+    return kind, payment
+
+
+def _ask_toss(order: str, ledger: dict[str, Any]) -> _Toss:
+    """취소가 확인된 응답만 돌려준다."""
+    kind, payment = _lookup(order, ledger)
     status = str(payment.get("status") or "")
     if status not in _CANCEL_STATUSES:
         raise Refused("not_canceled_at_toss" if status in _NO_CHANGE_STATUSES else "lookup_unknown")
@@ -119,6 +141,19 @@ def _ask_toss(order: str, ledger: dict[str, Any]) -> _Toss:
     if total is None:
         raise Refused("lookup_unknown")
     return _Toss(kind, total, _last_canceled_at(payment["cancels"]))
+
+
+def _ask_review(order: str, ledger: dict[str, Any]) -> _Toss | None:
+    """승인 또는 취소가 확인된 응답. 표시가 꺼져 있으면 끌 것이 없어 묻지 않는다."""
+    if not ledger["review_needed"]:
+        return None
+    kind, payment = _lookup(order, ledger)
+    total = None
+    if kind in _ELIGIBLE["review-off"][0]:
+        total = billing_report._consistent_cancel_total(payment, str(payment.get("status") or ""))
+    if total is None:
+        raise Refused("lookup_unknown")
+    return _Toss(kind, total, None)
 
 
 def _last_canceled_at(cancels: list[dict]) -> datetime | None:
@@ -165,6 +200,17 @@ def _choose(db, order: str, ledger: dict[str, Any], plan: _Plan, access: str | N
     return plan._replace(access=access)
 
 
+def _check_review(ledger: dict[str, Any], toss: _Toss | None) -> None:
+    """토스와 원장의 상태·누적 취소액이 같을 때만 지나간다. 총액은 _lookup에서, 전액 여부는 취소 합 판정에서 봤다."""
+    if toss is None:
+        return
+    recorded = int(ledger["cancel_total_krw"])
+    if toss.total > recorded:
+        raise Refused("refund_not_applied")
+    if toss.total != recorded or toss.status != ledger["status"]:
+        raise Refused("lookup_unknown")
+
+
 def _other_payment_covers(db, order: str, ledger: dict[str, Any]) -> bool:
     """같은 회원의 다른 유효 결제가 지금 기간을 받치는가."""
     return bool(
@@ -204,6 +250,14 @@ def _refund_phrase(prefix, order, ledger, sub, toss: _Toss, plan: _Plan, access:
     return _phrase(prefix, "refund-apply", order, ledger, sub, plan.n, toss.status, toss.total, access)
 
 
+def _review_phrase(prefix, order, ledger, sub, toss: _Toss | None, why: str) -> str:
+    return _phrase(
+        prefix, "review-off", order, ledger, sub, int(ledger["review_needed"]),
+        *((None, None) if toss is None else (toss.status, toss.total)), why,
+        None if sub is None else admin._iso(sub["next_billing_at"]),
+    )
+
+
 def _head(command: str, order: str, ledger: dict[str, Any]) -> dict[str, Any]:
     return {
         "ok": True, "command": command, "committed": False,
@@ -217,7 +271,29 @@ def _subscription(sub: dict[str, Any] | None) -> dict[str, Any]:
     return {"status": sub["status"], "cancel_at_period_end": sub["cancel_at_period_end"]}
 
 
+def _billing(ledger: dict[str, Any], sub: dict[str, Any] | None, *, turns_off: bool) -> dict[str, Any]:
+    """청구에 관한 지금 값. 표시가 꺼지면 다음 갱신 작업에서 바로 청구될 수 있으면 경고를 더한다."""
+    if sub is None:
+        return {"billing": None}
+    due = sub["next_billing_at"]
+    body: dict[str, Any] = {
+        "billing": {"next_billing_at": admin._iso(due), "has_key": sub["has_key"], "other_locks": ledger["other_locks"]},
+    }
+    if (
+        turns_off and not ledger["other_locks"] and sub["has_key"]
+        and sub["status"] in ("active", "pending") and not sub["cancel_at_period_end"]
+        and due is not None and timedelta(0) <= datetime.now(timezone.utc) - due <= ws.OVERDUE_LIMIT
+    ):
+        body["charge_warning"] = "due_within_48h"
+    return body
+
+
 def _refund_body(order, before, after, sub, toss: _Toss, plan: _Plan) -> dict[str, Any]:
+    # 이 반영으로 표시가 꺼지는가. 끄는 조건은 payment_ledger.record_cancel과 같다.
+    turns_off = (
+        bool(plan.n) and before["review_needed"] and plan.access != "revoke"
+        and (toss.status == "canceled" or before["period_end"] is not None)
+    )
     body = {
         **_head("refund-apply", order, before),
         "ledger": {"from": before["status"], "to": toss.status, "cancel_total_krw": toss.total},
@@ -225,9 +301,25 @@ def _refund_body(order, before, after, sub, toss: _Toss, plan: _Plan) -> dict[st
         "access": plan.access,
         "review_needed": after["review_needed"],
         "subscription": _subscription(sub),
+        **_billing(after, sub, turns_off=turns_off),
     }
     if not plan.n:
         body["reason"] = "already_applied"
+    return body
+
+
+def _review_body(order, before, after, sub, toss: _Toss | None, why: str) -> dict[str, Any]:
+    body = {
+        **_head("review-off", order, before),
+        "ledger": {"status": before["status"], "cancel_total_krw": before["cancel_total_krw"]},
+        "toss_status": None if toss is None else toss.status,
+        "review_needed": after["review_needed"],
+        "why": why,
+        "subscription": _subscription(sub),
+        **_billing(after, sub, turns_off=before["review_needed"]),
+    }
+    if not before["review_needed"]:
+        body["reason"] = "not_flagged"
     return body
 
 
@@ -260,6 +352,15 @@ def _preview_refund(order, ledger, sub, toss, plan: _Plan, access, prefix: str) 
     if plan.access == "choice_required":
         return {**body, "needs": "--revoke 또는 --keep-access"}
     return {**body, "confirm": _refund_phrase(prefix, order, ledger, sub, toss, plan, access)}
+
+
+def _preview_review(order, ledger, sub, toss: _Toss | None, why: str, prefix: str) -> dict[str, Any]:
+    """review_needed는 지금 값이다."""
+    _check_review(ledger, toss)
+    return {
+        **_review_body(order, ledger, ledger, sub, toss, why), "will_change": int(ledger["review_needed"]),
+        "confirm": _review_phrase(prefix, order, ledger, sub, toss, why),
+    }
 
 
 # ---------------------------------------------------------------- 반영
@@ -340,7 +441,32 @@ def _apply_refund(engine, order, seen, toss: _Toss, access, prefix, confirm, sta
     }
     if plan.access == "revoke":
         body["key_left"] = _drop_key(engine, int(sub["id"]))
+        body["billing"]["has_key"] = body["key_left"]
     return body
+
+
+def _apply_review(engine, order, seen, toss: _Toss | None, why, prefix, confirm, state) -> dict[str, Any]:
+    with _Writing(engine, seen["user_id"], state) as tx:
+        ledger, sub = _load(tx.conn, "review-off", order, lock=True)
+        try:
+            _check_review(ledger, toss)
+        except Refused:
+            # 미리보기는 맞을 때만 문구를 준다. 이 명령의 문구를 들고 왔으면 그 뒤에 바뀐 것이다.
+            if confirm.startswith(f"{prefix}REVIEW-OFF sub="):
+                raise Refused("state_changed") from None
+            raise
+        if _review_phrase(prefix, order, ledger, sub, toss, why) != confirm:
+            raise Refused("state_changed")
+        after, after_sub, n = ledger, sub, int(ledger["review_needed"])
+        if n:
+            if not payment_ledger.turn_review_off(
+                tx.conn, order, status=ledger["status"], cancel_total_krw=int(ledger["cancel_total_krw"]),
+                why=why, at=datetime.now(timezone.utc), actor=ACTOR,
+            ):
+                raise Refused("state_changed")
+            after, after_sub = _load(tx.conn, "review-off", order)
+            tx.commit()
+    return {**_review_body(order, ledger, after, after_sub, toss, why), "committed": bool(n), "changed": n}
 
 
 def _write(db, order: str, ledger: dict[str, Any], toss: _Toss, plan: _Plan, at: datetime) -> None:

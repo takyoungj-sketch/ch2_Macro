@@ -23,9 +23,10 @@ from app.platform.billing_period import KST
 from app.platform.db import _normalize_url
 from app.platform.toss_client import toss_configured
 
-COMMANDS = ("block", "block-all", "leftover-keys", "drop-key", "refund-hold", "refund-apply")
+COMMANDS = ("block", "block-all", "leftover-keys", "drop-key", "refund-hold", "refund-apply", "review-off")
 SINGLE = frozenset({"block", "drop-key"})
-ORDER = frozenset({"refund-hold", "refund-apply"})
+ORDER = frozenset({"refund-hold", "refund-apply", "review-off"})
+WHYS = ("no-refund", "late-signal")  # review-off의 이유
 _LOCK_TIMEOUT = "3s"  # block·block-all이 행 잠금·표 잠금을 기다리는 상한
 _BUSY_CODES = frozenset({"55P03", "40P01"})  # 잠금 상한을 넘김, 교착으로 끊김. 둘 다 전부 되돌아간다
 
@@ -57,12 +58,12 @@ class _State:
 
 def run(
     command: str, *, sub: int | None = None, apply: bool = False, confirm: str | None = None,
-    order: str | None = None, access: str | None = None,
+    order: str | None = None, access: str | None = None, why: str | None = None,
 ) -> dict[str, Any]:
     """명령 하나를 처리하고 출력할 값을 돌려준다. 예외를 밖으로 올리지 않는다."""
     state = _State()
     try:
-        body = _run(command, sub, apply, confirm, state, order, access)
+        body = _run(command, sub, apply, confirm, state, order, access, why)
     except Refused as exc:
         return {"ok": False, "command": command, "committed": False, "reason": exc.reason}
     except Exception as exc:  # noqa: BLE001 - 메시지에는 접속 정보나 값이 들어 있을 수 있어 종류만 남긴다
@@ -74,11 +75,13 @@ def run(
 
 def _run(
     command: str, sub: int | None, apply: bool, confirm: str | None, state: _State,
-    order: str | None = None, access: str | None = None,
+    order: str | None = None, access: str | None = None, why: str | None = None,
 ) -> dict[str, Any]:
     if command not in COMMANDS or (command in SINGLE) != (sub is not None):
         raise Refused("bad_arguments")
     if (command in ORDER) != (order is not None) or (access is not None and command != "refund-apply"):
+        raise Refused("bad_arguments")
+    if (why not in WHYS) if command == "review-off" else (why is not None):
         raise Refused("bad_arguments")
     if command == "leftover-keys" and apply:
         raise Refused("read_only_command")
@@ -88,7 +91,7 @@ def _run(
         raise Refused("confirm_required")
     if command == "block-all" and ws.billing_gate() != "paused":
         raise Refused("billing_not_paused")
-    if command in ("drop-key", "refund-apply") and not toss_configured():
+    if command in ("drop-key", "refund-apply", "review-off") and not toss_configured():
         raise Refused("toss_unconfigured")
     url, prefix = _destination()
     if apply and not confirm.startswith(prefix):
@@ -99,7 +102,7 @@ def _run(
         if command in ORDER:
             from app.platform import billing_refund_orders  # 그쪽이 이 모듈을 쓰므로 부를 때 가져온다
 
-            return billing_refund_orders.run(engine, command, order, access, prefix, confirm, state)
+            return billing_refund_orders.run(engine, command, order, access, why, prefix, confirm, state)
         if not apply:
             return _preview(engine, command, sub, prefix)
         if command == "drop-key":

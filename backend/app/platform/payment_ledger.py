@@ -392,6 +392,40 @@ def record_cancel(
     return result.rowcount == 1
 
 
+def turn_review_off(
+    db: Session, order_id: str, *, status: str, cancel_total_krw: int, why: str, at: datetime, actor: str
+) -> bool:
+    """토스와 원장이 맞는 것을 확인한 주문의 확인 필요만 끈다. 상태·금액·보관 기한은 그대로 둔다.
+
+    확인할 때 본 상태·취소 합과 지금 행이 같아야 한다. 이용기간을 못 넣은 승인·부분 취소는 끄지 않는다.
+    """
+    result = db.execute(
+        text(
+            """
+            UPDATE payment_ledger
+            SET review_needed = FALSE,
+                history = history || jsonb_build_array(jsonb_build_object(
+                    'at', CAST(:at_text AS text), 'from', status, 'to', status,
+                    'reason', 'review_off', 'why', CAST(:why AS text), 'basis', 'lookup',
+                    'actor', CAST(:actor AS text)
+                )),
+                updated_at = now()
+            WHERE order_id = :oid AND review_needed
+              AND status = :status AND COALESCE(cancel_total_krw, 0) = :total
+              AND (
+                status = 'canceled'
+                OR (status IN ('approved', 'partial_canceled') AND period_end IS NOT NULL)
+              )
+            """
+        ),
+        {
+            "oid": order_id, "status": status, "total": int(cancel_total_krw), "why": why,
+            "at_text": _stamp(at), "actor": actor,
+        },
+    )
+    return result.rowcount == 1
+
+
 def flag_approval_after_void(db: Session, order_id: str, *, at: datetime, basis: str, actor: str = "system") -> None:
     """void 주문의 승인 확인. 상태·이용기간은 바꾸지 않는다."""
     _flag_approval_after_void(db, order_id, at=at, basis=basis, actor=actor)
