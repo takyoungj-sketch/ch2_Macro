@@ -705,6 +705,8 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
             granted = _grant(db, row, order_id, payment=payment, basis="lookup", now=now)
             return "approved" if granted else "unknown"
         if kind == "declined":
+            if payment.get("status") == "CANCELED":
+                return _close_canceled(db, row, order_id, payment, basis="lookup", now=now)
             if _mark_past_due(db, row, order_id, basis="lookup", code=_failure_code(payment), now=now):
                 _drop_billing_key(db, sub_id, billing_key)
             return "declined"
@@ -737,6 +739,8 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
             granted = _grant(db, row, order_id, payment=payment, basis="charge_response", now=now)
             return "approved" if granted else "unknown"
         if charged == "declined":
+            if payment.get("status") == "CANCELED":
+                return _close_canceled(db, row, order_id, payment, basis="charge_response", now=now)
             if _mark_past_due(db, row, order_id, basis="charge_response", code=_failure_code(payment), now=now):
                 _drop_billing_key(db, sub_id, billing_key)
             return "declined"
@@ -840,11 +844,14 @@ def _mark_unknown(db: Session, order_id: str, now: datetime, *, basis: str, reas
 
 
 def _failure_code(payment: dict | None) -> str:
-    """실패 코드만 뽑는다. 없으면 결제 상태값을 쓴다."""
+    """원장에 적을 실패 코드. 아는 코드만 그대로 쓰고, 아니면 결제 상태값이다. 바깥 값은 남기지 않는다."""
     data = payment or {}
     failure = data.get("failure")
     code = failure.get("code") if isinstance(failure, dict) else None
-    return str(code or data.get("status") or "declined")
+    if isinstance(code, str) and code in _DECLINE_CODES:
+        return code
+    status = data.get("status")
+    return status if status in ("ABORTED", "EXPIRED") else "declined"
 
 
 def _approved_at(payment: dict | None, fallback: datetime) -> datetime:
@@ -946,6 +953,86 @@ def _mark_past_due(db: Session, row, order_id: str, *, basis: str, code: str, no
     return updated.rowcount == 1
 
 
+def _close_canceled(db: Session, row, order_id: str, payment: dict, *, basis: str, now: datetime) -> str:
+    """승인된 뒤 전액 취소된 결제. 구독은 실패처럼 past_due로 끝내고, 원장에는 승인과 전액 취소를 적는다.
+
+    구독과 원장은 한 트랜잭션이다. 전액 취소로 확인되지 않거나 하나라도 어긋나면 아무것도 닫지 않고 미확정으로 둔다.
+    """
+    sub_id = int(row["id"])
+    period_end = db.execute(
+        text("SELECT period_end FROM payment_ledger WHERE order_id = :oid"), {"oid": order_id}
+    ).scalar()
+    db.rollback()
+    if period_end is not None:
+        _log.warning("BILLING_REVIEW canceled_after_grant sub_id=%s order=%s", sub_id, order_label(order_id))
+        return "blocked"
+    closed = ended = False
+    if _is_full_cancel(payment, order_id):
+        payment_key = payment.get("paymentKey")
+        try:
+            updated = db.execute(
+                text(
+                    """
+                    UPDATE subscriptions
+                    SET status = 'past_due', updated_at = now()
+                    WHERE id = :sid AND status = :status AND next_billing_at = :due
+                    """
+                ),
+                {"sid": sub_id, "status": row["status"], "due": row["next_billing_at"]},
+            )
+            payment_ledger.record_grant_failed(
+                db, order_id, at=now, basis=basis, reason="grant_failed_canceled",
+                payment_key=str(payment_key) if payment_key else None, approved_at=_approved_at(payment, now),
+            )
+            payment_ledger.record_cancel(
+                db, order_id, to_status="canceled", cancel_total_krw=PRICE_KRW,
+                canceled_at=_last_canceled_at(payment, now), at=now, basis=basis, actor="system",
+            )
+            # 이미 전액 취소로 적힌 행이면 위 두 함수는 아무것도 바꾸지 않는다. 바꾼 수가 아니라 끝 상태를 본다.
+            ledger = db.execute(
+                text("SELECT status, cancel_total_krw, review_needed FROM payment_ledger WHERE order_id = :oid"),
+                {"oid": order_id},
+            ).first()
+            closed = ledger is not None and tuple(ledger) == ("canceled", PRICE_KRW, False)
+            if closed:
+                db.commit()
+                ended = updated.rowcount == 1
+            else:
+                db.rollback()
+        except Exception as exc:  # noqa: BLE001 - 되돌리고 미확정으로 남긴다. 다음 실행이 다시 조회한다
+            closed = False
+            db.rollback()
+            _log.error("billing cancel close failed sub_id=%s type=%s", sub_id, type(exc).__name__)
+    if not closed:
+        _mark_unknown(db, order_id, now, basis=basis, reason="canceled_unconfirmed")
+        _warn_if_stale(sub_id, order_id, aware(row["next_billing_at"]), now)
+        return "unknown"
+    if ended:
+        _drop_billing_key(db, sub_id, str(row["toss_billing_key"] or ""))
+    return "declined"
+
+
+def _is_full_cancel(payment: dict, order_id: str) -> bool:
+    """이 주문의 10,000원이 전액 취소됐다고 앞뒤가 맞게 답했는가."""
+    from app.platform import billing_report  # 그쪽이 이 모듈을 쓰므로 부를 때 가져온다
+
+    total = payment.get("totalAmount")
+    return (
+        payment.get("orderId") in (None, "", order_id)
+        and type(total) is int
+        and total == PRICE_KRW
+        and billing_report._consistent_cancel_total(payment, "CANCELED") == PRICE_KRW
+    )
+
+
+def _last_canceled_at(payment: dict, fallback: datetime) -> datetime:
+    """가장 늦은 취소 시각. 항목 순서를 믿지 않는다. 하나라도 읽지 못하면 fallback."""
+    try:
+        return max(aware(datetime.fromisoformat(str(item["canceledAt"]))) for item in payment["cancels"])
+    except (KeyError, ValueError):
+        return fallback
+
+
 def _mark_expired(
     db: Session,
     row,
@@ -1020,4 +1107,4 @@ def _drop_billing_key(db: Session, sub_id: int, billing_key: str) -> None:
 
 def _warn_if_stale(sub_id: int, order_id: str, due: datetime, now: datetime) -> None:
     if due <= now - timedelta(hours=24):
-        _log.warning("billing result unknown for over 24h sub_id=%s order_id=%s", sub_id, order_id)
+        _log.warning("billing result unknown for over 24h sub_id=%s order_id=%s", sub_id, order_label(order_id))
