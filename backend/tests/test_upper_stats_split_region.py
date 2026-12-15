@@ -139,3 +139,69 @@ def test_given_region_where_is_shared_without_reading_history_again(monkeypatch,
     _by_year_upper_pair(db, **kw)
     assert db.count("region_code_history") == 1
     assert sum(kw["region_where"][0] in sql for sql in db.calls) == 2
+
+
+# ---- 시 묶음(city): 든 시군구들의 조건을 합친다 ----------------------------------------
+
+
+def bucket(monkeypatch, *sigungu):
+    monkeypatch.setattr(upper_stats, "_sigungu_codes_for_city_bucket", lambda *a: list(sigungu))
+
+
+def test_city_without_old_codes_keeps_the_same_condition(monkeypatch):
+    bucket(monkeypatch, "90211", "90212")
+    db = FakeDb({}, ["9021110100"])
+    assert _tx_where_for_level(db, "city", "90210") == (
+        "sigungu_code IN (:c0, :c1)", {"c0": "90211", "c1": "90212"},
+    )
+
+
+def test_city_collects_every_old_code_once(monkeypatch):
+    """나뉜 옛 코드는 낱개로, 통째로 온 옛 코드는 앞자리로. 이력은 구가 몇이든 한 번 읽는다."""
+    bucket(monkeypatch, "90110", "90120", "90130")
+    history = {**THREE_WAY, "9030010100": "9011030100"}
+    db = FakeDb(history, list(THREE_WAY.values()))
+    prefixes, old = _ledger_codes_for_level(db, "city", "90110")
+    assert (prefixes, old) == (["90110", "90120", "90130", "90300"], sorted(THREE_WAY))
+    assert db.count("region_code_history") == 1
+
+
+def test_city_leaves_out_old_codes_that_went_to_another_city(monkeypatch):
+    """옛 90100 의 한 조각(9012…)이 묶음 밖으로 갔으면 그 거래는 잡지 않는다."""
+    bucket(monkeypatch, "90110", "90130")
+    assert _ledger_codes_for_level(FakeDb(THREE_WAY), "city", "x") == (
+        ["90110", "90130"], ["9010010100", "9010010200", "9010025021"],
+    )
+
+
+def test_city_move_between_its_own_sigungu_is_not_listed_twice(monkeypatch):
+    """묶음 안의 구끼리 주고받은 법정동은 이미 앞자리로 잡힌다."""
+    bucket(monkeypatch, "90110", "90120")
+    db = FakeDb({"9012010500": "9011010500"}, ["9012010100", "9011010500"])
+    assert _ledger_codes_for_level(db, "city", "x") == (["90110", "90120"], [])
+
+
+@pytest.mark.parametrize("level,code,used", [("city", "90100", "90100"), ("sigungu", "90100", "90110")])
+def test_city_code_is_not_translated_as_an_old_sigungu_code(monkeypatch, level, code, used):
+    """묶음 번호가 옛 시군구 코드와 같은 숫자여도 그대로 쓴다. 다른 레벨은 새 코드로 바꾼다."""
+    month = date(2026, 11, 1)
+    monkeypatch.setattr(upper_stats, "_ensure_upper_table", lambda db: None)
+    monkeypatch.setattr(upper_stats, "resolve_to_canonical", lambda db, codes: ["90110"])
+    monkeypatch.setattr(upper_stats, "_resolve_as_of", lambda db, **kw: month)
+    monkeypatch.setattr(upper_stats, "_region_code_in_catalog", lambda *a: True)
+    monkeypatch.setattr(upper_stats, "_region_name", lambda *a: "가짜시")
+    monkeypatch.setattr(
+        upper_stats, "attach_population_year_end_for_upper_level", lambda db, **kw: kw["items"]
+    )
+    bucket(monkeypatch, "90110", "90120", "90130")
+    db = FakeDb(THREE_WAY)
+    res = upper_stats.get_upper_stats(
+        level=level, code=code, window_years=5, as_of_month=None,
+        matrix_mode="category", row_axis=None, db=db,
+    )
+    assert res.region_code == used
+    ledger = [sql for sql in db.calls if "FROM land_transactions" in sql]
+    assert len(ledger) == 2  # 사전집계가 없어 폴백과 연도별 표가 한 번씩
+    want = "(sigungu_code IN (:c0, :c1, :c2) OR" if level == "city" else "(sigungu_code IN (:tx0) OR"
+    assert all(want in sql for sql in ledger)
+    assert db.count("region_code_history") == 1
