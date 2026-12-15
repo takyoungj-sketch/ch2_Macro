@@ -22,7 +22,9 @@ import app.ai2_screen.router as ai2_router
 from app.ai2_screen import land_matrix, land_query, land_text
 from app.ai2_screen.final_check import identifier_rules
 from app.ai2_screen.provider import ProviderResult
+from app.ai2_screen.schemas import AnswerEvidence
 from app.ai2_screen.usage import UsageRecord
+from app.ai2_screen.verify import verify_answer
 from app.config import settings
 from app.db import get_db
 from app.jimok_group import JIMOK_GROUP_ORDER
@@ -340,6 +342,37 @@ def test_answer_numbers_match_cells_beyond_the_screen_limit_and_years(ai2, basic
     assert not any("2019" in value or "12.3" in value for value in verification["unsupported_numbers"])
     assert any("4,321.9" in value for value in verification["unsupported_numbers"])
     assert len(ai2.section("매트릭스 셀")) == 130
+
+
+_DATED = "2021년 12월 1일~2026년 11월 30일 계약분"
+
+
+@pytest.mark.parametrize("answer, unsupported", [
+    (f"전체 합계 1,215건: {_DATED}을 대상으로 한 롤링 5년 매트릭스의 합계입니다.", []),
+    (f"{_DATED}의 2주 대 평균은 250.0만원/㎡, 중위는 249.0만원/㎡입니다.", []),
+    ("2026-11-30까지의 계약에서 계관 대는 1건, 33.3만원/㎡입니다.", []),
+    (f"{_DATED}의 2주 대 평균은 777.7만원/㎡이고 4,444건, 롤링 9년입니다.", ["777.7만원/㎡", "4,444", "9년"]),
+    (f"{_DATED}은 1,215건이고 평균은 250.0만원/㎡, 최대는 888.8만원/㎡입니다.", ["888.8만원/㎡"]),
+])
+def test_numbers_next_to_a_date_are_checked_against_the_matrix(ai2, basic, answer, unsupported):
+    response = _basic()
+    basic(response)
+    ai2.answer = answer
+    verification = ai2.ask(_browser(response), _basic_scope()).json()["verification"]
+    assert verification["unsupported_numbers"] == unsupported
+    kinds = {span["kind"] for span in verification["number_spans"]}
+    assert kinds <= {"evidence_match", "unsupported"}
+    assert verification["status"] == ("warning" if unsupported else "pass")
+
+
+def test_dated_numbers_still_need_a_row_when_the_screen_has_transactions():
+    """거래 행이 있는 화면은 조회 결과가 0행이어도 날짜 옆 단가를 화면 숫자로 맞추지 않는다."""
+    answer = "2026-11-30 거래의 단가는 250.0만원/㎡입니다."
+    for evidence, unsupported in (
+        (AnswerEvidence(numbers=[250.0], years=[]), ["250.0만원/㎡"]),
+        (AnswerEvidence(numbers=[250.0], years=[], has_transactions=False), []),
+    ):
+        assert verify_answer(answer, evidence, rows={})[0].unsupported_numbers == unsupported
 
 
 def test_filtered_text_follows_the_executed_request(ai2, filtered):

@@ -137,6 +137,7 @@ def answer_evidence(data: LandScreenData) -> AnswerEvidence:
         numbers=[float(number) for number in numbers],
         years=sorted(float(year) for year in years),
         category_labels=[{"rows": view.rows, "cols": view.cols, "zones": sorted(zones)}],
+        has_transactions=False,
     )
 
 
