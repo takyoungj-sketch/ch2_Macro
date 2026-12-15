@@ -11,6 +11,7 @@ import {
 } from "./constants/tierPickLimits";
 import { getDefaultPaidSelectedYears } from "./constants/paidFilters";
 import { landPickIsSingle } from "./regionPickMode";
+import type { Ai2LandEvidence } from "@ch2/ai2-screen/landEvidence";
 import type {
   FreeStatsWindowYears,
   PaidAnalysisRequest,
@@ -101,6 +102,10 @@ interface AppState {
   paidAnalysisStartedAt: number | null;
   /** 마지막 필터 분석이 사용한 법정코드 스코프 안내(선조회 실패·kept 부분집합 등). 다음 실행 시작 시 비움 */
   paidFilteredAnalysisScopeNotice: string | null;
+
+  /** 지금 보이는 매트릭스 결과의 AI2 근거. 결과가 없거나 바뀌는 중이면 null. */
+  ai2LandEvidence: Ai2LandEvidence | null;
+  setAi2LandEvidence: (evidence: Ai2LandEvidence | null) => void;
 
   setViewMode: (m: ViewMode) => void;
   setRegionSegment: (idx: 0 | 1 | 2 | 3 | 4, value: string) => void;
@@ -223,6 +228,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   paidAnalysisRequestId: 0,
   paidAnalysisStartedAt: null,
   paidFilteredAnalysisScopeNotice: null,
+
+  ai2LandEvidence: null,
+  setAi2LandEvidence: (evidence) => set({ ai2LandEvidence: evidence }),
 
   setViewMode: (_m) =>
     set({

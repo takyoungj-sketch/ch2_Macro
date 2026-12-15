@@ -11,6 +11,7 @@ export default {
     "../shared/analysis-help/**/*.{js,ts,jsx,tsx}",
     "../shared/ai-assistant/**/*.{js,ts,jsx,tsx}",
     "../shared/ai2-entry/**/*.{js,ts,jsx,tsx}",
+    "../shared/ai2-screen/**/*.{js,ts,jsx,tsx}",
   ],
   theme: {
     extend: {

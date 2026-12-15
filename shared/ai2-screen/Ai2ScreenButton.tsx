@@ -9,6 +9,7 @@ type Ai2Response = {
   evidence?: {
     transactions?: { total?: number; sent?: number; screen_query?: number; fit?: number };
     images?: { count?: number };
+    blocks?: Array<{ name?: string; count?: number; status?: string }>;
   };
   verification?: {
     status?: string;
@@ -39,10 +40,22 @@ export default function Ai2ScreenButton({
   context,
   queryScope,
   transactionView,
+  intro = "복합 회귀 화면의 서버 근거와 거래 행을 사용합니다. 이미지는 저장하지 않습니다.",
+  placeholder = "이상해 보이는 거래가 있어?",
+  evidenceStatus,
+  showRowTable = true,
+  emptyNotice,
 }: {
   context: AiContextPayload | null;
   queryScope: Record<string, unknown>;
   transactionView?: Ai2TransactionView | null;
+  intro?: string;
+  placeholder?: string;
+  /** 답 아래 근거 상태 글. 없으면 복합 회귀 화면의 거래 행 상태. */
+  evidenceStatus?: (answer: Ai2Response) => string;
+  showRowTable?: boolean;
+  /** 화면 근거가 아직 없을 때의 안내. 주면 근거가 생길 때까지 묻기를 막는다. */
+  emptyNotice?: string;
 }) {
   const [enabled, setEnabled] = useState(false);
   const [open, setOpen] = useState(false);
@@ -141,13 +154,14 @@ export default function Ai2ScreenButton({
             </button>
           </div>
           <p className="mb-2 text-xs text-slate-500">
-            복합 회귀 화면의 서버 근거와 거래 행을 사용합니다. 이미지는 저장하지 않습니다.
+            {intro}
           </p>
+          {emptyNotice && !context ? <p className="mb-2 text-xs text-amber-700">{emptyNotice}</p> : null}
           <textarea
             className="input mb-2 w-full"
             rows={3}
             value={question}
-            placeholder="이상해 보이는 거래가 있어?"
+            placeholder={placeholder}
             onChange={(event) => setQuestion(event.target.value)}
             onPaste={onPaste}
           />
@@ -163,7 +177,7 @@ export default function Ai2ScreenButton({
               </button>
             ) : null}
           </div>
-          <button type="button" className="btn btn-primary text-xs" disabled={busy || !question.trim()} onClick={() => void ask()}>
+          <button type="button" className="btn btn-primary text-xs" disabled={busy || !question.trim() || (Boolean(emptyNotice) && !context)} onClick={() => void ask()}>
             {busy ? "분석 중" : "묻기"}
           </button>
           {error ? <pre className="mt-2 whitespace-pre-wrap text-xs text-red-600">{error}</pre> : null}
@@ -176,17 +190,22 @@ export default function Ai2ScreenButton({
               ))}
               <div>{renderAnswerMarkdown(answer.answer, answer.verification?.number_spans)}</div>
               <p className="text-xs text-slate-500">
-                [근거 상태] 거래 행 {answer.evidence?.transactions?.sent ?? 0}/{answer.evidence?.transactions?.total ?? 0}건 · 화면 조회{" "}
-                {answer.evidence?.transactions?.screen_query ?? "확인 불가"}건 · 적합{" "}
-                {answer.evidence?.transactions?.fit ?? "확인 불가"}건 · 이미지{" "}
-                {answer.evidence?.images?.count ?? 0}장 · 근거 일치 {answer.verification?.checked_numbers ?? 0}개 · 대조표 거래{" "}
-                {comparisonRows.length}건 · 근거 밖 {answer.verification?.unsupported_numbers?.length ?? 0}개 · 검증{" "}
-                {answer.verification?.status ?? "unknown"}
+                {evidenceStatus ? evidenceStatus(answer) : (
+                  <>
+                    [근거 상태] 거래 행 {answer.evidence?.transactions?.sent ?? 0}/{answer.evidence?.transactions?.total ?? 0}건 · 화면 조회{" "}
+                    {answer.evidence?.transactions?.screen_query ?? "확인 불가"}건 · 적합{" "}
+                    {answer.evidence?.transactions?.fit ?? "확인 불가"}건 · 이미지{" "}
+                    {answer.evidence?.images?.count ?? 0}장 · 근거 일치 {answer.verification?.checked_numbers ?? 0}개 · 대조표 거래{" "}
+                    {comparisonRows.length}건 · 근거 밖 {answer.verification?.unsupported_numbers?.length ?? 0}개 · 검증{" "}
+                    {answer.verification?.status ?? "unknown"}
+                  </>
+                )}
               </p>
               <p className="text-xs text-slate-400">
                 {answer.usage?.prompt_tokens ?? 0} tokens · {answer.usage?.estimated_krw ?? 0}원 ·{" "}
                 {answer.usage?.elapsed_ms ?? 0}ms
               </p>
+              {showRowTable ? (
               <details open className="rounded border border-slate-200 p-2 dark:border-slate-600">
                 <summary className="cursor-pointer text-xs font-medium">
                   대조표 거래 {comparisonRows.length}건
@@ -228,6 +247,7 @@ export default function Ai2ScreenButton({
                   <p className="mt-2 text-xs text-slate-500">대조표에 표시할 거래가 없습니다.</p>
                 )}
               </details>
+              ) : null}
               {answer.usage?.budget_warning ? (
                 <p className="text-xs text-amber-700">월 비용 5,000원 경고 구간입니다.</p>
               ) : null}

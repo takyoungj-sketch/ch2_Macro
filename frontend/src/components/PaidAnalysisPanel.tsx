@@ -42,6 +42,7 @@ import {
   landPeriodFromRequest,
   landRegionFullLabel,
 } from "../api/aiContext";
+import { ai2LandFilteredScope } from "@ch2/ai2-screen/landEvidence";
 
 export default function PaidAnalysisPanel() {
   const viewMode = useAppStore((s) => s.viewMode);
@@ -304,6 +305,13 @@ export default function PaidAnalysisPanel() {
       filtersChanged,
     });
   }, [result, aiRegionLabel, aiRegion.level, basicData?.as_of_month, basicData?.stats_reference_date, matrixMode, filtersChanged]);
+
+  const setAi2LandEvidence = useAppStore((s) => s.setAi2LandEvidence);
+  useEffect(() => {
+    if (status !== "success" || !result || !aiFilteredContext) return;
+    setAi2LandEvidence({ context: aiFilteredContext, queryScope: ai2LandFilteredScope(result.request) });
+    return () => setAi2LandEvidence(null);
+  }, [status, result, aiFilteredContext, setAi2LandEvidence]);
 
   const legendExplain = useMemo(() => buildMatrixLegendExplain(), []);
   const basicStatsExplain = useMemo(
