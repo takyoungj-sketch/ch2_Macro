@@ -84,15 +84,36 @@ def _ledger_prefixes_for_level(
     return sorted(prefixes)
 
 
+def _in_pred(column: str, codes: list[str], key: str) -> tuple[str, dict[str, str]]:
+    """`column IN (:key0, …)`. 낱개 바인드라 CHAR 열 그대로 비교돼 인덱스를 쓴다(`= ANY(text[])` 금지)."""
+    if not codes:
+        return "FALSE", {}
+    params = {f"{key}{i}": c for i, c in enumerate(codes)}
+    return f"{column} IN ({', '.join(f':{k}' for k in params)})", params
+
+
 def _tx_where_for_level(
     db: Session, level: RegionLevel, code: str
-) -> tuple[str, dict[str, list[str]]]:
+) -> tuple[str, dict[str, str]]:
+    """원장 지역 조건. 열을 감싸지 않아 인덱스를 쓴다. 규칙: docs/LAND_LEDGER_QUERY_PERF.md"""
     codes = _ledger_prefixes_for_level(db, level, code)
     if level == "sido":
-        return "sido_code = ANY(:tx_codes)", {"tx_codes": codes}
+        return _in_pred("sido_code", codes, "tx")
     if level == "sigungu":
-        return "sigungu_code = ANY(:tx_codes)", {"tx_codes": codes}
-    return "LEFT(beopjungri_code, 8) = ANY(:tx_codes)", {"tx_codes": codes}
+        return _in_pred("sigungu_code", codes, "tx")
+    # 읍면동: 앞 8자리가 같은 법정동 = 코드+00 ~ 코드+99. 8자리 숫자가 아니면 맞는 행이 없다.
+    parts: list[str] = []
+    params: dict[str, str] = {}
+    for c in codes:
+        if len(c) != 8 or not (c.isascii() and c.isdigit()):
+            continue
+        i = len(parts)
+        parts.append(f"beopjungri_code BETWEEN :txa{i} AND :txb{i}")
+        params[f"txa{i}"] = f"{c}00"
+        params[f"txb{i}"] = f"{c}99"
+    if not parts:
+        return "FALSE", {}
+    return (parts[0] if len(parts) == 1 else f"({' OR '.join(parts)})"), params
 
 
 def _ensure_upper_table(db: Session) -> None:
@@ -494,41 +515,52 @@ def _fetch_zone_cat_rows(
     ).fetchall()
 
 
-def _by_year_upper(
+def _yearly_stat(year: int, count, sum_price, sum_area) -> YearlyTradeStat:
+    """0건인 해는 원장에 행이 없는 해와 같은 값이다."""
+    cnt = int(count or 0)
+    if cnt == 0:
+        return YearlyTradeStat(year=year, count=0)
+    sp = float(sum_price)
+    sa = float(sum_area)
+    return YearlyTradeStat(
+        year=year,
+        count=cnt,
+        total_price_10k_sum=sp,
+        area_sqm_sum=sa,
+        unit_price_per_sqm=(sp / sa) if sa > 0 else None,
+    )
+
+
+def _by_year_upper_pair(
     db: Session,
     *,
     level: RegionLevel,
     code: str,
     period_start: date,
     period_end: date,
-) -> list[YearlyTradeStat]:
-    """land_transactions 의 region_level/code 별 contract_year 총계."""
-    y0 = date(period_start.year, 1, 1)
+) -> tuple[list[YearlyTradeStat], list[YearlyTradeStat]]:
+    """연도별 총계 두 벌(window = period_end 까지, calendar = 그 해 말까지)을 원장 1회 조회로 만든다."""
+    y0, y1 = int(period_start.year), int(period_end.year)
     if level == "city":
-        sgs = _sigungu_codes_for_city_bucket(db, code)
-        if not sgs:
-            out_empty = [
-                YearlyTradeStat(year=y, count=0)
-                for y in range(int(period_start.year), int(period_end.year) + 1)
-            ]
-            return attach_population_year_end_for_upper_level(
-                db, level=level, upper_code=code, items=out_empty
-            )
-        in_clause = ", ".join(f":c{i}" for i in range(len(sgs)))
-        params: dict = {f"c{i}": s for i, s in enumerate(sgs)}
-        params["d0"] = y0
-        params["d1"] = period_end
-        where = f"sigungu_code IN ({in_clause})"
+        where, params = _in_pred("sigungu_code", _sigungu_codes_for_city_bucket(db, code), "c")
     else:
-        where, tx_params = _tx_where_for_level(db, level, code)
-        params = {**tx_params, "d0": y0, "d1": period_end}
-    rows = db.execute(
+        where, params = _tx_where_for_level(db, level, code)
+    if level == "sido" and where != "FALSE":
+        # 인덱스 (sido_code, contract_year). contract_date 는 적재 때 contract_year 로 만들어 연도가 같다.
+        where += " AND contract_year BETWEEN :y0 AND :y1"
+        params = {**params, "y0": y0, "y1": y1}
+    rows = [] if where == "FALSE" else db.execute(
         text(
             f"""
             SELECT contract_year::int AS y,
-                   COUNT(*)::int AS cnt,
-                   COALESCE(SUM(total_price_10k), 0) AS sum_price,
-                   COALESCE(SUM(area_sqm), 0) AS sum_area
+                   COUNT(*) FILTER (WHERE contract_date <= :window_end)::int AS cnt_window,
+                   COALESCE(SUM(total_price_10k) FILTER (WHERE contract_date <= :window_end), 0)
+                       AS sum_price_window,
+                   COALESCE(SUM(area_sqm) FILTER (WHERE contract_date <= :window_end), 0)
+                       AS sum_area_window,
+                   COUNT(*)::int AS cnt_calendar,
+                   COALESCE(SUM(total_price_10k), 0) AS sum_price_calendar,
+                   COALESCE(SUM(area_sqm), 0) AS sum_area_calendar
             FROM land_transactions
             WHERE {where}
               AND is_valid IS TRUE
@@ -539,99 +571,26 @@ def _by_year_upper(
             ORDER BY contract_year
             """
         ),
-        params,
+        {**params, "window_end": period_end, "d0": date(y0, 1, 1), "d1": date(y1, 12, 31)},
     ).fetchall()
     y_map = {int(r.y): r for r in rows}
-    out: list[YearlyTradeStat] = []
-    for y in range(int(period_start.year), int(period_end.year) + 1):
-        r = y_map.get(y)
-        if r:
-            sp = float(r.sum_price)
-            sa = float(r.sum_area)
-            unit = (sp / sa) if sa > 0 else None
-            out.append(
-                YearlyTradeStat(
-                    year=y,
-                    count=int(r.cnt),
-                    total_price_10k_sum=sp,
-                    area_sqm_sum=sa,
-                    unit_price_per_sqm=unit,
-                )
-            )
-        else:
-            out.append(YearlyTradeStat(year=y, count=0))
-    return attach_population_year_end_for_upper_level(
-        db, level=level, upper_code=code, items=out
-    )
-
-
-def _by_year_upper_calendar_reference(
-    db: Session,
-    *,
-    level: RegionLevel,
-    code: str,
-    period_start: date,
-    period_end: date,
-) -> list[YearlyTradeStat]:
-    y0, y1 = int(period_start.year), int(period_end.year)
-    d0, d1 = date(y0, 1, 1), date(y1, 12, 31)
-    if level == "city":
-        sgs = _sigungu_codes_for_city_bucket(db, code)
-        if not sgs:
-            out_empty = [YearlyTradeStat(year=y, count=0) for y in range(y0, y1 + 1)]
-            return attach_population_year_end_for_upper_level(
-                db, level=level, upper_code=code, items=out_empty
-            )
-        in_clause = ", ".join(f":ca{i}" for i in range(len(sgs)))
-        params: dict = {f"ca{i}": s for i, s in enumerate(sgs)}
-        params["d0"] = d0
-        params["d1"] = d1
-        where = f"sigungu_code IN ({in_clause})"
-    else:
-        where, tx_params = _tx_where_for_level(db, level, code)
-        params = {**tx_params, "d0": d0, "d1": d1}
-
-    rows = db.execute(
-        text(
-            f"""
-            SELECT contract_year::int AS y,
-                   COUNT(*)::int AS cnt,
-                   COALESCE(SUM(total_price_10k), 0) AS sum_price,
-                   COALESCE(SUM(area_sqm), 0) AS sum_area
-            FROM land_transactions
-            WHERE {where}
-              AND is_valid IS TRUE
-              AND contract_date IS NOT NULL
-              AND contract_date >= :d0 AND contract_date <= :d1
-            GROUP BY contract_year
-            ORDER BY contract_year
-            """
-        ),
-        params,
-    ).fetchall()
-    y_map = {int(r.y): r for r in rows}
-    items: list[YearlyTradeStat] = []
+    window: list[YearlyTradeStat] = []
+    calendar: list[YearlyTradeStat] = []
     for y in range(y0, y1 + 1):
-        row = y_map.get(y)
-        if row and int(row.cnt or 0) > 0:
-            cnt = int(row.cnt)
-            sp = float(row.sum_price)
-            sa = float(row.sum_area)
-            unit = (sp / sa) if sa > 0 else None
-            items.append(
-                YearlyTradeStat(
-                    year=y,
-                    count=cnt,
-                    total_price_10k_sum=sp,
-                    area_sqm_sum=sa,
-                    unit_price_per_sqm=unit,
-                )
-            )
-        else:
-            items.append(YearlyTradeStat(year=y, count=0))
-    return attach_population_year_end_for_upper_level(
-        db, level=level, upper_code=code, items=items
+        r = y_map.get(y)
+        if r is None:
+            window.append(YearlyTradeStat(year=y, count=0))
+            calendar.append(YearlyTradeStat(year=y, count=0))
+            continue
+        window.append(_yearly_stat(y, r.cnt_window, r.sum_price_window, r.sum_area_window))
+        calendar.append(_yearly_stat(y, r.cnt_calendar, r.sum_price_calendar, r.sum_area_calendar))
+    # 지역·연도가 같으므로 연말 인구는 한 번만 구해 두 표에 넣는다.
+    window = attach_population_year_end_for_upper_level(
+        db, level=level, upper_code=code, items=window
     )
+    for w, c in zip(window, calendar):
+        c.population_year_end = w.population_year_end
+    return window, calendar
 
 
 @router.get(
@@ -729,14 +688,7 @@ def get_upper_stats(
             ),
         )
 
-    by_year = _by_year_upper(
-        db,
-        level=level,
-        code=code,
-        period_start=period_start,
-        period_end=period_end,
-    )
-    by_year_calendar_reference = _by_year_upper_calendar_reference(
+    by_year, by_year_calendar_reference = _by_year_upper_pair(
         db,
         level=level,
         code=code,

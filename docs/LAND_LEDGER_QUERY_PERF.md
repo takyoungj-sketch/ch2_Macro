@@ -41,6 +41,14 @@ pred, params = beopjungri_eq_or_in(codes, column="lt.beopjungri_code")
 rows = execute_expanding(db, f"SELECT ... WHERE {pred} ...", params).fetchall()
 ```
 
+**상위 지역(시도·시군구·읍면동, `upper_stats.py`):**
+
+```text
+금지: sido_code = ANY(:글자배열)          → CHAR 열이 text 로 바뀌어 인덱스를 못 쓴다
+금지: LEFT(beopjungri_code, 8) = ...     → 열을 감싸면(::text · btrim 포함) 인덱스를 못 쓴다
+허용: sido_code IN (:tx0, :tx1) · beopjungri_code BETWEEN '<8자리>00' AND '<8자리>99'
+```
+
 **롤링 모달 (`matrix-yearly`):**
 
 ```text

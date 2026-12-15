@@ -26,15 +26,23 @@ class TestUpperStatsLedgerExpand(unittest.TestCase):
         self.assertIn("43770256", prefixes)
         self.assertIn("43770340", prefixes)
 
-    def test_tx_where_uses_any_for_expanded_codes(self):
+    def test_tx_where_uses_code_ranges_for_expanded_codes(self):
         conn = MagicMock()
         conn.execute.return_value.fetchall.return_value = [
             MagicMock(from_code="4377034026", to_code="4377025626", change_type="code_reissue"),
         ]
         where, params = _tx_where_for_level(conn, "eupmyeondong", "43770256")
-        self.assertIn("ANY(:tx_codes)", where)
-        self.assertIn("43770340", params["tx_codes"])
-        self.assertIn("43770256", params["tx_codes"])
+        self.assertEqual(
+            where,
+            "(beopjungri_code BETWEEN :txa0 AND :txb0 OR beopjungri_code BETWEEN :txa1 AND :txb1)",
+        )
+        self.assertEqual(
+            params,
+            {
+                "txa0": "4377025600", "txb0": "4377025699",
+                "txa1": "4377034000", "txb1": "4377034099",
+            },
+        )
 
 
 if __name__ == "__main__":
