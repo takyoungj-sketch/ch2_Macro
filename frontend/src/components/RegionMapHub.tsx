@@ -38,6 +38,12 @@ import {
 } from "../utils/mapNeighborGate";
 import { boundsFromGeoJson, applySelectionFitBounds } from "../utils/mapFitBounds";
 import { MAP_ERROR_CLEAR_MS, mapErrorStateOf, type MapErrorState } from "../utils/mapErrorState";
+import {
+  bboxForScope,
+  isViewportTooWide,
+  viewportScopeKey,
+  type MapViewport,
+} from "../utils/mapViewport";
 import { paidSubSigunguSelectionsCount } from "../utils/regionTier";
 
 export type MapPanelMode = "normal" | "expanded" | "collapsed";
@@ -280,10 +286,17 @@ export default function RegionMapHub({
     return () => window.clearTimeout(timer);
   }, [mapErrorState]);
   const [mapReady, setMapReady] = useState(false);
-  /** Display SSOT — 현재 지도 viewport bbox (없으면 레거시 context 1회) */
-  const [viewBbox, setViewBbox] = useState<string | null>(null);
+  /** Display SSOT — 현재 지도 viewport. 잡은 선택과 묶어 두고, 선택이 다르면 쓰지 않는다. */
+  const [viewport, setViewport] = useState<MapViewport | null>(null);
+  /** 사용자가 움직여 한도를 넘긴 선택 키 — 안내 한 줄용 */
+  const [tooWideKey, setTooWideKey] = useState<string | null>(null);
   const viewBboxTimerRef = useRef<number | null>(null);
+  const settleTimerRef = useRef<number | null>(null);
   const lastFitKeyRef = useRef("");
+  /** 첫 이동이 끝난 선택 키 — 지금 선택과 같을 때만 viewport 를 넣는다. */
+  const settledKeyRef = useRef<string | null>(null);
+  /** 첫 이동 뒤 사용자가 직접 움직였는가(아직 viewport 판정에 쓰지 않은 것) */
+  const userMovedRef = useRef(false);
   const labelLayerRef = useRef<HTMLDivElement | null>(null);
   const labelNodesRef = useRef<Map<string, { el: HTMLSpanElement; lng: number; lat: number }>>(
     new Map(),
@@ -299,12 +312,42 @@ export default function RegionMapHub({
 
   const selectionKey = mapScope.selectedCodes.join(",");
 
+  const scopeKey = viewportScopeKey(mapScope.level, mapScope.selectedCodes);
+  const viewBbox = bboxForScope(viewport, scopeKey);
+  const mapCollapsed = mapPanelMode === "collapsed";
+  // 타이머·지도 이벤트가 늦게 불려도 지금 선택과 접힘 상태로 판정한다.
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
+  const mapCollapsedRef = useRef(mapCollapsed);
+  mapCollapsedRef.current = mapCollapsed;
+
+  const clearViewportTimers = useCallback(() => {
+    if (viewBboxTimerRef.current != null) window.clearTimeout(viewBboxTimerRef.current);
+    if (settleTimerRef.current != null) window.clearTimeout(settleTimerRef.current);
+    viewBboxTimerRef.current = null;
+    settleTimerRef.current = null;
+  }, []);
+
   useEffect(() => {
     // 선택 바뀌면 fit용으로 context 1회 → fit 후 viewport 로 전환
-    setViewBbox(null);
+    clearViewportTimers();
+    lastFitKeyRef.current = "";
+    settledKeyRef.current = null;
+    userMovedRef.current = false;
+    setViewport(null);
+    setTooWideKey(null);
     // 이전 선택에서 연 추가 메뉴는 닫는다.
     setContextMenu(null);
-  }, [selectionKey, mapScope.level]);
+  }, [scopeKey, clearViewportTimers]);
+
+  useEffect(() => clearViewportTimers, [clearViewportTimers]);
+
+  useEffect(() => {
+    // 첫 이동이 끝나기 전에 접으면 펼쳤을 때 실제 크기로 다시 이동한다.
+    if (!mapCollapsed || settledKeyRef.current === scopeKeyRef.current) return;
+    clearViewportTimers();
+    lastFitKeyRef.current = "";
+  }, [mapCollapsed, clearViewportTimers]);
 
   const configQ = useQuery({
     queryKey: ["map-config"],
@@ -312,22 +355,38 @@ export default function RegionMapHub({
     staleTime: 60_000,
   });
 
-  const syncViewportBbox = useCallback(() => {
+  const syncViewport = useCallback(() => {
     const map = mapRef.current?.getMap();
-    if (!map) return;
+    const key = scopeKeyRef.current;
+    if (!map || !mapScope.level || !key) return;
+    // 첫 이동이 끝나기 전이거나 접혀 있으면(400×300 으로 잡힘) 화면 범위를 쓰지 않는다.
+    if (settledKeyRef.current !== key || mapCollapsedRef.current) return;
+    const userMoved = userMovedRef.current;
+    userMovedRef.current = false;
+    let bbox: string;
     try {
-      setViewBbox(boundsToBboxParam(map.getBounds()));
+      bbox = boundsToBboxParam(map.getBounds());
     } catch {
-      /* ignore */
+      return;
     }
-  }, []);
+    if (isViewportTooWide(mapScope.level, bbox)) {
+      // 새로 요청하지 않고 그려진 경계를 둔다. 안내는 사용자가 움직여 넘겼을 때만.
+      if (userMoved) setTooWideKey(key);
+      return;
+    }
+    setTooWideKey(null);
+    setViewport({ key, bbox });
+  }, [mapScope.level]);
+  const syncViewportRef = useRef(syncViewport);
+  syncViewportRef.current = syncViewport;
 
-  const scheduleViewportBbox = useCallback(() => {
+  const scheduleViewport = useCallback(() => {
     if (viewBboxTimerRef.current != null) window.clearTimeout(viewBboxTimerRef.current);
     viewBboxTimerRef.current = window.setTimeout(() => {
-      syncViewportBbox();
+      viewBboxTimerRef.current = null;
+      syncViewportRef.current();
     }, 280);
-  }, [syncViewportBbox]);
+  }, []);
 
   const boundariesQ = useQuery({
     queryKey: [
@@ -491,15 +550,33 @@ export default function RegionMapHub({
     };
   }, [geojson, mapScope.level, mapScope.labels, selectedSet, selectedCanonSet, neighborGraphReady, neighborSelectableSet]);
 
-  // 선택은 바뀔 때만 fit. viewport 경계 재조회(dataUpdatedAt)로는 카메라를 되돌리지 않음.
-  const selectionFitKey = useMemo(
-    () => [mapScope.level, ...mapScope.selectedCodes].join("|"),
-    [mapScope.level, mapScope.selectedCodes],
+  const hasSelectedGeom = useMemo(
+    () =>
+      Boolean(
+        geojson?.features.some((f) => {
+          const code = featureAdminCode(f.properties as Record<string, unknown>, mapScope.level!);
+          if (!code) return false;
+          return selectedSet.has(code) || selectedCanonSet.has(canonAdminCode(mapScope.level, code));
+        }),
+      ),
+    [geojson, mapScope.level, selectedSet, selectedCanonSet],
   );
+  // 요청이 실패했거나 응답에 선택 도형이 없어 첫 이동을 할 수 없는 상태
+  const fitBlocked =
+    mapScope.hasSelection && !boundariesQ.isFetching && (boundariesQ.isError || !hasSelectedGeom);
 
-  const fitToSelection = useCallback(() => {
+  const handleViewEnd = (evt: { originalEvent?: unknown }) => {
+    if (evt.originalEvent) {
+      userMovedRef.current = true;
+      // 첫 이동을 할 수 없으면 사용자가 직접 움직인 화면부터 요청한다.
+      if (fitBlocked) settledKeyRef.current = scopeKey;
+    }
+    scheduleViewport();
+  };
+
+  const fitToSelection = useCallback((): boolean => {
     const map = mapRef.current?.getMap();
-    if (!map || !mapReady || !geojson || !mapScope.level) return;
+    if (!map || !mapReady || !geojson || !mapScope.level) return false;
 
     const selectedFeats = geojson.features.filter((f) => {
       const code = featureAdminCode(f.properties as Record<string, unknown>, mapScope.level!);
@@ -511,10 +588,10 @@ export default function RegionMapHub({
       features: selectedFeats.length > 0 ? selectedFeats : geojson.features,
     };
     const bounds = boundsFromGeoJson(targetFc);
-    if (!bounds) return;
+    if (!bounds) return false;
 
     const width = map.getContainer()?.clientWidth || containerRef.current?.clientWidth || 640;
-    applySelectionFitBounds(map, {
+    return applySelectionFitBounds(map, {
       bounds,
       containerWidthPx: width,
       level: mapScope.level,
@@ -524,38 +601,48 @@ export default function RegionMapHub({
     });
   }, [geojson, mapReady, mapScope.level, mapScope.selectedCodes, selectedSet, selectedCanonSet]);
 
+  // 선택은 바뀔 때만 fit. viewport 경계 재조회(dataUpdatedAt)로는 카메라를 되돌리지 않음.
   useEffect(() => {
-    if (!mapReady || !boundariesQ.isSuccess || !geojson?.features.length) return;
-    if (lastFitKeyRef.current === selectionFitKey) return;
-
-    const hasSelectedGeom = geojson.features.some((f) => {
-      const code = featureAdminCode(f.properties as Record<string, unknown>, mapScope.level!);
-      if (!code) return false;
-      return selectedSet.has(code) || selectedCanonSet.has(canonAdminCode(mapScope.level, code));
-    });
+    // 접혀 있으면 이동하지 않고, 펼치면 이 effect 가 다시 돈다.
+    if (!mapReady || mapCollapsed || !scopeKey) return;
     // 선택 polygon이 아직 없으면(뷰포트 응답만) fit 보류
-    if (mapScope.selectedCodes.length > 0 && !hasSelectedGeom) return;
+    if (!boundariesQ.isSuccess || !hasSelectedGeom) return;
+    if (lastFitKeyRef.current === scopeKey) return;
 
-    lastFitKeyRef.current = selectionFitKey;
-
+    let frame = 0;
     const t = window.setTimeout(() => {
-      window.requestAnimationFrame(() => {
-        fitToSelection();
-        window.setTimeout(() => syncViewportBbox(), 700);
+      frame = window.requestAnimationFrame(() => {
+        // 이동하는 동안(크기 조정 이벤트 포함)에는 화면 범위를 넣지 않는다.
+        settledKeyRef.current = null;
+        userMovedRef.current = false;
+        if (!fitToSelection()) {
+          // 이동을 못 했으면 기록하지 않고, 사용자가 움직인 화면은 받을 수 있게 열어 둔다.
+          settledKeyRef.current = scopeKey;
+          return;
+        }
+        lastFitKeyRef.current = scopeKey;
+        // 이동 이벤트가 없어도(이미 그 위치) 끝난 것으로 표시되게 타이머로 잰다.
+        clearViewportTimers();
+        settleTimerRef.current = window.setTimeout(() => {
+          settleTimerRef.current = null;
+          settledKeyRef.current = scopeKey;
+          // 아직 움직이는 중이면 moveend 가 이어서 요청한다.
+          if (!mapRef.current?.getMap().isMoving()) syncViewportRef.current();
+        }, 700);
       });
     }, 80);
-    return () => window.clearTimeout(t);
+    return () => {
+      window.clearTimeout(t);
+      window.cancelAnimationFrame(frame);
+    };
   }, [
-    selectionFitKey,
+    scopeKey,
     mapReady,
+    mapCollapsed,
     boundariesQ.isSuccess,
-    geojson,
+    hasSelectedGeom,
     fitToSelection,
-    syncViewportBbox,
-    mapScope.level,
-    mapScope.selectedCodes.length,
-    selectedSet,
-    selectedCanonSet,
+    clearViewportTimers,
   ]);
 
   useEffect(() => {
@@ -972,10 +1059,9 @@ export default function RegionMapHub({
               map?.dragRotate.disable();
               map?.touchPitch.disable();
               setMapReady(true);
-              scheduleViewportBbox();
             }}
-            onMoveEnd={() => scheduleViewportBbox()}
-            onZoomEnd={() => scheduleViewportBbox()}
+            onMoveEnd={handleViewEnd}
+            onZoomEnd={handleViewEnd}
             onContextMenu={handleContextMenu}
             onClick={handleMapClick}
             interactiveLayerIds={fillGeoJson ? ["region-fill", "region-outline"] : []}
@@ -1088,6 +1174,10 @@ export default function RegionMapHub({
         {boundariesQ.isFetching ? (
           <div className="absolute top-2 left-2 z-10 rounded bg-white px-2 py-1 text-[11px] text-slate-700 shadow">
             경계 불러오는 중…
+          </div>
+        ) : tooWideKey && tooWideKey === scopeKey ? (
+          <div className="absolute top-2 left-2 z-10 rounded bg-white px-2 py-1 text-[11px] text-slate-700 shadow">
+            지도를 확대하면 주변 경계가 표시됩니다.
           </div>
         ) : null}
         {!boundariesQ.isFetching && showNeighborStatus ? (
