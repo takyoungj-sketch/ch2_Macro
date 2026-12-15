@@ -123,6 +123,20 @@ class _DesignBundle:
     category_levels: dict[str, list[str]] = field(default_factory=dict)
 
 
+def _recompute_unit_price(df: pd.DataFrame) -> pd.DataFrame:
+    """원장 단가는 0.1만원 단위로 반올림돼 있어 총액 ÷ 면적으로 다시 계산한다.
+
+    총액이나 면적이 없는 행은 저장된 단가를 쓴다.
+    """
+    if "total_price_10k" not in df.columns:
+        return df
+    total = pd.to_numeric(df["total_price_10k"], errors="coerce")
+    area = pd.to_numeric(df["area_sqm"], errors="coerce")
+    stored = pd.to_numeric(df["unit_price_per_sqm"], errors="coerce")
+    usable = total.notna() & (area > 0)
+    return df.assign(unit_price_per_sqm=(total / area.where(usable)).where(usable, stored))
+
+
 def _prepare_df(rows: list[dict], req: "LandRegressionRequest") -> tuple[pd.DataFrame, list[str]]:
     warnings: list[str] = []
     needed = ["unit_price_per_sqm", "area_sqm", "contract_year"]
@@ -131,13 +145,20 @@ def _prepare_df(rows: list[dict], req: "LandRegressionRequest") -> tuple[pd.Data
         return pd.DataFrame(columns=needed), warnings
     if "id" in df.columns:
         df = df.sort_values("id", kind="stable").reset_index(drop=True)
+    df = _recompute_unit_price(df)
     df = df.dropna(subset=["unit_price_per_sqm", "area_sqm"])
     df["unit_price_per_sqm"] = df["unit_price_per_sqm"].astype(float)
     df["area_sqm"] = df["area_sqm"].astype(float)
     df["contract_year"] = df["contract_year"].astype(int)
 
+    positive = df["unit_price_per_sqm"] > 0
+    n_nonpositive = int((~positive).sum())
+    if n_nonpositive:
+        df = df[positive].copy()
+        warnings.append(f"단가 0 이하 거래 {n_nonpositive}건 제외")
+
     # 셀 원장 조회에서 이미 단가 IQR을 적용했다면 같은 기준을 다시 계산하지 않는다.
-    if req.exclude_outliers_iqr and not req.exclude_outlier:
+    if req.exclude_outliers_iqr and not req.exclude_outlier and len(df):
         px = df["unit_price_per_sqm"].values
         q1, q3 = np.percentile(px, 25), np.percentile(px, 75)
         iqr = q3 - q1
