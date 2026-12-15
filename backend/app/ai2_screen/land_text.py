@@ -128,8 +128,14 @@ def matrix_view(result: LandResult) -> MatrixView:
     return MatrixView(result, row_axis, matrix_mode, cells, rows, cols)
 
 
+# 기본통계는 마트·원장 재집계 모두 지분·이상치를 거르지 않고 해제 거래만 뺀다.
+# 근거: pipeline/build_stats_v2.py·build_upper_stats_v2.py, routers/free_v2.py·upper_stats.py의 거래 조건.
+_CANCELLED_EXCLUDED = "해제 거래 제외"
+_BASIC_CONDITIONS = ("지분거래 포함", "이상치 제외 안 함", _CANCELLED_EXCLUDED)
+
+
 def filter_conditions(request: PaidAnalysisRequest) -> list[str]:
-    """서버가 실제로 쓴 요청의 기간 말고 다른 조건. 화면 필터 이름을 쓴다."""
+    """서버가 실제로 쓴 요청의 기간 말고 다른 조건. 화면 필터 이름을 쓰고, 걸지 않은 조건도 적는다."""
     parts: list[str] = []
     for label, values in (
         ("용도지역", request.zone_types),
@@ -138,16 +144,15 @@ def filter_conditions(request: PaidAnalysisRequest) -> list[str]:
         ("면적구분", request.area_categories),
         ("거래유형", request.deal_types),
     ):
-        if values:
-            parts.append(f"{label} {'·'.join(values)}")
+        parts.append(f"{label} {'·'.join(values) if values else '전체'}")
     low, high = request.area_sqm_min, request.area_sqm_max
-    if low is not None or high is not None:
-        bounds = [f"{low:,g}㎡ 이상" if low is not None else "", f"{high:,g}㎡ 이하" if high is not None else ""]
-        parts.append("계약면적 " + " ".join(bound for bound in bounds if bound))
-    if request.exclude_partial:
-        parts.append("지분거래 제외")
-    if request.exclude_outlier:
-        parts.append(f"이상치 제외(IQR {request.outlier_iqr_multiplier:g}배)")
+    bounds = [f"{low:,g}㎡ 이상" if low is not None else "", f"{high:,g}㎡ 이하" if high is not None else ""]
+    parts.append("계약면적 " + (" ".join(bound for bound in bounds if bound) or "전체"))
+    parts.append("지분거래 " + ("제외" if request.exclude_partial else "포함"))
+    parts.append("이상치 제외" + (
+        f"(IQR {request.outlier_iqr_multiplier:g}배)" if request.exclude_outlier else " 안 함"
+    ))
+    parts.append(_CANCELLED_EXCLUDED)
     return parts
 
 
@@ -213,8 +218,10 @@ def build_text(
         "모드": mode,
     }
     outlier = False
-    if not view.basic:
-        state["필터 조건"] = [scrub_text(part) for part in filter_conditions(response.request)] or "없음"
+    if view.basic:
+        state["필터 조건"] = list(_BASIC_CONDITIONS)
+    else:
+        state["필터 조건"] = [scrub_text(part) for part in filter_conditions(response.request)]
         state["필터 입력 변경 후 미실행"] = (context.get("facts") or {}).get("filters_changed") is True
         outlier = response.request.exclude_outlier
     count = len(view.cells)
