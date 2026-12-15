@@ -8,8 +8,8 @@ import re
 from typing import Any
 
 from .claims import SIGNED_NUMBER, answer_groups, claims_in, linked_rows, matching_rows, parse_number, row_values
-from .model_input import sanitize_context_for_model
-from .schemas import Ai2NumberSpan, Ai2Verification, Ai2VerificationItem
+from .schemas import Ai2NumberSpan, Ai2Verification, Ai2VerificationItem, AnswerEvidence
+from .screen_facts import sanitize_context_for_model
 
 _ADJ_R2 = re.compile(rf"(?:조정\s*결정계수|조정\s*R\s*²|조정\s*R2|adjusted\s*R2)\D{{0,20}}?({SIGNED_NUMBER})", re.I)
 _R2 = re.compile(rf"(?:결정계수|R\s*²|R2)\D{{0,20}}?({SIGNED_NUMBER})", re.I)
@@ -103,18 +103,12 @@ def _numbers(value: Any) -> list[float]:
     return []
 
 
-def verify_answer(
-    answer: str,
-    context: dict[str, Any],
-    *,
-    rows: dict[int, dict] | None = None,
-) -> tuple[Ai2Verification, set[int]]:
+def built_answer_evidence(context: dict[str, Any]) -> AnswerEvidence:
+    """복합 회귀 화면 근거에서 답과 대조할 값을 꺼낸다."""
     model_context = sanitize_context_for_model(context)
     facts = model_context.get("facts") or {}
     values = _numbers(facts)
     primary = facts.get("primary") or {}
-    warning = primary.get("warning")
-    warning_claims = claims_in(warning) if isinstance(warning, str) else []
     scope = model_context.get("scope") or {}
     period = scope.get("period") or {}
     year_bounds = _numbers([period.get("contract_year_from"), period.get("contract_year_to")])
@@ -125,6 +119,31 @@ def verify_answer(
     as_of = period.get("as_of_month") or scope.get("as_of_month")
     if isinstance(as_of, str) and re.match(r"20\d{2}-", as_of):
         year_bounds.append(int(as_of[:4]))
+    return AnswerEvidence(
+        numbers=values,
+        years=year_bounds,
+        category_labels=[
+            facts.get("regression_category_labels"),
+            *(upper.get("category_labels") for upper in facts.get("screen_upper_refits") or []),
+        ],
+        primary=primary,
+    )
+
+
+def verify_answer(
+    answer: str,
+    evidence: AnswerEvidence | dict[str, Any],
+    *,
+    rows: dict[int, dict] | None = None,
+) -> tuple[Ai2Verification, set[int]]:
+    """어댑터가 넘긴 근거로 답의 숫자를 대조한다. dict는 복합 화면 근거로 읽는다."""
+    if not isinstance(evidence, AnswerEvidence):
+        evidence = built_answer_evidence(evidence)
+    values = evidence.numbers
+    year_bounds = evidence.years
+    primary = evidence.primary
+    warning = primary.get("warning")
+    warning_claims = claims_in(warning) if isinstance(warning, str) else []
     lookup = rows or {}
     row_numbers: set[int] = set()
     matched_rows: set[int] = set()
@@ -137,9 +156,8 @@ def verify_answer(
         offsets.append(offsets[-1] + (2 if ord(character) > 0xffff else 1))
 
     normalized, source = _normalize_math_numbers(answer)
-    normalized = _without_category_labels(normalized, facts.get("regression_category_labels"))
-    for upper in facts.get("screen_upper_refits") or []:
-        normalized = _without_category_labels(normalized, upper.get("category_labels"))
+    for labels in evidence.category_labels:
+        normalized = _without_category_labels(normalized, labels)
     for group in answer_groups(normalized):
         linked = linked_rows(group, lookup)
         anchored = any(claim.kind in ("date", "row") for claim in group)

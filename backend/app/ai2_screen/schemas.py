@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -110,3 +110,25 @@ class ScreenData:
     sensitive_values: tuple[str, ...]
     evidence_context: dict[str, Any]
     transaction_view: str | None
+
+
+@dataclass(frozen=True)
+class AnswerEvidence:
+    """답의 숫자를 대조할 근거. 화면 어댑터가 만든다."""
+
+    numbers: list[float]
+    years: list[float]
+    # 묶음 이름 -> 라벨 목록. 숫자가 든 라벨("2주")을 숫자로 읽지 않게 한다.
+    category_labels: list[dict[str, list[str]] | None] = field(default_factory=list)
+    # 회귀 화면의 결정계수·경고. 없으면 빈 값.
+    primary: dict[str, Any] = field(default_factory=dict)
+
+
+class ScreenLoadError(Exception):
+    """어댑터가 화면 자료를 만들지 못함. 모델을 부르지 않고 JSONL 한 줄을 남긴다."""
+
+    def __init__(self, status_code: int, error: str, detail: str) -> None:
+        super().__init__(error)
+        self.status_code = status_code
+        self.error = error
+        self.detail = detail

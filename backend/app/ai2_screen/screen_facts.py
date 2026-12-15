@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from .model_input import sanitize_context
+
 
 def _fields(names: str) -> dict:
     return dict.fromkeys(names.split())
@@ -186,3 +188,64 @@ def project_screen_facts(facts: dict) -> dict:
         if predictions:
             facts["screen_predictions"] = predictions
     return facts
+
+
+# 순서가 모델 글의 JSON 키 순서가 된다. 바꾸지 않는다.
+_MODEL_SCOPE_KEYS = (
+    "region_label",
+    "region_codes",
+    "asset_type",
+    "filters",
+    "region_level",
+    "region_code_count",
+    "period",
+    "as_of_month",
+    "stats_reference_date",
+)
+_MODEL_FACT_KEYS = (
+    "response_scale",
+    "regression_transforms",
+    "regression_reference_categories",
+    "scatter_tab",
+    "include_partial",
+    "partial_tx_count",
+    "primary",
+    "analysis_scope",
+    "partial_regressions",
+    "correlations",
+    "scatter_axis",
+    "comparisons",
+    "screen_residuals",
+    "screen_predictions",
+    "screen_upper_refits",
+    "screen_local_explore",
+    "screen_twin_explore",
+    "screen_regression_stale",
+    "regression_category_labels",
+)
+_MODEL_EXPLAIN_KEYS = (
+    "spec_id",
+    "spec_version",
+    "title",
+    "summary",
+    "formula",
+    "index_rule",
+    "reference",
+    "floor_groups",
+    "controls",
+    "interpretation",
+    "limitations",
+    "interpretation_hints",
+    "presets",
+)
+
+
+def sanitize_context_for_model(context: dict[str, Any]) -> dict[str, Any]:
+    """복합 화면 근거의 허용 키·투영으로 공통 비식별화를 부른다."""
+    return sanitize_context(
+        context,
+        scope_keys=_MODEL_SCOPE_KEYS,
+        fact_keys=_MODEL_FACT_KEYS,
+        explain_keys=_MODEL_EXPLAIN_KEYS,
+        project_facts=project_screen_facts,
+    )

@@ -70,6 +70,7 @@ def record(
     verification: str,
     error: str | None = None,
     sensitive_values: Iterable[str] = (),
+    blocked_rules: Iterable[str] = (),
 ) -> None:
     now = datetime.now(timezone.utc)
     sensitive_values = tuple(sensitive_values)
@@ -98,6 +99,9 @@ def record(
         "verification": verification,
         "error": redact(error or "", sensitive_values) if error else error,
     }
+    if blocked_rules:
+        # 최종 비식별 검사에 걸린 규칙 이름만. 걸린 글과 위치는 남기지 않는다.
+        row["blocked_rules"] = list(blocked_rules)
     path = _path(now)
     try:
         with _LOCK:
