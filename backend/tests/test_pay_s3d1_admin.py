@@ -373,6 +373,7 @@ def test_a_deadlock_victim_is_busy(cli, db, platform, monkeypatch, victim):  # n
     """FIX3: 단건이 행을 쥐고 멈춘 사이 일괄이 표를 잠그고 그 행을 기다린다. PostgreSQL이 한쪽을 끊는다.
 
     교착 검사는 기다리기 시작하고 1초(deadlock_timeout) 뒤 한 번 돈다. 고리가 생긴 뒤 검사한 쪽이 끊긴다.
+    두 대기가 몇 ms 차이로 시작하면 어느 쪽이 먼저 검사할지 정해지지 않으므로 사이를 벌린다.
     """
     _add(db, 1), _add(db, 2)
     single, everything = _confirm(cli, "block", "--sub", 1), _confirm(cli, "block-all")
@@ -385,17 +386,18 @@ def test_a_deadlock_victim_is_busy(cli, db, platform, monkeypatch, victim):  # n
     def act(conn):
         if threading.current_thread() is thread:
             return
+        pid = conn.execute(text("SELECT pg_backend_pid()")).scalar()
         thread.start()
         deadline = time.monotonic() + 10
         with engine.connect() as other:
+            # 이 단건의 연결 때문에 기다리는 것은 일괄뿐이다
             while not other.execute(text(
-                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
-                "AND wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE%'"
-            )).scalar():
+                "SELECT count(*) FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))"
+            ), {"pid": pid}).scalar():
                 assert time.monotonic() < deadline
                 time.sleep(0.02)
-        if victim == "block":
-            time.sleep(1.5)  # 일괄의 교착 검사가 먼저 지나가게 한다
+        # block: 일괄의 교착 검사가 먼저 지나가게 한다. block-all: 일괄이 확실히 먼저 검사하게 한다
+        time.sleep(1.5 if victim == "block" else 0.3)
 
     _between_read_and_update(monkeypatch, act)
     _code, results["block"] = cli("block", "--sub", 1, "--apply", "--confirm", single)
