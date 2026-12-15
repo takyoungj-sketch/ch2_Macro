@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import MagicMock
 
 from app.region_canonical import build_history_snapshot, expand_to_ledger_codes_pure
-from app.routers.upper_stats import _ledger_prefixes_for_level, _tx_where_for_level
+from app.routers.upper_stats import _ledger_codes_for_level, _tx_where_for_level
 
 
 class TestUpperStatsLedgerExpand(unittest.TestCase):
@@ -17,12 +17,12 @@ class TestUpperStatsLedgerExpand(unittest.TestCase):
         self.assertIn("43770256", prefixes)
         self.assertIn("43770340", prefixes)
 
-    def test_ledger_prefixes_for_level_eupmyeondong(self):
+    def test_ledger_codes_for_level_eupmyeondong(self):
         conn = MagicMock()
         conn.execute.return_value.fetchall.return_value = [
             MagicMock(from_code="4377034026", to_code="4377025626", change_type="code_reissue"),
         ]
-        prefixes = _ledger_prefixes_for_level(conn, "eupmyeondong", "43770256")
+        prefixes, old_codes = _ledger_codes_for_level(conn, "eupmyeondong", "43770256")
         self.assertIn("43770256", prefixes)
         self.assertIn("43770340", prefixes)
 

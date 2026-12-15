@@ -36,9 +36,9 @@ def row(y, window, calendar):
 
 @pytest.fixture
 def codes(monkeypatch):
-    """`_ledger_prefixes_for_level` 이 줄 코드 목록을 정한다."""
+    """`_ledger_codes_for_level` 이 줄 앞자리 목록을 정한다."""
     def set_codes(*values):
-        monkeypatch.setattr(upper_stats, "_ledger_prefixes_for_level", lambda *a: list(values))
+        monkeypatch.setattr(upper_stats, "_ledger_codes_for_level", lambda *a: (list(values), []))
     return set_codes
 
 

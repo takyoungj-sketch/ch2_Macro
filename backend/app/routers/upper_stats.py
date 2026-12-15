@@ -24,7 +24,11 @@ from app.db import get_db
 from app.jimok_group import display_land_key, matrix_mode_to_col_axis
 from app.land_stats_snapshot import preferred_land_stats_month
 from app.population_query import attach_population_year_end_for_upper_level
-from app.region_canonical import expand_to_ledger_codes, resolve_to_canonical
+from app.region_canonical import (
+    expand_to_ledger_codes,
+    load_history_snapshot,
+    resolve_to_canonical,
+)
 from app.routers.free import _stats_dict_to_result
 from app.ledger_region_sql import beopjungri_eq_or_in, execute_expanding
 from app.routers.free_v2 import zone_group_bundle_from_ledger
@@ -54,7 +58,7 @@ _REGION_CODE_LEN: dict[RegionLevel, int] = {
 }
 
 # land_transactions region 필터 — eupmyeondong 은 beopjungri 8자 prefix.
-# D-028: canonical eup 입력 시 historical prefix(43770340 등)도 ledger expand 로 포함.
+# D-028: 이력의 옛 코드(43770340 등)로 남은 거래도 포함한다. 규칙은 `_ledger_codes_for_level`.
 _TX_PREFIX_LEN: dict[RegionLevel, int] = {
     "sido": 2,
     "sigungu": 5,
@@ -62,26 +66,52 @@ _TX_PREFIX_LEN: dict[RegionLevel, int] = {
 }
 
 
-def _ledger_prefixes_for_level(
+def _active_beopjungri_under(db: Session, prefixes: list[str]) -> list[str]:
+    """이 앞자리들로 시작하는 활성 법정동·리 코드."""
+    ranges = " OR ".join(f"beopjungri_code BETWEEN :a{i} AND :b{i}" for i in range(len(prefixes)))
+    params: dict[str, str] = {}
+    for i, p in enumerate(prefixes):
+        params[f"a{i}"] = p.ljust(10, "0")
+        params[f"b{i}"] = p.ljust(10, "9")
+    rows = db.execute(
+        text(
+            f"""
+            SELECT beopjungri_code AS bc
+            FROM region_codes
+            WHERE ({ranges})
+              AND COALESCE(is_active, TRUE)
+            """
+        ),
+        params,
+    ).fetchall()
+    return [str(r.bc).strip() for r in rows]
+
+
+def _ledger_codes_for_level(
     db: Session, level: RegionLevel, code: str
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
+    """이 지역 거래를 원장에서 찾을 (앞자리 목록, 옛 법정동 코드 10자리 목록).
+
+    이 지역 자신의 앞자리는 늘 앞자리로 잡는다. 이력에서 온 옛 앞자리는 통째로 이 지역으로
+    왔을 때만 앞자리로 잡는다. 여러 지역으로 나뉘었거나 일부만 옮겨 와 옛 앞자리가 아직
+    활성이면, 이 지역으로 이어지는 옛 법정동 코드만 낱개로 잡는다(옆 지역 거래가 섞이지 않게).
+    """
     canonical = (code or "").strip()
     if not canonical:
-        return []
-    expanded = expand_to_ledger_codes(db, [canonical]) or [canonical]
+        return [], []
     n = _TX_PREFIX_LEN[level]
-    prefixes: set[str] = set()
-    for c in expanded:
-        cc = str(c).strip()
-        if len(cc) >= n:
-            prefixes.add(cc[:n])
-        elif cc:
-            prefixes.add(cc)
-    if len(canonical) >= n:
-        prefixes.add(canonical[:n])
-    else:
-        prefixes.add(canonical)
-    return sorted(prefixes)
+    own = canonical[:n]
+    forward = load_history_snapshot(db).forward
+    moved: dict[str, list[str]] = {}
+    for old, new in forward.items():
+        if len(old) >= n and old[:n] != own and new[:n] == own:
+            moved.setdefault(old[:n], []).append(old)
+    if not moved:
+        return [own], []
+    split = {old[:n] for old, new in forward.items() if old[:n] in moved and new[:n] != own}
+    split |= {bc[:n] for bc in _active_beopjungri_under(db, sorted(moved))} & moved.keys()
+    prefixes = sorted({own} | (moved.keys() - split))
+    return prefixes, sorted(old for p in split for old in moved[p] if len(old) == 10)
 
 
 def _in_pred(column: str, codes: list[str], key: str) -> tuple[str, dict[str, str]]:
@@ -96,21 +126,26 @@ def _tx_where_for_level(
     db: Session, level: RegionLevel, code: str
 ) -> tuple[str, dict[str, str]]:
     """원장 지역 조건. 열을 감싸지 않아 인덱스를 쓴다. 규칙: docs/LAND_LEDGER_QUERY_PERF.md"""
-    codes = _ledger_prefixes_for_level(db, level, code)
-    if level == "sido":
-        return _in_pred("sido_code", codes, "tx")
-    if level == "sigungu":
-        return _in_pred("sigungu_code", codes, "tx")
-    # 읍면동: 앞 8자리가 같은 법정동 = 코드+00 ~ 코드+99. 8자리 숫자가 아니면 맞는 행이 없다.
+    prefixes, old_codes = _ledger_codes_for_level(db, level, code)
     parts: list[str] = []
     params: dict[str, str] = {}
-    for c in codes:
-        if len(c) != 8 or not (c.isascii() and c.isdigit()):
-            continue
-        i = len(parts)
-        parts.append(f"beopjungri_code BETWEEN :txa{i} AND :txb{i}")
-        params[f"txa{i}"] = f"{c}00"
-        params[f"txb{i}"] = f"{c}99"
+    if level in ("sido", "sigungu"):
+        if prefixes:
+            pred, params = _in_pred(f"{level}_code", prefixes, "tx")
+            parts.append(pred)
+    else:
+        # 읍면동: 앞 8자리가 같은 법정동 = 코드+00 ~ 코드+99. 8자리 숫자가 아니면 맞는 행이 없다.
+        for c in prefixes:
+            if len(c) != 8 or not (c.isascii() and c.isdigit()):
+                continue
+            i = len(parts)
+            parts.append(f"beopjungri_code BETWEEN :txa{i} AND :txb{i}")
+            params[f"txa{i}"] = f"{c}00"
+            params[f"txb{i}"] = f"{c}99"
+    if old_codes:
+        pred, old_params = _in_pred("beopjungri_code", old_codes, "txo")
+        parts.append(pred)
+        params.update(old_params)
     if not parts:
         return "FALSE", {}
     return (parts[0] if len(parts) == 1 else f"({' OR '.join(parts)})"), params
@@ -250,8 +285,7 @@ def _upper_ledger_region_pred(db: Session, *, level: RegionLevel, code: str) -> 
 
     상위 지역 산하 활성 법정동·리(region_codes) → 이력 코드 확장(`expand_to_ledger_codes`) 후
     법정코드 `=`/`IN`. 기본통계 bulk·필터 분석과 같은 규칙이다.
-    기존 폴백(`_tx_where_for_level`)의 이력 접두 규칙은 분할된 시군구에서 옛 코드 전체를
-    끌어온다(예: 화성시 만세구 41591 → 옛 화성시 41590 접두 전부). 그래서 여기서는 쓰지 않는다.
+    연도별 표·폴백(`_tx_where_for_level`)은 같은 거래를 앞자리로 잡는 더 짧은 조건을 쓴다.
     """
     if level == "city":
         sgs = _sigungu_codes_for_city_bucket(db, code)
@@ -291,7 +325,9 @@ def _fetch_tx_trips_for_upper(
     period_start: date,
     period_end: date,
     matrix_mode: str = "category",
+    region_where: tuple[str, dict[str, str]] | None = None,
 ) -> list[tuple[str, str, float]]:
+    """region_where: 이미 만든 `_tx_where_for_level` 결과(city 는 쓰지 않는다)."""
     land_expr = (
         "COALESCE(jimok_group_code, 'other')"
         if matrix_mode_to_col_axis(matrix_mode) == "group"
@@ -307,7 +343,7 @@ def _fetch_tx_trips_for_upper(
         params["pe"] = period_end
         where = f"sigungu_code IN ({in_clause})"
     else:
-        where, tx_params = _tx_where_for_level(db, level, code)
+        where, tx_params = region_where or _tx_where_for_level(db, level, code)
         params = {**tx_params, "ps": period_start, "pe": period_end}
 
     rows = db.execute(
@@ -349,6 +385,7 @@ def _compute_upper_bundle_from_transactions(
     period_start: date,
     period_end: date,
     matrix_mode: str = "category",
+    region_where: tuple[str, dict[str, str]] | None = None,
 ) -> tuple[StatsResult, dict[str, StatsResult], dict[str, StatsResult], list[MatrixCell]]:
     trips = _fetch_tx_trips_for_upper(
         db,
@@ -357,6 +394,7 @@ def _compute_upper_bundle_from_transactions(
         period_start=period_start,
         period_end=period_end,
         matrix_mode=matrix_mode,
+        region_where=region_where,
     )
     if not trips:
         return StatsResult(count=0), {}, {}, []
@@ -538,13 +576,14 @@ def _by_year_upper_pair(
     code: str,
     period_start: date,
     period_end: date,
+    region_where: tuple[str, dict[str, str]] | None = None,
 ) -> tuple[list[YearlyTradeStat], list[YearlyTradeStat]]:
     """연도별 총계 두 벌(window = period_end 까지, calendar = 그 해 말까지)을 원장 1회 조회로 만든다."""
     y0, y1 = int(period_start.year), int(period_end.year)
     if level == "city":
         where, params = _in_pred("sigungu_code", _sigungu_codes_for_city_bucket(db, code), "c")
     else:
-        where, params = _tx_where_for_level(db, level, code)
+        where, params = region_where or _tx_where_for_level(db, level, code)
     if level == "sido" and where != "FALSE":
         # 인덱스 (sido_code, contract_year). contract_date 는 적재 때 contract_year 로 만들어 연도가 같다.
         where += " AND contract_year BETWEEN :y0 AND :y1"
@@ -630,6 +669,8 @@ def get_upper_stats(
     )
     period_start, period_end = period_bounds_for_window(as_of, window_years)
 
+    # 이력은 여기서 한 번만 읽어 폴백과 연도별 표가 함께 쓴다.
+    region_where = None if level == "city" else _tx_where_for_level(db, level, code)
     zg_extras: dict = {}
     grouped_rows = is_zone_group(row_axis)
     rows = (
@@ -677,6 +718,7 @@ def get_upper_stats(
             period_start=period_start,
             period_end=period_end,
             matrix_mode=matrix_mode,
+            region_where=region_where,
         )
     else:
         raise HTTPException(
@@ -694,6 +736,7 @@ def get_upper_stats(
         code=code,
         period_start=period_start,
         period_end=period_end,
+        region_where=region_where,
     )
 
     return UpperStatsV2Response(
