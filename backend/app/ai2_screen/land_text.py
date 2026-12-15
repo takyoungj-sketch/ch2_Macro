@@ -12,6 +12,7 @@ from typing import Any
 from app.jimok_group import JIMOK_GROUP_ORDER
 from app.schemas import MatrixCell, PaidAnalysisRequest, StatsResult, YearlyTradeStat
 from app.stats_utils import MIN_RELIABLE_COUNT
+from app.zone_group import ZONE_GROUPS
 
 from .land_query import BasicQuery, LandResult
 from .model_input import scrub_text
@@ -39,6 +40,12 @@ JIMOK_GROUP_MEMBERS: dict[str, tuple[str, ...]] = {
     "water": ("천", "유"),
     "special": ("공", "체", "원", "종", "사적지", "묘", "광천지", "염전"),
 }
+# 화면 필터 값(frontend/src/constants/paidFilters.ts)과 같은 목록. 시험이 화면·pipeline/constants.py와 맞는지 확인한다.
+ROAD_CONDITIONS = ("25이상", "25미만", "12미만", "8미만", "-")
+AREA_CATEGORIES = ("광소", "정상", "광대")
+DEAL_TYPES = ("중개거래", "직거래")
+_ZONES = frozenset(zone for _, _, zones in ZONE_GROUPS for zone in zones)
+_JIMOKS = frozenset(member for members in JIMOK_GROUP_MEMBERS.values() for member in members)
 
 
 def display_number(value: float | None) -> Decimal | None:
@@ -134,17 +141,36 @@ _CANCELLED_EXCLUDED = "해제 거래 제외"
 _BASIC_CONDITIONS = ("지분거래 포함", "이상치 제외 안 함", _CANCELLED_EXCLUDED)
 
 
-def filter_conditions(request: PaidAnalysisRequest) -> list[str]:
-    """서버가 실제로 쓴 요청의 기간 말고 다른 조건. 화면 필터 이름을 쓰고, 걸지 않은 조건도 적는다."""
-    parts: list[str] = []
-    for label, values in (
-        ("용도지역", request.zone_types),
-        ("지목", request.land_categories),
-        ("도로조건", request.road_conditions),
-        ("면적구분", request.area_categories),
-        ("거래유형", request.deal_types),
+def _listed_filters(view: MatrixView) -> list[tuple[str, list[str], int]]:
+    """(필터 이름, 서버 목록에 있는 값, 목록 밖 값 수). 목록 밖 글자는 브라우저 값이라 옮기지 않는다."""
+    request, response = view.result.response.request, view.result.response
+    compositions = [cell.zone_composition for cell in view.cells] + list((response.zone_group_composition or {}).values())
+    zones = _ZONES.union(view.rows, *(composition or {} for composition in compositions))
+    result = []
+    for label, values, known in (
+        ("용도지역", request.zone_types, zones),
+        ("지목", request.land_categories, _JIMOKS.union(view.cols)),
+        ("도로조건", request.road_conditions, ROAD_CONDITIONS),
+        ("면적구분", request.area_categories, AREA_CATEGORIES),
+        ("거래유형", request.deal_types, DEAL_TYPES),
     ):
-        parts.append(f"{label} {'·'.join(values) if values else '전체'}")
+        listed = [value for value in values or [] if value in known]
+        result.append((label, listed, len(values or []) - len(listed)))
+    return result
+
+
+def unlisted_filter_counts(view: MatrixView) -> list[int]:
+    """근거 글에 "목록 밖 값 N개"로 적힌 숫자."""
+    return [] if view.basic else [unlisted for _, _, unlisted in _listed_filters(view) if unlisted]
+
+
+def filter_conditions(view: MatrixView) -> list[str]:
+    """서버가 실제로 쓴 요청의 기간 말고 다른 조건. 화면 필터 이름을 쓰고, 걸지 않은 조건도 적는다."""
+    request: PaidAnalysisRequest = view.result.response.request
+    parts: list[str] = []
+    for label, listed, unlisted in _listed_filters(view):
+        names = listed + ([f"목록 밖 값 {unlisted}개"] if unlisted else [])
+        parts.append(f"{label} {'·'.join(names) or '전체'}")
     low, high = request.area_sqm_min, request.area_sqm_max
     bounds = [f"{low:,g}㎡ 이상" if low is not None else "", f"{high:,g}㎡ 이하" if high is not None else ""]
     parts.append("계약면적 " + (" ".join(bound for bound in bounds if bound) or "전체"))
@@ -172,14 +198,6 @@ def _period(view: MatrixView) -> dict[str, Any]:
     if request.year_from is not None or request.year_to is not None:
         return {"계약연도": f"{request.year_from or ''} ~ {request.year_to or ''}"}
     return {"계약연도": "제한 없음"}
-
-
-def _region_label(view: MatrixView, context: dict[str, Any]) -> str:
-    label = (context.get("scope") or {}).get("region_label")
-    if isinstance(label, str) and label.strip():
-        return label.strip()
-    response = view.result.response
-    return getattr(response, "region_name", None) or getattr(response, "beopjungri_name", None) or "미제공"
 
 
 def _composition(composition: dict[str, int] | None, order: list[str]) -> str:
@@ -212,7 +230,7 @@ def build_text(
     mode = f"{view.row_name}×{view.col_name}"
     state: dict[str, Any] = {
         "결과 종류": "기본통계" if view.basic else "필터 결과",
-        "지역": _region_label(view, context),
+        "지역": view.result.region.label,
         "지역 수": view.result.region_count,
         "기간": _period(view),
         "모드": mode,
@@ -221,7 +239,7 @@ def build_text(
     if view.basic:
         state["필터 조건"] = list(_BASIC_CONDITIONS)
     else:
-        state["필터 조건"] = [scrub_text(part) for part in filter_conditions(response.request)]
+        state["필터 조건"] = [scrub_text(part) for part in filter_conditions(view)]
         state["필터 입력 변경 후 미실행"] = (context.get("facts") or {}).get("filters_changed") is True
         outlier = response.request.exclude_outlier
     count = len(view.cells)

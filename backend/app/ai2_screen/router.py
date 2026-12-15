@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import uuid
 from types import ModuleType
 from typing import Annotated
@@ -51,6 +52,8 @@ _MAX_PROMPT_TOKENS = 250_000
 _MAX_OUTPUT_TOKENS = 2_000
 _WARNING_KRW = 5_000.0
 _STOP_KRW = 10_000.0
+# 요청 번호는 JSONL과 응답에 남는다. 복합 밖 화면은 번호 꼴이 아닌 글자를 받지 않는다.
+_REQUEST_ID = re.compile(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 # (app, panel) -> (화면 어댑터 모듈, 쓰는 DB 세션 이름)
 _SCREENS = {
@@ -74,7 +77,7 @@ async def ask(
     db: Session = Depends(get_built_db),
     land_db: Session = Depends(get_db),
 ) -> Ai2AskResponse:
-    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    request_id = request.headers.get("x-request-id")
     envelope = _parse_context(context_json, query_scope_json)
     view = parse_transaction_view(await _read_transaction_view(request))
     envelope.transaction_view = view if isinstance(view, TransactionView) else None
@@ -84,6 +87,8 @@ async def ask(
     if registered is None:
         raise HTTPException(400, "현재 1차 AI2는 복합 회귀 화면만 지원합니다.")
     screen, session_name = registered
+    if not request_id or (screen is not built_regression and not _REQUEST_ID.fullmatch(request_id)):
+        request_id = uuid.uuid4().hex
     _verify_signed_context(context.model_dump(mode="json"))
     screen.validate_query_scope(envelope.query_scope)
     image_data = await _read_images(images)
@@ -113,8 +118,14 @@ def _answer(
 ) -> Ai2AskResponse:
     """화면 자료 조회 → 근거 글 → 모델 호출 → 답 검증 → 기록."""
     context_data = envelope.context.model_dump(mode="json")
+    # 복합은 화면의 지역 이름표를 그대로 기록한다. 그 밖 화면은 서버가 만든 이름만, 알기 전에는 빈 값을 기록한다.
+    server_region = screen is not built_regression
+    if server_region:
+        context_data["scope"] = {"region_label": ""}
     try:
         data = screen.load(db, envelope, gate=gate)
+        if server_region:
+            context_data["scope"]["region_label"] = data.region_label
         # 어댑터의 글 조립에는 공통 비식별화를 거친 화면 근거만 넘긴다.
         evidence_text, question_label, evidence_blocks = screen.evidence_text(
             screen.sanitize_context(data.evidence_context), data

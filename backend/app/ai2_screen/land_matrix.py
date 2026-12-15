@@ -17,7 +17,9 @@ from app.stats_utils import MIN_RELIABLE_COUNT
 
 from . import model_input
 from .land_query import parse_query, recalculate
-from .land_text import PRICE_FIELDS, SYSTEM_PROMPT, MatrixView, build_text, display_number, matrix_view, scaled_10k
+from .land_text import (
+    PRICE_FIELDS, SYSTEM_PROMPT, MatrixView, build_text, display_number, matrix_view, scaled_10k, unlisted_filter_counts,
+)
 from .schemas import Ai2ContextEnvelope, Ai2VerificationItem, AnswerEvidence, ScreenData, ScreenLoadError
 
 __all__ = [
@@ -73,12 +75,13 @@ def load(db: Session, envelope: Ai2ContextEnvelope, *, gate: str = "") -> LandSc
     return LandScreenData(
         rows=[], total_rows=0, row_lookup={}, sensitive_values=(), evidence_context=context,
         transaction_view=None, view=view, comparison=comparison,
+        region_label=result.region.label,
     )
 
 
 def sanitize_context(context: dict[str, Any]) -> dict[str, Any]:
-    """근거 글이 화면에서 가져다 쓰는 것은 지역 이름표와 필터 미실행 여부뿐이다."""
-    return model_input.sanitize_context(context, scope_keys=("region_label",), fact_keys=("filters_changed",))
+    """근거 글이 화면에서 가져다 쓰는 것은 필터 미실행 여부뿐이다. 지역 이름은 서버가 만든다."""
+    return model_input.sanitize_context(context, scope_keys=(), fact_keys=("filters_changed",))
 
 
 def evidence_text(context: dict[str, Any], data: LandScreenData) -> tuple[str, str, list[dict[str, Any]]]:
@@ -94,6 +97,8 @@ def answer_evidence(data: LandScreenData) -> AnswerEvidence:
     """답의 숫자를 대조할 값: 근거 글에 적힌 서버 값 전부(상한 없음)."""
     view, response = data.view, data.view.result.response
     numbers: list[float] = [len(view.cells), view.result.region_count, MIN_RELIABLE_COUNT, 95, 25, 75]
+    region = view.result.region
+    numbers += [*region.counts, *unlisted_filter_counts(view)]
     years: set[int] = set()
 
     def add(stats: StatsResult | int) -> None:
@@ -136,7 +141,8 @@ def answer_evidence(data: LandScreenData) -> AnswerEvidence:
     return AnswerEvidence(
         numbers=[float(number) for number in numbers],
         years=sorted(float(year) for year in years),
-        category_labels=[{"rows": view.rows, "cols": view.cols, "zones": sorted(zones)}],
+        category_labels=[{"rows": view.rows, "cols": view.cols, "zones": sorted(zones),
+                          "regions": region.label.replace(",", " ").split()}],
         has_transactions=False,
     )
 

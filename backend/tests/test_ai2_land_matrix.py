@@ -10,6 +10,7 @@ import threading
 import time
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -36,6 +37,33 @@ ROOT = Path(__file__).resolve().parents[2]
 MARKER = 98765.4
 TOKEN = "test-ai2-land-token"
 HEADERS = {"X-Qa-Audit-Token": TOKEN}
+REAL_RECORD = ai2_router.log.record
+PRIVATE = ("가상시 가상동 987-654", "가상로 987", "산 12-3")
+
+
+def _region(code, *names, active=True):
+    sido, sigungu, eupmyeondong, beopjungri = names
+    return SimpleNamespace(code=code, sido_name=sido, sigungu_name=sigungu, eupmyeondong_name=eupmyeondong,
+                           beopjungri_name=beopjungri, active=active)
+
+
+# region_codes의 실제 모양: 리 없는 법정동은 읍면동 이름이 되풀이되고, 세종은 시군구 자리에 읍면동이 온다.
+REGIONS = [
+    *(_region(f"11680{n}00", "서울특별시", "강남구", name, name) for n, name in ((101, "역삼동"), (103, "개포동"))),
+    _region("3611011000", "세종특별자치시", "어진동", "", ""),
+    _region("3611025021", "세종특별자치시", "조치원읍", "원리", "원리"),
+    _region("3611025022", "세종특별자치시", "조치원읍", "상리", "상리"),
+    _region("4311010100", "충청북도", "청주시 상당구", "영동", "영동"),
+    _region("4311010200", "충청북도", "청주시 상당구", "북문로1가", "북문로1가"),
+    _region("4311010300", "충청북도", "청주시 상당구", "옛동", "옛동", active=False),
+    _region("4311210100", "충청북도", "청주시 서원구", "사직동", "사직동"),
+    _region("4311310100", "충청북도", "청주시 흥덕구", "운천동", "운천동"),
+    _region("4311325021", "충청북도", "청주시 흥덕구", "오송읍", "만수리"),
+    _region("4380025021", "충청북도", "단양군", "단양읍", "별곡리"),
+    _region("4380025022", "충청북도", "단양군", "단양읍", "상진리"),
+    _region("4380025321", "충청북도", "단양군", "매포읍", "평동리"),
+    *(_region(f"43800330{n}", "충청북도", "단양군", "영춘면", f"가상{chr(0xAC00 + n)}리") for n in range(21, 34)),
+]
 
 
 def _stats(count, mean=50.0, **extra):
@@ -163,6 +191,7 @@ def ai2(monkeypatch):
         harness.sent.append(kwargs["messages"])
         return ProviderResult(usage=UsageRecord(prompt_tokens=10, completion_tokens=5), elapsed_ms=1, text=harness.answer)
 
+    monkeypatch.setattr(land_query, "_region_rows", lambda db, sidos: [row for row in REGIONS if row.code[:2] in sidos])
     monkeypatch.setattr(ai2_router, "call", call)
     monkeypatch.setattr(ai2_router.log, "monthly_spend", lambda: 0.0)
     monkeypatch.setattr(ai2_router.log, "record", lambda **kwargs: harness.logged.append(kwargs))
@@ -378,7 +407,7 @@ def test_dated_numbers_still_need_a_row_when_the_screen_has_transactions():
 def test_filtered_text_follows_the_executed_request(ai2, filtered):
     filtered()
     scope = _filter_scope(
-        years=[2025, 2023], year_from=2001, zone_types=["2주"], land_categories=["대", "전"], road_conditions=["8m미만"],
+        years=[2025, 2023], year_from=2001, zone_types=["2주"], land_categories=["대", "전"], road_conditions=["8미만"],
         area_categories=["정상"], area_sqm_min=100, area_sqm_max=2000.5, deal_types=["중개거래"],
         exclude_partial=True, exclude_outlier=True, outlier_iqr_multiplier=1.5)
     request = PaidAnalysisRequest.model_validate(scope["request"])
@@ -386,9 +415,9 @@ def test_filtered_text_follows_the_executed_request(ai2, filtered):
     assert result.status_code == 200, result.text
     state = json.loads(ai2.evidence.split("\n")[0].split(": ", 1)[1])
     assert state == {
-        "결과 종류": "필터 결과", "지역": "흥덕구", "지역 수": 2, "기간": {"계약연도": "2023·2025"}, "모드": "용도지역×지목",
+        "결과 종류": "필터 결과", "지역": "충청북도 청주시 상당구", "지역 수": 2, "기간": {"계약연도": "2023·2025"}, "모드": "용도지역×지목",
         # 면적을 직접 적으면 서버는 면적구분을 쓰지 않는다.
-        "필터 조건": ["용도지역 2주", "지목 대·전", "도로조건 8m미만", "면적구분 전체", "거래유형 중개거래", "계약면적 100㎡ 이상 2,000.5㎡ 이하",
+        "필터 조건": ["용도지역 2주", "지목 대·전", "도로조건 8미만", "면적구분 전체", "거래유형 중개거래", "계약면적 100㎡ 이상 2,000.5㎡ 이하",
                    "지분거래 제외", "이상치 제외(IQR 1.5배)", "해제 거래 제외"],
         "필터 입력 변경 후 미실행": True,
     }
@@ -436,7 +465,7 @@ def test_cache_read_is_select_only_and_ignores_broken_rows():
 def test_identifiers_do_not_reach_model_log_or_response(ai2, filtered):
     filtered()
     secrets = ("산 12-3", "123-4번지", "lot_number", "transaction_id", "777-7")
-    scope = _filter_scope(zone_types=["산 12-3", "123-4번지"])
+    scope = _filter_scope(zone_types=["산 12-3", "123-4번지", "transaction_id 55"])
     request = PaidAnalysisRequest.model_validate(scope["request"])
     context = _browser(_filtered(request), label="가상동 산 12-3 123-4번지")
     context["scope"]["lot_number"] = "777-7"
@@ -451,12 +480,150 @@ def test_identifiers_do_not_reach_model_log_or_response(ai2, filtered):
         assert not [secret for secret in secrets if secret in text]
 
 
-def test_identifier_key_in_a_filter_value_is_blocked(ai2, filtered):
+FILTERS = {
+    "zone_types": ("용도지역", ["1주", "계관", "기타"]), "land_categories": ("지목", ["대", "사적지"]),
+    "road_conditions": ("도로조건", ["25미만", "-"]), "area_categories": ("면적구분", ["광소", "정상"]),
+    "deal_types": ("거래유형", ["중개거래", "직거래"]),
+}
+
+
+def _written(ai2, monkeypatch, tmp_path):
+    """받은 근거를 그대로 되돌려주는 공급자와 실제 JSONL 파일."""
+    def call(**kwargs):
+        ai2.sent.append(kwargs["messages"])
+        return ProviderResult(usage=UsageRecord(prompt_tokens=10, completion_tokens=5), elapsed_ms=1, text=ai2.evidence)
+
+    monkeypatch.setattr(ai2_router, "call", call)
+    monkeypatch.setattr(ai2_router.log, "usage_dir", lambda: tmp_path)
+    monkeypatch.setattr(ai2_router.log, "record", REAL_RECORD)
+    return lambda: "".join(path.read_text(encoding="utf-8") for path in tmp_path.glob("*.jsonl"))
+
+
+@pytest.mark.parametrize("text", PRIVATE)
+@pytest.mark.parametrize("kind", ["basic", "filtered"])
+def test_browser_region_label_is_never_used(ai2, basic, filtered, monkeypatch, tmp_path, kind, text):
+    jsonl = _written(ai2, monkeypatch, tmp_path)
+    basic(_basic())
     filtered()
-    scope = _filter_scope(zone_types=["transaction_id 55"])
-    result = ai2.ask(_browser(_filtered(PaidAnalysisRequest(region_codes=["4311010100"]))), scope)
-    assert result.status_code == 500 and "transaction_id" not in result.text
-    assert ai2.sent == [] and [row["error"] for row in ai2.logged] == ["sanitize_blocked"]
+    context = _browser(_basic(), label=text)
+    context["scope"].update(region_codes=[text], filters={"matrix_mode": text})
+    result = ai2.ask(context, _basic_scope() if kind == "basic" else _filter_scope(),
+                     headers={**HEADERS, "X-Request-Id": "987-654"})
+    assert result.status_code == 200, result.text
+    for where in (json.dumps(ai2.sent, ensure_ascii=False), result.text, jsonl()):
+        assert text not in where and "987-654" not in where
+    name = {"basic": "충청북도 청주시", "filtered": "충청북도 청주시 상당구"}[kind]
+    assert _state(ai2.evidence)["지역"] == name
+    assert json.loads(jsonl())["scope"] == {
+        "app": "land", "panel": "LandMatrix", "purpose": "statistics", "region": name}
+
+
+@pytest.mark.parametrize("field", FILTERS)
+def test_unlisted_filter_values_are_counted_not_named(ai2, filtered, monkeypatch, tmp_path, field):
+    jsonl = _written(ai2, monkeypatch, tmp_path)
+    filtered()
+    label, normal = FILTERS[field]
+    scope = _filter_scope(**{field: [*normal, *PRIVATE]})
+    result = ai2.ask(_browser(_basic()), scope)
+    assert result.status_code == 200, result.text
+    for where in (json.dumps(ai2.sent, ensure_ascii=False), result.text, jsonl()):
+        assert not [text for text in PRIVATE if text in where]
+    assert f"{label} {'·'.join(normal)}·목록 밖 값 3개" in _state(ai2.evidence)["필터 조건"]
+    assert ai2.ask(_browser(_basic()), _filter_scope(**{field: list(PRIVATE)})).status_code == 200
+    assert f"{label} 목록 밖 값 3개" in _state(ai2.evidence)["필터 조건"]
+
+
+def test_unlisted_filter_values_still_reach_the_query(ai2, filtered, monkeypatch):
+    filtered()
+    seen = []
+    monkeypatch.setattr(paid, "_analyze_core", lambda request, **_: seen.append(request) or _filtered(request))
+    assert ai2.ask(_browser(_basic()), _filter_scope(zone_types=["1주", PRIVATE[1]])).status_code == 200
+    assert seen[0].zone_types == ["1주", PRIVATE[1]]
+
+
+def test_classes_in_the_server_result_are_listed(ai2, filtered):
+    filtered([{"zone_type": "새지역", "land_category": "새지목", "stats": _stats(20)}])
+    assert ai2.ask(_browser(_basic()), _filter_scope(zone_types=["새지역"], land_categories=["새지목"])).status_code == 200
+    assert _state(ai2.evidence)["필터 조건"][:2] == ["용도지역 새지역", "지목 새지목"]
+
+
+def test_filter_lists_match_the_screen_and_the_pipeline():
+    screen = (ROOT / "frontend/src/constants/paidFilters.ts").read_text(encoding="utf-8")
+    pipeline = (ROOT / "pipeline/constants.py").read_text(encoding="utf-8")
+    for name in ("ROAD_CONDITIONS", "AREA_CATEGORIES", "DEAL_TYPES"):
+        block = screen.split(f"export const {name} = [", 1)[1].split("]", 1)[0]
+        assert getattr(land_text, name) == tuple(re.findall(r'"([^"]+)"', block))
+
+    def compact(name):
+        return set(re.findall(r': "([^"]+)"', pipeline.split(f"{name} = {{", 1)[1].split("\n}", 1)[0]))
+
+    assert compact("ROAD_CONDITION_COMPACT_MAP") | {"-"} == set(land_text.ROAD_CONDITIONS)
+    assert compact("ZONE_TYPE_COMPACT_MAP") <= land_text._ZONES
+    assert compact("LAND_CATEGORY_COMPACT_MAP") <= land_text._JIMOKS
+
+
+_DANYANG = [row.code for row in REGIONS if row.code.startswith("43800")]
+
+
+@pytest.mark.parametrize("codes, name, counts", [
+    (["4380025021"], "충청북도 단양군 단양읍 별곡리", ()),
+    (["4311010200"], "충청북도 청주시 상당구 북문로1가", ()),
+    (_DANYANG, "충청북도 단양군", ()),
+    (["1168010100", "1168010300"], "서울특별시 강남구", ()),
+    (["4380025021", "4380025022", "4380025321"], "충청북도 단양군 단양읍, 매포읍", ()),
+    (["4380025021", "4380025321"], "충청북도 단양군 단양읍 일부, 매포읍", ()),
+    (["4311310100", "4311325021", "4311210100"], "충청북도 청주시 흥덕구, 청주시 서원구", ()),
+    (["1168010100", "4311210100"], "서울특별시 일부, 충청북도 일부", ()),
+    (["3611011000", "3611025021", "3611025022"], "세종특별자치시", ()),
+    (_DANYANG[3:15], "충청북도 단양군 영춘면 " + ", ".join(f"가상{chr(0xAC00 + n)}리" for n in range(21, 31)) + " 외 2곳", (2,)),
+    (["9911010100"], "이름 확인 안 됨", ()),
+    (["4311210100", "4399910100", "4399910200"], "충청북도 청주시 서원구 사직동, 이름 확인 안 됨 2곳", (2,)),
+])
+def test_region_name_comes_from_the_query_codes(ai2, codes, name, counts):
+    query = land_query.parse_query(_filter_scope(region_codes=codes))
+    assert land_query._region_name(None, query) == land_query.RegionName(name, counts)
+
+
+@pytest.mark.parametrize("level, code, name", [
+    ("sido", "43", "충청북도"), ("city", "43110", "충청북도 청주시"), ("sigungu", "43113", "충청북도 청주시 흥덕구"),
+    ("sigungu", "43800", "충청북도 단양군"), ("eupmyeondong", "43800250", "충청북도 단양군 단양읍"),
+    ("eupmyeondong", "43113101", "충청북도 청주시 흥덕구 운천동"), ("sigungu", "36110", "세종특별자치시"),
+    ("eupmyeondong", "36110250", "세종특별자치시 조치원읍"), ("sigungu", "43999", "이름 확인 안 됨"),
+])
+def test_upper_region_name(ai2, level, code, name):
+    query = land_query.parse_query(_basic_scope(level=level, region_codes=[code]))
+    assert land_query._region_name(None, query).label == name
+
+
+def test_numbers_written_in_the_region_and_filter_names_are_evidence(ai2, filtered):
+    filtered()
+    ai2.answer = "북문로1가 등 12곳 조건이고 목록 밖 값은 3개입니다. 근거 밖 값은 17개입니다."
+    scope = _filter_scope(region_codes=["4311010200"], zone_types=["1주", *PRIVATE])
+    unsupported = ai2.ask(_browser(_basic()), scope).json()["verification"]["unsupported_numbers"]
+    assert not [value for value in unsupported if value.startswith(("1가", "3"))] and "1" not in unsupported
+    assert any(value.startswith("17") for value in unsupported)
+
+
+def test_region_lookup_is_one_select_inside_the_time_limit(ai2, basic, monkeypatch, tmp_path):
+    jsonl = _written(ai2, monkeypatch, tmp_path)
+    basic(_basic())
+
+    def cancelled(db, sidos):
+        raise OperationalError("SELECT secret_sql", {}, _Cancelled("canceling"))
+
+    monkeypatch.setattr(land_query, "_region_rows", cancelled)
+    assert ai2.ask(_browser(_basic(), label=PRIVATE[1]), _basic_scope()).status_code == 504
+    row = json.loads(jsonl())
+    assert ai2.sent == [] and (row["error"], row["scope"]["region"]) == ("screen_data_timeout", "")
+
+
+def test_request_id_keeps_only_an_id_shape(ai2, basic):
+    basic(_basic())
+    given = "0123456789abcdef0123456789abcdef"
+    for header, kept in ((given, True), ("987-654", False), ("12345678-1234-1234-1234-123456789abc", True)):
+        result = ai2.ask(_browser(_basic()), _basic_scope(), headers={**HEADERS, "X-Request-Id": header}).json()
+        assert (result["request_id"] == header) is kept
+        assert ai2.logged[-1]["request_id"] == result["request_id"]
 
 
 @pytest.mark.parametrize("leak, rule", [
