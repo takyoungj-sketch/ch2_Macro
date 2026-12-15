@@ -22,7 +22,7 @@ import test_pay_s3d2_refund as s3d2
 from app.config import settings
 from app.platform import billing_refund as admin
 from app.platform import billing_refund_orders as orders
-from app.platform import billing_report
+from app.platform import billing_report, toss_webhook
 from app.platform import billing_router as billing
 from app.platform import payment_ledger as pl
 from app.platform import web_subscription as ws
@@ -78,16 +78,19 @@ def _answer(toss, name):  # noqa: F811
             toss.payment["failure"] = {"code": "REJECT_CARD_PAYMENT", "message": RAW}
 
 
-def _stuck(db, n=1, *, ledger="unknown", status="active", key=None, due=NOW - HOUR, order=None, **kwargs):  # noqa: F811
-    """승인 호출 뒤 답을 모르는 채 남은 이번 회차 주문. 기본은 키가 비어 갱신이 집지 않는 구독이다."""
+def _stuck(
+    db, n=1, *, ledger="unknown", status="active", key=None, due=NOW - HOUR, at=NOW - 25 * HOUR, order=None,  # noqa: F811
+    **kwargs,
+):
+    """승인 호출 뒤 답을 모르는 채 남은 이번 회차 주문. 기본은 키가 비어 갱신이 집지 않는 구독이고 시도한 지 하루가 지났다."""
     sub_id = _add(db, n, status=status, key=key, due=due, end=due if status == "active" else None, **kwargs)
     order = order or ws.order_id_for(sub_id, due, START)
     pl.record_attempt(
         db, order_id=order, user_id=100 + n, subscription_id=sub_id, plan_id="ch2_monthly", amount_krw=10000,
-        kind="renewal", at=NOW - HOUR, reason="lookup_absent", basis="lookup",
+        kind="renewal", at=at, reason="lookup_absent", basis="lookup",
     )
     if ledger != "attempted":
-        pl.record_unknown(db, order, at=NOW - HOUR, basis="charge_response", reason="transport_error")
+        pl.record_unknown(db, order, at=at, basis="charge_response", reason="transport_error")
         _sql(db, "UPDATE payment_ledger SET status = :s WHERE order_id = :o", s=ledger, o=order)
     db.commit()
     return sub_id, order
@@ -144,8 +147,7 @@ def test_settle_writes_what_toss_says_and_nothing_else(cli, db, toss, monkeypatc
                "retain_until": row["retain_until"]}
     reason = {"void": "settled_absent", "approved": "grant_failed_settled"}.get(to)
     if to == "declined":
-        reason = "REJECT_CARD_PAYMENT" if answer == "ABORTED" else "EXPIRED"
-        changed["failed_code"] = reason
+        reason = changed["failed_code"] = answer  # 토스의 실패 코드가 아니라 상태값
     if to == "approved":
         changed.update(review_needed=True, toss_payment_key=PAYMENT_KEY, approved_at=APPROVED_AT)
     assert row == {**old, **changed}
@@ -172,14 +174,112 @@ def test_another_open_order_keeps_the_member_locked(cli, db, toss, answer):  # n
     assert _locked(db)
 
 
-def test_a_mark_set_before_the_settle_stays(cli, db, toss):  # noqa: F811
-    """미확정 행에 이미 켜진 표시는 이 명령이 끄지 않는다. 잠금도 경고도 그대로 본다."""
+@pytest.mark.parametrize("status", ["ABORTED", "EXPIRED"])
+@pytest.mark.parametrize("code", [PAYMENT_KEY, RAW * 20, {"secret": RAW}, [RAW], 7, "", None, "REJECT_CARD_PAYMENT"])
+def test_only_the_toss_status_is_recorded_as_the_failure(cli, db, toss, status, code):  # noqa: F811
+    """바깥 값은 원장에 남기지 않는다. 출력·로그·이력의 비밀값은 cli가 본다."""
     _sub_id, order = _stuck(db)
-    _flag(db, order)
+    _answer(toss, status)
+    toss.payment["failure"] = {"code": code, "message": RAW}
+    _apply(cli, SETTLE, order)
+    row = _ledger_row(db, order)
+    assert (row["status"], row["failed_code"], row["toss_payment_key"]) == ("declined", status, None)
+    assert row["history"][-1]["reason"] == status
+
+
+@pytest.mark.parametrize("change", [{"approvedAt": None}, {"approvedAt": ""}, "missing"])
+@pytest.mark.parametrize("status", ["ABORTED", "EXPIRED"])
+def test_a_failure_without_an_approval_time_is_closed(cli, db, toss, status, change):  # noqa: F811
+    _sub_id, order = _stuck(db)
+    _answer(toss, status)
+    if change == "missing":
+        del toss.payment["approvedAt"]
+    else:
+        toss.payment.update(change)
+    assert _apply(cli, SETTLE, order)["ledger"]["to"] == "declined"
+
+
+# ---------------------------------------------------------------- 거래 없음은 하루 뒤에만
+
+def _tried(db, order, ago):  # noqa: F811
+    _sql(db, "UPDATE payment_ledger SET attempted_at = now() - CAST(:a AS interval) WHERE order_id = :o", a=ago, o=order)
+
+
+@pytest.mark.parametrize("ledger", ["attempted", "unknown"])
+def test_absent_closes_only_after_a_day(cli, db, toss, ledger):  # noqa: F811
+    _sub_id, order = _stuck(db, ledger=ledger)
     _answer(toss, "absent")
-    for body in (_preview(cli, SETTLE, order), _apply(cli, SETTLE, order)):
-        assert body["review_needed"] is True and "charge_warning" not in body
-    assert _locked(db)
+    _tried(db, order, "23 hours 59 minutes")
+    _refused(cli, db, "too_recent", SETTLE, "--order", order)
+    _refused(cli, db, "too_recent", SETTLE, "--order", order, "--apply", "--confirm", "TEST x")
+    _tried(db, order, "24 hours 1 minute")
+    assert _apply(cli, SETTLE, order)["ledger"]["to"] == "void"
+
+
+def test_the_day_is_checked_again_when_applying(cli, db, toss):  # noqa: F811
+    _sub_id, order = _stuck(db)
+    _answer(toss, "absent")
+    argv = _argv(cli, order)
+    _tried(db, order, "1 hour")  # 문구 재료는 그대로다
+    _refused(cli, db, "state_changed", *argv)
+
+
+@pytest.mark.parametrize("answer", [name for name in TABLE if name != "absent"])
+def test_other_answers_do_not_wait_a_day(cli, db, toss, answer):  # noqa: F811
+    _sub_id, order = _stuck(db, at=NOW - HOUR)
+    _answer(toss, answer)
+    assert _apply(cli, SETTLE, order)["ledger"]["to"] == TABLE[answer][0]
+
+
+def test_a_fresh_signup_whose_key_was_deleted_is_not_closed(cli, db, toss):  # noqa: F811
+    """닫으면 준비 행이 재사용돼 같은 주문번호가 다시 생기고 구독이 멈추던 순서(검수 차단 2). 첫 단계에서 막힌다."""
+    due = _now() - timedelta(minutes=2)
+    created = due - timedelta(minutes=30)
+    sub_id, order = _stuck(db, status="pending", key=f"{KEY}-1", due=due, created=created, at=due,
+                           order=ws.order_id_for(1, due, created))
+    assert sub_id == 1
+    signal = {"eventType": "BILLING_DELETED", "data": {"billingKey": f"{KEY}-1"}}
+    assert toss_webhook.process_event(db, signal, now=_now()) == (200, "billing_key_deleted")
+    _answer(toss, "absent")
+    _refused(cli, db, "too_recent", SETTLE, "--order", order)
+    _refused(cli, db, "too_recent", SETTLE, "--order", order, "--apply", "--confirm", "TEST x")
+
+
+# ---------------------------------------------------------------- 확인 표시가 켜진 미확정 행
+
+@pytest.mark.parametrize("answer", ["absent", "ABORTED", "EXPIRED"])
+def test_a_marked_attempt_is_not_closed_without_a_payment(cli, db, toss, answer):  # noqa: F811
+    _sub_id, order = _stuck(db)
+    toss.refund(3000)
+    assert _webhook(db, order) == (200, "cancel_signal")
+    _answer(toss, answer)
+    _refused(cli, db, "flagged_needs_check", SETTLE, "--order", order)
+    _refused(cli, db, "flagged_needs_check", SETTLE, "--order", order, "--apply", "--confirm", "TEST x")
+
+
+@pytest.mark.parametrize("answer", ["DONE", "PARTIAL_CANCELED", "CANCELED"])
+def test_a_marked_attempt_with_a_payment_has_a_way_out(cli, db, toss, answer):  # noqa: F811
+    _sub_id, order = _stuck(db)
+    toss.refund(3000)
+    assert _webhook(db, order) == (200, "cancel_signal")
+    _answer(toss, answer)
+    body = _apply(cli, SETTLE, order)
+    assert (body["ledger"]["to"], body["review_needed"], body["next"]) == ("approved", True, "refund-apply")
+    toss.refund(10000)
+    assert _apply(cli, "refund-apply", order)["review_needed"] is False and not _locked(db)
+
+
+def test_the_order_of_refusals(cli, db, toss):  # noqa: F811
+    sub_id, order = _stuck(db, key=f"{KEY}-1", at=NOW - HOUR)
+    _flag(db, order)
+    toss.payment = None
+    _refused(cli, db, "lookup_unknown", SETTLE, "--order", order)
+    _answer(toss, "absent")
+    _refused(cli, db, "renewal_will_handle", SETTLE, "--order", order)
+    _set(db, sub_id, "toss_billing_key = NULL")
+    _refused(cli, db, "too_recent", SETTLE, "--order", order)
+    _answer(toss, "ABORTED")
+    _refused(cli, db, "flagged_needs_check", SETTLE, "--order", order)
 
 
 def test_settle_without_a_subscription_row(cli, db, toss):  # noqa: F811
@@ -396,6 +496,8 @@ DOUBTFUL = [
     ("DONE", {"balanceAmount": 7000, "cancels": [_item(cancelAmount=3000)]}),
     ("ABORTED", {"balanceAmount": 7000, "cancels": [_item(cancelAmount=3000)]}),  # 실패라면서 취소가 있다
     ("ABORTED", {"balanceAmount": 0, "cancels": [_item()]}),
+    *((name, {"approvedAt": at}) for name in ("ABORTED", "EXPIRED")  # 실패라면서 승인 시각이 있다
+      for at in (APPROVED_AT.isoformat(), "not-a-time", 0)),
     *(("DONE", {"status": status}) for status in
       ("READY", "IN_PROGRESS", "WAITING_FOR_DEPOSIT", "SOMETHING", "", None)),
 ]
@@ -643,12 +745,10 @@ def test_another_subscription_of_the_member_is_warned_about(cli, db, toss, charg
 
 
 @pytest.mark.parametrize("case", CASES)
-@pytest.mark.parametrize("why_not", ["cancel", "no_key", "over_48h", "future", "other_lock", "other_member", "play"])
+@pytest.mark.parametrize("why_not", ["cancel", "no_key", "over_48h", "future", "other_member", "play"])
 def test_no_warning_about_the_other_subscription(cli, db, toss, charges, case, why_not):  # noqa: F811
     order, live = _old_order(db, toss, case)
-    if why_not == "other_lock":
-        _seed(db, live, _order(live), status="unknown", period_end=None)
-    elif why_not == "other_member":
+    if why_not == "other_member":
         _add(db, 2, status="expired", key=None)
         _set(db, live, "user_id = 102")
     else:
@@ -659,9 +759,36 @@ def test_no_warning_about_the_other_subscription(cli, db, toss, charges, case, w
         }[why_not])
     for body in _both(cli, case, order):
         assert not {"charge_warning", "charge_subs"} & set(body)
-        assert body["billing"]["other_locks"] is (why_not == "other_lock")
+        assert body["billing"]["other_locks"] is False
     if why_not != "other_member":  # 다른 회원의 구독은 이 명령과 상관없이 청구된다
         assert ws.renew_due_subscriptions(db) == 0 and charges == []
+
+
+@pytest.mark.parametrize("ledger", ["attempted", "unknown"])
+@pytest.mark.parametrize("case", CASES)
+def test_the_live_subscriptions_own_open_order_does_not_hide_the_warning(
+    cli, db, toss, charges, case, ledger,  # noqa: F811
+):
+    """검수 차단 1. 갱신은 자기 회차 주문의 미확정을 잠금으로 세지 않아, other_locks가 true여도 청구된다."""
+    order, live = _old_order(db, toss, case)
+    row = _table(db)[1]
+    current = ws.order_id_for(live, row["next_billing_at"], row["created_at"])
+    _seed(db, live, current, status=ledger, period_end=None)
+    assert ws.renew_due_subscriptions(db) == 0 and charges == []
+    for body in _both(cli, case, order):
+        assert (body["charge_warning"], body["charge_subs"]) == ("due_within_48h", [live])
+        assert body["billing"]["other_locks"] is True
+    assert ws.renew_due_subscriptions(db) == 1 and charges == [current]
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_another_lock_is_still_warned_about_but_not_charged(cli, db, toss, charges, case):  # noqa: F811
+    """구독별로 잠금을 다시 따지지 않는다. 실제로는 막혀 있어도 경고하는 쪽이다."""
+    order, live = _old_order(db, toss, case)
+    _seed(db, live, _order(live), status="unknown", period_end=None)
+    for body in _both(cli, case, order):
+        assert body["charge_subs"] == [live] and body["billing"]["other_locks"] is True
+    assert ws.renew_due_subscriptions(db) == 0 and charges == []
 
 
 @pytest.mark.parametrize("answer", ["DONE", "PARTIAL_CANCELED", "CANCELED"])
