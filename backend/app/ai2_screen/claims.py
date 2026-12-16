@@ -58,6 +58,24 @@ _TOKEN = re.compile(
     rf"|(?<![\d.,−–-])(?=\d{{1,3}}(?:,\d{{3}})+(?!\d))|{_HYPHEN_COMMA}){_NUM}%?)"
 )
 _MONEY_LABEL = re.compile(r"(개별공시지가|공시지가|연면적|대지면적|대지|연면적 기준|대지면적 기준)\s*[:=]?\s*(?:약\s*)?$")
+# 값 바로 앞의 이름표. 거래 행의 거래금액·회귀 예측금액·오차율을 가른다.
+_LABEL_END = r"(?:은|는|이|가)?[\s*:=]*(?:약\s*)?$"
+_VALUE_LABELS = (
+    ("price", "price", re.compile(r"(?:거래\s*금액|거래가|실거래가|실제\s*(?:금액|가격|값)?)" + _LABEL_END)),
+    ("price", "predicted", re.compile(r"예측\s*(?:금액|가격|값|가)?" + _LABEL_END)),
+    # 평균·중위 오차 같은 집계값은 한 거래의 오차율이 아니다. 집계 말이 앞에 있으면 첫 묶음이 잡힌다.
+    ("number", "error_pct", re.compile(
+        r"((?:평균|중위|중앙값?|전체|학습|검증)\s*)?(?:절대\s*)?(?:백분율\s*)?(?:오차|잔차)율?" + _LABEL_END)),
+)
+
+
+def _value_label(kind: str, before: str) -> str:
+    for of, name, pattern in _VALUE_LABELS:
+        if of == kind and (found := pattern.search(before)):
+            return "" if found.lastindex else name
+    return ""
+
+
 _FIELDS = {
     "price": ("price",),
     "unit_price": ("unit_price_gross", "unit_price_land"),
@@ -87,6 +105,7 @@ class Claim:
     value: float | None = None
     step: float = 1
     fields: tuple[str, ...] = ()
+    label: str = ""
 
     def matches(self, candidate: object) -> bool:
         return (
@@ -151,7 +170,10 @@ def claims_in(text: str, offset: int = 0) -> list[Claim]:
                 fields = (fields[int(land)],)
         if kind == "unit_price" and label in ("개별공시지가", "공시지가"):
             kind, value, step, fields = "assessed", value * 10_000, step * 10_000, _FIELDS["assessed"]
-        claims.append(Claim(start + offset, match.end() + offset, text[start:match.end()], kind, value, step, fields))
+        claims.append(Claim(
+            start + offset, match.end() + offset, text[start:match.end()], kind, value, step, fields,
+            _value_label(kind, text[:match.start()]),
+        ))
     for index, (left, right) in enumerate(zip(claims, claims[1:])):
         connector = text[left.end - offset:right.start - offset]
         if left.kind == "number" and _RANGE_JOIN.fullmatch(connector):
@@ -189,18 +211,42 @@ def answer_groups(answer: str):
             yield group
 
 
-def row_values(claim: Claim, row: dict) -> dict[str, float]:
+def _fit_fields(claim: Claim, linked: bool) -> tuple[str, ...]:
+    """회귀 예측이 있는 행에서 맞춰 볼 예측금액·오차율 칸.
+
+    이름표가 없으면 그 행과 연결된 문장(linked)에서만 본다. 아무 행의 값과 우연히 맞는 것을 막는다.
+    """
+    percent = claim.raw.endswith("%")
+    if claim.kind == "price" and (claim.label == "predicted" or linked and not claim.label):
+        return ("predicted",)
+    if claim.kind == "number" and percent and (linked or claim.label == "error_pct"):
+        return ("error_pct",)
+    if claim.kind == "number" and not percent and linked:
+        return ("predicted", "error_pct") if claim.step < 1 else ("predicted",)
+    return ()
+
+
+def row_values(claim: Claim, row: dict, *, linked: bool = False) -> dict[str, float]:
     if claim.kind == "year":
         date = str(row.get("contract_date") or "")
         return {"contract_year": int(date[:4])} if re.match(r"20\d{2}-", date) else {}
     fields = claim.fields
     if claim.kind == "number" and not claim.raw.endswith("%"):
         fields = tuple(field for group in _FIELDS.values() for field in group)
+    if "predicted" in row:
+        fields = (() if claim.label == "predicted" else fields) + _fit_fields(claim, linked)
     return {field: row[field] for field in fields if row.get(field) is not None}
 
 
-def matching_rows(claim: Claim, rows: dict[int, dict]) -> set[int]:
-    return {number for number, row in rows.items() if any(claim.matches(v) for v in row_values(claim, row).values())}
+def _matches_any(claim: Claim, values: dict[str, float]) -> bool:
+    # 오차율은 부호를 뗀 크기로 적어도 같은 값이다.
+    return any(
+        claim.matches(value) or (field == "error_pct" and claim.matches(abs(value))) for field, value in values.items()
+    )
+
+
+def matching_rows(claim: Claim, rows: dict[int, dict], *, linked: bool = False) -> set[int]:
+    return {number for number, row in rows.items() if _matches_any(claim, row_values(claim, row, linked=linked))}
 
 
 def date_key(raw: str) -> str:
@@ -230,6 +276,12 @@ def linked_rows(group: list[Claim], lookup: dict[int, dict]) -> dict[int, dict]:
         for number in matching_rows(claim, rows):
             scores[number] += 1
     stated_count = max((int(claim.value) for claim in group if claim.kind == "count"), default=1)
+    if not any(scores.values()):
+        # 거래금액·면적 없이 날짜와 예측·오차율만 적은 문장
+        for claim in group:
+            fields = _fit_fields(claim, True)
+            for number, row in rows.items():
+                scores[number] += _matches_any(claim, {field: row[field] for field in fields if row.get(field) is not None})
     positive = sorted((score for score in scores.values() if score > 0), reverse=True)
     if not positive:
         return {}
