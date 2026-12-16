@@ -191,13 +191,13 @@ function Get-RemoteBackupPaths([string]$SelectedScope) {
         "backend/app/region_sido.py", "backend/app/region_canonical.py",
         "backend/app/region_scope.py", "backend/app/collective/schemas.py",
         "pipeline/region_canonical.py", "shared", "frontend-built/tsconfig.json",
-        "frontend-built/vite.config.ts", "frontend-built/src"
+        "frontend-built/vite.config.ts", "frontend-built/tailwind.config.js", "frontend-built/src"
       ) | ForEach-Object { [void]$paths.Add($_) }
     }
     "land" {
       @(
         "backend/app", "shared", "frontend/tsconfig.json",
-        "frontend/vite.config.ts", "frontend/src"
+        "frontend/vite.config.ts", "frontend/tailwind.config.js", "frontend/src"
       ) | ForEach-Object { [void]$paths.Add($_) }
     }
     "collective" {
@@ -207,7 +207,7 @@ function Get-RemoteBackupPaths([string]$SelectedScope) {
         "backend/app/main.py", "backend/app/feature_gates.py",
         "backend/app/product_gate.py", "backend/app/map/vworld_client.py",
         "shared", "frontend-collective/tsconfig.json",
-        "frontend-collective/vite.config.ts", "frontend-collective/src"
+        "frontend-collective/vite.config.ts", "frontend-collective/tailwind.config.js", "frontend-collective/src"
       ) | ForEach-Object { [void]$paths.Add($_) }
     }
     "profile" {
@@ -231,7 +231,7 @@ function Get-RemoteBackupPaths([string]$SelectedScope) {
         "frontend-lab/tailwind.config.js", "frontend-lab/postcss.config.js",
         "frontend-lab/index.html", "frontend-lab/src",
         "frontend-built/tsconfig.json", "frontend-built/vite.config.ts",
-        "frontend-built/src", "frontend-rent/src", "deploy/templates",
+        "frontend-built/tailwind.config.js", "frontend-built/src", "frontend-rent/src", "deploy/templates",
         "deploy/scripts/setup-ch2-lab-auth.sh",
         "deploy/scripts/vps_apply_scope.sh",
         "data/한은 연간", "data/한은 월간"
@@ -272,7 +272,7 @@ function Get-RemoteBackupPaths([string]$SelectedScope) {
         "frontend/tsconfig.json", "frontend/vite.config.ts",
         "frontend/tailwind.config.js", "frontend/src",
         "frontend-built/tsconfig.json", "frontend-built/vite.config.ts",
-        "frontend-built/src", "frontend-collective/tsconfig.json",
+        "frontend-built/tailwind.config.js", "frontend-built/src", "frontend-collective/tsconfig.json",
         "frontend-collective/vite.config.ts", "frontend-collective/tailwind.config.js",
         "frontend-collective/src", "frontend-profile/package.json",
         "frontend-profile/package-lock.json", "frontend-profile/tsconfig.json",
@@ -562,18 +562,18 @@ try {
       # backend/app/region_canonical.py 가 sys.path로 re-export 하는 SSOT
       Invoke-Scp @("pipeline/region_canonical.py") "pipeline/"
       Invoke-Scp @("shared") "."
-      Invoke-Scp @("frontend-built/tsconfig.json", "frontend-built/vite.config.ts", "frontend-built/src") "frontend-built/"
+      Invoke-Scp @("frontend-built/tsconfig.json", "frontend-built/vite.config.ts", "frontend-built/tailwind.config.js", "frontend-built/src") "frontend-built/"
     }
     "land" {
       Invoke-Scp @("backend/app") "backend/"
       Invoke-Scp @("shared") "."
-      Invoke-Scp @("frontend/tsconfig.json", "frontend/vite.config.ts", "frontend/src") "frontend/"
+      Invoke-Scp @("frontend/tsconfig.json", "frontend/vite.config.ts", "frontend/tailwind.config.js", "frontend/src") "frontend/"
     }
     "collective" {
       Invoke-Scp @("backend/app/collective", "backend/app/collective_commercial", "backend/app/collective2", "backend/app/ai", "backend/app/config.py", "backend/app/main.py", "backend/app/feature_gates.py", "backend/app/product_gate.py") "backend/app/"
       Invoke-Scp @("backend/app/map/vworld_client.py") "backend/app/map/"
       Invoke-Scp @("shared") "."
-      Invoke-Scp @("frontend-collective/tsconfig.json", "frontend-collective/vite.config.ts", "frontend-collective/src") "frontend-collective/"
+      Invoke-Scp @("frontend-collective/tsconfig.json", "frontend-collective/vite.config.ts", "frontend-collective/tailwind.config.js", "frontend-collective/src") "frontend-collective/"
     }
     "profile" {
       Invoke-Scp @("backend/app") "backend/"
@@ -587,7 +587,7 @@ try {
       Invoke-Scp @("shared") "."
       Invoke-Scp @("docs/lab") "docs/"
       Invoke-Scp @("frontend-lab/package.json", "frontend-lab/package-lock.json", "frontend-lab/tsconfig.json", "frontend-lab/vite.config.ts", "frontend-lab/tailwind.config.js", "frontend-lab/postcss.config.js", "frontend-lab/index.html", "frontend-lab/src") "frontend-lab/"
-      Invoke-Scp @("frontend-built/tsconfig.json", "frontend-built/vite.config.ts", "frontend-built/src") "frontend-built/"
+      Invoke-Scp @("frontend-built/tsconfig.json", "frontend-built/vite.config.ts", "frontend-built/tailwind.config.js", "frontend-built/src") "frontend-built/"
       Invoke-Scp @("frontend-rent/src") "frontend-rent/"
       Invoke-Scp @("deploy/templates") "deploy/"
       Invoke-Scp @("deploy/scripts/setup-ch2-lab-auth.sh", "deploy/scripts/vps_apply_scope.sh") "deploy/scripts/"
@@ -626,7 +626,7 @@ try {
       # region_canonical SSOT (backend re-export imports pipeline module)
       Invoke-Scp @("pipeline/region_canonical.py") "pipeline/"
       Invoke-Scp @("frontend/tsconfig.json", "frontend/vite.config.ts", "frontend/tailwind.config.js", "frontend/src") "frontend/"
-      Invoke-Scp @("frontend-built/tsconfig.json", "frontend-built/vite.config.ts", "frontend-built/src") "frontend-built/"
+      Invoke-Scp @("frontend-built/tsconfig.json", "frontend-built/vite.config.ts", "frontend-built/tailwind.config.js", "frontend-built/src") "frontend-built/"
       Invoke-Scp @("frontend-collective/tsconfig.json", "frontend-collective/vite.config.ts", "frontend-collective/tailwind.config.js", "frontend-collective/src") "frontend-collective/"
       Invoke-Scp @("frontend-profile/package.json", "frontend-profile/package-lock.json", "frontend-profile/tsconfig.json", "frontend-profile/vite.config.ts", "frontend-profile/tailwind.config.js", "frontend-profile/postcss.config.js", "frontend-profile/index.html", "frontend-profile/src") "frontend-profile/"
       Invoke-Scp @("frontend-rent/package.json", "frontend-rent/tsconfig.json", "frontend-rent/vite.config.ts", "frontend-rent/tailwind.config.js", "frontend-rent/postcss.config.js", "frontend-rent/index.html", "frontend-rent/src") "frontend-rent/"
