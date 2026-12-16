@@ -72,6 +72,8 @@ import {
   type CommercialAssetKind,
 } from "./utils/commercialAssetTypes";
 import { assetColorVars } from "./collective2/assetAppearance";
+import AssetKindLegend from "./collective2/AssetKindLegend";
+import { periodsDifferNotice } from "./collective2/periodsDifferNotice";
 import { useCollectiveDeepLink } from "./hooks/useCollectiveDeepLink";
 import { profileHref, resolveCollectiveProfileTarget } from "./utils/profileLink";
 import { buildCollectiveListContext } from "./api/aiContext";
@@ -646,7 +648,7 @@ export default function App({ combinedPreview = false }: { combinedPreview?: boo
       <MacroStatsHeader
         currentApp="collective"
         title={combinedPreview ? "집합부동산 통합 시험" : "주거형 집합부동산"}
-        titleAction={!narrow ? <CollectiveAnalysisGuide kind="residential" /> : null}
+        titleAction={!narrow ? <CollectiveAnalysisGuide kind={combinedPreview ? "combined" : "residential"} /> : null}
         fontPct={fontPct}
         fontStepMin={fontStepMin}
         fontStepMax={fontStepMax}
@@ -1034,8 +1036,7 @@ export default function App({ combinedPreview = false }: { combinedPreview?: boo
                     : commercialKinds.includes("collective_shop")
                       ? " 상가 m은 선택 지역·기간의 도로명별 평균이며, 도로선은 위치를 표시합니다."
                       : ""}
-                <span className="mr-1 rounded bg-slate-950 px-1 text-amber-200">주거용</span>
-                <span className="mr-1 rounded bg-cyan-950 px-1 text-cyan-200">비주거용</span>
+                <AssetKindLegend kinds={[...assetKinds, ...commercialKinds]} />
                 이름 라벨은 유형별 거래수 상위 {MAP_LABEL_LIMIT}개가 표시 대상입니다.
                 라벨이나 도로선을 선택하면 상세 거래 정보를 볼 수 있습니다.
                 {areaBasisParts.length ? ` 단가 면적 기준은 ${areaBasisParts.join(", ")}입니다.` : ""}
@@ -1066,7 +1067,7 @@ export default function App({ combinedPreview = false }: { combinedPreview?: boo
           {scope && buildingsQ.isError && <p className="text-sm text-red-600">건물 목록을 불러오지 못했습니다.</p>}
           {scope?.includeShops && shopsQ.isLoading && <p role="status" className="text-sm text-slate-500">비주거 도로 목록을 불러오는 중입니다…</p>}
           {scope?.includeShops && shopsQ.isError && <p role="alert" className="text-sm text-red-600">비주거 도로 목록을 불러오지 못했습니다.</p>}
-          {periodsDiffer && <p role="status" className="text-xs text-amber-700 dark:text-amber-300">주거와 상가의 실제 집계기간이 다릅니다. 각각의 상세에서 기간을 확인하세요.</p>}
+          {periodsDiffer && <p role="status" className="text-xs text-amber-700 dark:text-amber-300">{periodsDifferNotice(commercialKinds)}</p>}
           {scope && (buildingsQ.data || shopsQ.data) && (
             <>
               <div className="flex flex-wrap items-center gap-2 mb-2">

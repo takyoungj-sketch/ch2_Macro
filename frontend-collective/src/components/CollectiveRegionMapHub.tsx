@@ -1846,7 +1846,7 @@ export default function CollectiveRegionMapHub({
         }) ? (
           <p
             role="status"
-            className="pointer-events-none absolute top-2 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded bg-white/90 px-2 py-1 text-[11px] text-slate-700 shadow"
+            className="pointer-events-none absolute top-2 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded bg-white px-2 py-1 text-[11px] text-slate-700 shadow"
           >
             {MAP_ZOOM_HINT_TEXT}
           </p>
