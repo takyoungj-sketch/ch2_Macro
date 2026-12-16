@@ -34,6 +34,7 @@ from test_pay_s3d4_settle import APPROVED_AT, SETTLE, _answer, _frame, _stuck  #
 from test_platform_billing_report import ro, roles, run_json  # noqa: F401 - fixtures
 
 KEY_1 = f"{KEY}-1"
+UNCONFIRMED = ("cancel_signal", "canceled_unconfirmed")  # 확인 안 된 취소가 처음 보였을 때 붙는 이력
 
 
 @pytest.fixture(autouse=True)
@@ -207,12 +208,12 @@ def test_a_doubtful_cancel_closes_nothing(db, toss, charges, late, change):  # n
     for name in ("subscriptions", "entitlements", "users"):
         assert after[name] == before[name]
     row = _ledger_row(db, order)
-    assert (row["status"], row["approved_at"], row["review_needed"]) == ("unknown", None, False)
-    assert _reasons(row) == [*reasons, "canceled_unconfirmed"]
+    assert (row["status"], row["approved_at"], row["review_needed"]) == ("unknown", None, True)
+    assert _reasons(row) == [*reasons, *UNCONFIRMED]
     assert charges == [] and toss.delete.calls == []
     _canceled(toss)  # 답이 맞아지면 다음 실행이 닫는다
     assert ws._process_due(db, sub_id, _now()) == "declined"
-    _closed(db, order, [*reasons, "canceled_unconfirmed"])
+    _closed(db, order, [*reasons, *UNCONFIRMED])
 
 
 @pytest.mark.parametrize("change", [DOUBTFUL[0], DOUBTFUL[-2], {"orderId": "ch2-9-9-20260101"}])
@@ -225,7 +226,7 @@ def test_a_doubtful_charge_response_closes_nothing(db, toss, monkeypatch, change
     before = _table(db)
     assert ws._process_due(db, sub_id, _now()) == "unknown"
     row = _ledger_row(db, order)
-    assert (row["status"], _reasons(row)) == ("unknown", ["lookup_absent", "canceled_unconfirmed"])
+    assert (row["status"], _reasons(row)) == ("unknown", ["lookup_absent", *UNCONFIRMED])
     assert row["history"][-1]["basis"] == "charge_response"
     assert _table(db) == before and toss.delete.calls == [] and calls == [order]
 
@@ -262,9 +263,9 @@ def test_a_repeated_cancel_closes_nothing(db, toss, charges, late, amounts, keys
         assert after[name] == before[name]
     row = _ledger_row(db, order)
     assert (row["status"], row["cancel_total_krw"], row["approved_at"]) == ("unknown", 0, None)
-    assert row["review_needed"] is marked and _locked(db)
-    # 이미 미확정이던 행에는 이력을 더 쌓지 않는다
-    reasons = [*_reasons(old), *([] if marked else ["canceled_unconfirmed"])]
+    assert row["review_needed"] is True and _locked(db)
+    # 이미 미확정이고 표시가 켜져 있던 행에는 이력을 더 쌓지 않는다
+    reasons = [*_reasons(old), *([] if marked else UNCONFIRMED)]
     assert _reasons(row) == reasons
     assert charges == [] and toss.delete.calls == []
     _canceled_with_keys(toss, (5000, 5000), (ONE, TWO))  # 중복이 풀리면 다음 실행이 닫는다
@@ -284,8 +285,8 @@ def test_a_repeated_cancel_in_the_charge_response_closes_nothing(db, toss, monke
     before = _everything(db)
     assert ws._process_due(db, sub_id, _now()) == "unknown"
     row = _ledger_row(db, order)
-    assert (row["status"], row["cancel_total_krw"], row["review_needed"]) == ("unknown", 0, False)
-    assert _reasons(row) == ["lookup_absent", "canceled_unconfirmed"]
+    assert (row["status"], row["cancel_total_krw"], row["review_needed"]) == ("unknown", 0, True)
+    assert _reasons(row) == ["lookup_absent", *UNCONFIRMED]
     assert row["history"][-1]["basis"] == "charge_response"
     assert {**_everything(db), "payment_ledger": 0} == {**before, "payment_ledger": 0}
     monkeypatch.setattr(ws, "get_payment_by_order", toss.lookup)  # 다음 실행부터는 조회가 답한다
@@ -293,7 +294,7 @@ def test_a_repeated_cancel_in_the_charge_response_closes_nothing(db, toss, monke
     assert calls == [order] and toss.delete.calls == []
     _canceled_with_keys(toss, (5000, 5000), (ONE, TWO))
     assert ws._process_due(db, sub_id, _now()) == "declined"
-    _closed(db, order, ["lookup_absent", "canceled_unconfirmed"])
+    _closed(db, order, ["lookup_absent", *UNCONFIRMED])
     _ended(db, sub_id, before)
     assert calls == [order] and toss.delete.calls == [KEY_1]
 
@@ -325,11 +326,173 @@ def test_a_doubtful_cancel_stays_in_the_report(db, toss, late, ro, caplog):  # n
     assert stale == f"billing result unknown for over 24h sub_id={sub_id} order_id={order_label(order)}"
     report = run_json(now=_now())[1]
     assert report["ledger_open"]["count"] == 1 and report["ledger_open_over_24h"] == 1
+    shown, = report["ledger_review"]["rows"]
+    assert (shown["status"], shown["reasons"]) == ("unknown", ["lookup_absent", *UNCONFIRMED])
 
 
 def test_the_report_names_the_new_reasons():
     assert billing_report._reason("canceled_unconfirmed") == "canceled_unconfirmed"
     assert billing_report._reason("grant_failed_canceled") == "grant_failed"
+
+
+# ---------------------------------------------------------------- 4-2. 취소를 본 뒤 조회가 "거래 없음"으로 바뀐다
+
+def _unconfirmed(toss, shape):  # noqa: F811
+    if shape == "repeated":
+        _canceled_with_keys(toss, (5000, 5000), (ONE, ONE))
+    else:
+        _doubt(toss, {shape: "missing"})
+
+
+SHAPES = ["repeated", "balanceAmount", "cancels"]
+
+
+def _blocked_without_a_trace(db, toss, sub_id, calls, expected):  # noqa: F811
+    """조회가 거래 없음이어도 승인 호출이 없고 네 표가 한 글자도 안 바뀐다."""
+    _answer(toss, "absent")
+    before, deleted = _everything(db), list(toss.delete.calls)
+    for _ in range(2):
+        assert ws._process_due(db, sub_id, _now()) == "blocked"
+        assert ws.renew_due_subscriptions(db) == 0
+    assert _everything(db) == before and calls == expected and toss.delete.calls == deleted
+
+
+@pytest.mark.parametrize("ledger", ["attempted", "unknown"])
+@pytest.mark.parametrize("shape", SHAPES)
+def test_an_unconfirmed_cancel_is_never_charged_again(db, toss, charges, late, caplog, shape, ledger):  # noqa: F811
+    sub_id, order = late(ledger=ledger)
+    _unconfirmed(toss, shape)
+    before = _everything(db)
+    for _ in range(2):
+        assert ws._process_due(db, sub_id, _now()) == "unknown"
+    row = _ledger_row(db, order)
+    assert (row["status"], row["review_needed"]) == ("unknown", True) and _reasons(row).count("cancel_signal") == 1
+    _blocked_without_a_trace(db, toss, sub_id, charges, [])
+    assert f"BILLING_REVIEW blocked sub_id={sub_id} order={order_label(order)}" in caplog.text
+    _canceled(toss)
+    assert ws._process_due(db, sub_id, _now()) == "declined"
+    _closed(db, order, _reasons(row))
+    _ended(db, sub_id, before)
+    assert charges == [] and toss.delete.calls == [KEY_1] and not _locked(db)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_an_unconfirmed_charge_response_is_never_charged_again(db, toss, monkeypatch, shape):  # noqa: F811
+    due, calls = NOW - HOUR, []
+    sub_id = _add(db, due=due, end=due)
+    order = ws.order_id_for(sub_id, due, START)
+    _unconfirmed(toss, shape)
+    _charge_answers(monkeypatch, toss, calls)
+    assert ws._process_due(db, sub_id, _now()) == "unknown"
+    row = _ledger_row(db, order)
+    assert row["review_needed"] is True and {i["basis"] for i in row["history"][-2:]} == {"charge_response"}
+    _blocked_without_a_trace(db, toss, sub_id, calls, [order])
+
+
+def test_a_refunded_order_whose_mark_was_turned_off_is_marked_again(cli, db, toss, charges, late):  # noqa: F811
+    sub_id, order = late()
+    _answer(toss, "PARTIAL_CANCELED")
+    _apply(cli, SETTLE, order)
+    _canceled(toss, 3000, 7000)
+    _apply(cli, "refund-apply", order)
+    _unconfirmed(toss, "balanceAmount")
+    assert _webhook(db, order) == (200, "cancel_signal")
+    _canceled(toss, 3000, 7000)
+    assert _apply(cli, "review-off", order, "--why", "late-signal")["changed"] == 1
+    off = _ledger_row(db, order)
+    assert (off["status"], off["review_needed"]) == ("canceled", False)
+    _unconfirmed(toss, "repeated")
+    assert ws._process_due(db, sub_id, _now()) == "unknown"
+    row = _ledger_row(db, order)
+    assert row == {**off, "review_needed": True, "updated_at": row["updated_at"]}  # 이력은 이미 있어 더 붙지 않는다
+    _blocked_without_a_trace(db, toss, sub_id, charges, [])
+    assert _ledger_row(db, order) == row
+
+
+PAID = [("approved", 0), ("partial_canceled", 3000), ("canceled", 10000)]
+
+
+def _recorded(db, order, status, total):  # noqa: F811
+    _sql(db, "UPDATE payment_ledger SET status = :s, cancel_total_krw = :t WHERE order_id = :o", s=status, t=total, o=order)
+
+
+@pytest.mark.parametrize(("status", "total"), PAID)
+def test_a_paid_order_is_not_charged_even_without_a_mark(db, platform, toss, charges, late, caplog, status, total):  # noqa: F811
+    sub_id, order = late()
+    _recorded(db, order, status, total)
+    assert not _locked(db)
+    _blocked_without_a_trace(db, toss, sub_id, charges, [])
+    assert f"BILLING_REVIEW paid_order sub_id={sub_id} order={order_label(order)} ledger={status}" in caplog.text
+    assert _lock_is_free(platform, sub_id)
+
+
+@pytest.mark.parametrize(("status", "total"), PAID)
+@pytest.mark.parametrize("how", ["overdue", "cancel_scheduled"])
+def test_a_paid_order_still_expires_without_a_charge(db, toss, charges, late, status, total, how):  # noqa: F811
+    """청구 없이 끝내는 길은 전과 같다."""
+    sub_id, order = late()
+    _recorded(db, order, status, total)
+    if how == "cancel_scheduled":
+        _set(db, sub_id, "cancel_at_period_end = TRUE")
+    _answer(toss, "absent")
+    before = _ledger_row(db, order)
+    assert ws._process_due(db, sub_id, NOW + 49 * HOUR if how == "overdue" else _now()) == "expired"
+    sub, = _table(db)
+    assert (sub["status"], sub["toss_billing_key"]) == ("expired", None) and charges == []
+    assert _ledger_row(db, order) == before
+
+
+def test_an_unconfirmed_cancel_expires_after_48_hours(db, toss, charges, late):  # noqa: F811
+    sub_id, order = late()
+    _unconfirmed(toss, "repeated")
+    assert ws._process_due(db, sub_id, _now()) == "unknown"
+    _answer(toss, "absent")
+    assert ws._process_due(db, sub_id, NOW + 49 * HOUR) == "expired"
+    sub, = _table(db)
+    assert (sub["status"], sub["toss_billing_key"]) == ("expired", None)
+    assert charges == [] and toss.delete.calls == [KEY_1]
+    row = _ledger_row(db, order)
+    assert (row["status"], row["review_needed"], _reasons(row)[-1]) == ("void", True, "overdue_48h") and _locked(db)
+
+
+def test_a_failure_after_an_unconfirmed_cancel_keeps_the_mark(db, toss, charges, late):  # noqa: F811
+    sub_id, order = late()
+    _unconfirmed(toss, "repeated")
+    assert ws._process_due(db, sub_id, _now()) == "unknown"
+    _answer(toss, "ABORTED")
+    assert ws._process_due(db, sub_id, _now()) == "declined"
+    row = _ledger_row(db, order)
+    assert (row["status"], row["review_needed"]) == ("declined", True) and _locked(db)
+    assert _table(db)[0]["status"] == "past_due" and charges == [] and toss.delete.calls == [KEY_1]
+
+
+@pytest.mark.parametrize("ledger", ["attempted", "unknown", "declined", None])
+def test_an_order_without_a_payment_is_charged_as_before(db, toss, charges, late, ledger):  # noqa: F811
+    sub_id, order = late(ledger=ledger or "unknown")
+    if ledger is None:
+        _sql(db, "DELETE FROM payment_ledger")
+    _answer(toss, "absent")
+    assert ws._process_due(db, sub_id, _now()) == "approved"
+    assert charges == [order] and _table(db)[0]["status"] == "active"
+
+
+@pytest.mark.parametrize("broken", ["flag_cancel_signal", "record_unknown"])
+def test_a_failed_mark_is_not_swallowed(db, platform, toss, charges, late, monkeypatch, broken):  # noqa: F811
+    """표시와 미확정 기록은 함께 남거나 함께 안 남는다. 다음 실행이 다시 한다."""
+    sub_id, order = late(ledger="attempted")
+    _unconfirmed(toss, "repeated")
+    before = _everything(db)
+    with monkeypatch.context() as patch:
+        patch.setattr(pl, broken, _boom)
+        with pytest.raises(RuntimeError):
+            ws._process_due(db, sub_id, _now())
+        db.rollback()
+        with pytest.raises(RuntimeError):
+            ws.renew_due_subscriptions(db)
+    assert _everything(db) == before and _lock_is_free(platform, sub_id) and charges == []
+    assert ws._process_due(db, sub_id, _now()) == "unknown"
+    assert _reasons(_ledger_row(db, order)) == [*_reasons(before["payment_ledger"][0]), *UNCONFIRMED]
+    _blocked_without_a_trace(db, toss, sub_id, charges, [])
 
 
 # ---------------------------------------------------------------- 5. 하나라도 어긋나면 전부 되돌린다
@@ -377,9 +540,9 @@ def test_a_failure_in_the_middle_undoes_everything(db, platform, toss, charges, 
         assert after[name] == before[name]
     row = _ledger_row(db, order)
     assert (row["status"], row["approved_at"], row["cancel_total_krw"]) == ("unknown", None, 0)
-    assert _reasons(row) == [*reasons, "canceled_unconfirmed"]
+    assert _reasons(row) == [*reasons, *UNCONFIRMED]
     assert ws._process_due(db, sub_id, _now()) == "declined"
-    _closed(db, order, [*reasons, "canceled_unconfirmed"])
+    _closed(db, order, [*reasons, *UNCONFIRMED])
 
 
 def test_a_subscription_that_changed_meanwhile_keeps_its_key(db, toss, late):  # noqa: F811
