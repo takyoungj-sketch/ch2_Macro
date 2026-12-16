@@ -27,10 +27,10 @@ def _fit_errors(y, X, frame, *, response_scale: str, pool_refit: bool):
 
 
 def regression_rows(conn, request: dict, notes: dict | None = None) -> list[dict]:
-    """화면 회귀의 지역 표본 행. 적합에 든 행에는 예측·오차율·절대오차 순위를 붙인다.
+    """화면 회귀의 지역 표본 행. 적합에 든 행에는 예측·오차율을 붙인다.
 
     `notes`(서버 내부용)에는 행에 담기지 않는 사실을 적는다: `prediction`(못 붙인 이유), `iqr`(제외 전·제외 건수),
-    `mape`(거래별 오차의 평균 절대값), `fitted`(추출 전 적합 표본).
+    `mape`(거래별 오차의 평균 절대값), `fitted`(추출 전 적합 표본. `error_raw`는 반올림 전 오차율).
     """
     notes = {} if notes is None else notes
     notes["prediction"] = PREDICTION_MISSING
@@ -106,9 +106,9 @@ def regression_rows(conn, request: dict, notes: dict | None = None) -> list[dict
         size = errors["error_pct"].abs()
         notes["prediction"] = None
         notes["mape"] = float(size.mean()) if np.isfinite(size).any() else None
-        # 순위는 2,000행 추출 전, 반올림 전 값으로 적합 표본 전체에서 매긴다.
         # 반올림은 화면(residuals.py)과 같은 파이썬 round를 쓴다.
-        rounded = errors.map(lambda value: round(value, 1))
-        result = result.join(rounded.assign(abs_error_rank=size.rank(method="min", ascending=False)))
-        notes["fitted"] = result.loc[y.index]
-    return result.sort_values("diag_contract_date", ascending=False, kind="stable").to_dict(orient="records")
+        result = result.join(errors.map(lambda value: round(value, 1)))
+    result = result.sort_values("diag_contract_date", ascending=False, kind="stable")
+    if errors is not None:
+        notes["fitted"] = result.loc[result.index.isin(y.index)].join(errors["error_pct"].rename("error_raw"))
+    return result.to_dict(orient="records")

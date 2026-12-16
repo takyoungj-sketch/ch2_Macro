@@ -101,10 +101,6 @@ def test_rows_carry_the_screen_fit(screen, scale):
 
     fitted = [row for row in rows.values() if row["fit"] == "포함"]
     assert len(fitted) == primary.n == len(frame) - 1
-    assert sorted(row["abs_error_rank"] for row in fitted) == list(range(1, len(fitted) + 1))
-    by_rank = sorted(fitted, key=lambda row: row["abs_error_rank"])
-    sizes = [abs(row["error_pct"]) for row in by_rank]
-    assert sizes == sorted(sizes, reverse=True)
     for row in fitted:
         assert row["error_pct"] == pytest.approx((row["price"] - row["predicted"]) / row["price"] * 100, abs=0.06 + 5 / row["price"])
 
@@ -131,29 +127,140 @@ def test_excluded_row_is_blank_and_header_explains_columns(screen):
     header = lines[0].split("|")
     at = header.index("fit")
     assert header[at + 1:at + 4] == [
-        "predicted(만원, 회귀 예측)", "error_pct(%, (실제-예측)/실제, 양수=과소평가)",
-        "abs_error_rank(적합 표본 중 절대오차 큰 순)",
+        "predicted(만원, 회귀 예측)", "error_pct(%, (실제-예측)/실제, 양수=과소평가)", "transaction_type",
     ]
     cells = lines[ids[7004]].split("|")
-    assert cells[at].startswith("제외:") and cells[at + 1:at + 4] == ["", "", ""]
+    assert cells[at].startswith("제외:") and cells[at + 1:at + 3] == ["", ""]
     fitted = lines[ids[7001]].split("|")
-    assert fitted[at] == "포함" and all(fitted[at + 1:at + 4]) and "." not in fitted[at + 3]
+    assert fitted[at] == "포함" and all(fitted[at + 1:at + 3]) and "." not in fitted[at + 1]
     assert all(len(line.split("|")) == len(header) for line in lines)
 
 
-def test_rank_is_given_before_sampling(screen, monkeypatch):
-    full = {row["row_no"]: row for row in _load(_request())[0]}
-    monkeypatch.setattr(rows_module, "TRANSACTION_LIMIT", 20)
-    sampled, total, _, _ = _load(_request())
-    assert (len(sampled), total) == (20, 60)
-    ranks = {(row["period"], row["price"]): row["abs_error_rank"] for row in full.values()}
-    assert all(ranks[row["period"], row["price"]] == row["abs_error_rank"] for row in sampled)
-    assert max(row["abs_error_rank"] for row in sampled) > 20
+def _tables(text):
+    """근거 글의 오차 표 -> {제목: [칸 목록, ...]}. 거래 CSV보다 앞에 있어야 한다."""
+    block = text.split("거래별 오차 표(", 1)[1].split("\n\n같은 조회 조건의 거래 목록", 1)[0]
+    parts = [part.splitlines() for part in block.split("\n[")[1:]]
+    return {lines[0].rstrip("]"): [line.split("|") for line in lines[1:] if "|" in line and not line.startswith("순위|")] for lines in parts}
+
+
+def _expected(frame, limit, key):
+    primary = _screen_fit(frame, "linear")
+    request = engine.RegressionRunRequest.model_validate(_request())
+    y, X, _ = engine._build_design_matrix(frame, request.variables, unified=False, response_scale="linear")
+    design = np.column_stack([np.ones(len(X)), X.to_numpy()])
+    predicted = design @ np.linalg.lstsq(design, y.to_numpy(), rcond=None)[0]
+    assert primary.n == len(y)
+    error = pd.Series((y.to_numpy() - predicted) / y.to_numpy() * 100, index=y.index)
+    size = key(error)
+    return [round(value, 1) for value in error[size.sort_values(ascending=False).index[:limit]]]
+
+
+def test_error_tables_are_sorted_over_the_whole_fit_before_sampling(screen, monkeypatch):
+    monkeypatch.setattr(rows_module, "REGRESSION_TRANSACTION_LIMIT", 20)
+    frame = screen["frame"]
+    frame["building_use"] = "업무|시설"
+    frame["transaction_id"] += 9_100_000_000
+    text, data, _ = _text(monkeypatch, _request())
+    assert (len(data.rows), data.total_rows) == (20, 60)
+    assert "거래별 오차 표(기본 회귀 적합 표본 60건 전체에서 정렬). 오차율(%) = (거래금액 - 예측금액) / 거래금액 × 100. " in text
+    assert "순위|row_no|계약일|거래금액|예측금액|오차율(%)|연면적(㎡)|건축물용도" in text
+    tables = _tables(text)
+    for title, limit, key in (
+        ("절대오차 큰 순, 20건까지", 20, lambda e: e.abs()),
+        ("과소평가(오차율 양수) 큰 순, 10건까지", 10, lambda e: e[e > 0]),
+        ("과대평가(오차율 음수) 큰 순, 10건까지", 10, lambda e: -e[e < 0]),
+    ):
+        assert [float(row[5]) for row in tables[title]] == _expected(frame, limit, key)
+        assert [row[0] for row in tables[title]] == [str(i) for i in range(1, limit + 1)]
+    rows = {str(row["row_no"]): row for row in data.rows}
+    cells = [row for table in tables.values() for row in table]
+    assert {len(row) for row in cells} == {8} and {row[7] for row in cells} == {"업무 시설"}
+    inside = [row for row in cells if row[1] != "추출 밖"]
+    assert inside and len(inside) < len(cells)
+    for row in inside:
+        real = rows[row[1]]
+        assert (row[2], row[3], float(row[5]), float(row[6])) == (real["period"], real["price_text"], real["error_pct"], real["area_sqm"])
+        assert row[4] == rows_module._price_text(round(real["predicted"]))
+    assert not any(str(identifier) in text for identifier in frame.transaction_id)
+    assert identifier_rules(text) == []
+
+
+def test_tied_errors_share_a_rank_in_list_order(screen, monkeypatch):
+    frame = screen["frame"]
+    worst = int(_screen_fit(frame, "linear").residuals.influential[0].transaction_id)
+    twin = frame[frame.transaction_id == worst].assign(transaction_id=9999)
+    screen["frame"] = pd.concat([frame, twin], ignore_index=True)
+    text, _, _ = _text(monkeypatch, _request())
+    table = _tables(text)["절대오차 큰 순, 20건까지"]
+    ranks = [int(row[0]) for row in table]
+    tied = [rank for rank in ranks if ranks.count(rank) == 2]
+    assert len(tied) == 2 and tied[0] + 1 not in ranks
+    first, second = [int(row[1]) for row in table if int(row[0]) == tied[0]]
+    assert first < second
+
+
+def test_empty_side_of_the_table_says_none():
+    fitted = pd.DataFrame({
+        "transaction_id": [1], "price": [100.0], "predicted": [150.0], "error_pct": [-50.0], "error_raw": [-50.0],
+        "gross_area": [10.0], "diag_contract_date": ["2026-01-02"], "contract_year": [2026], "building_use": [None],
+    })
+    text, outside = rows_module.error_tables(fitted, {1: 1})
+    assert "[과소평가(오차율 양수) 큰 순, 10건까지]\n없음\n" in text and outside == {}
+    assert text.endswith("1|1|2026-01-02|100만원|150만원|-50.0|10.0|")
+
+
+def test_only_regression_requests_use_the_lower_row_limit(screen, monkeypatch):
+    assert (rows_module.REGRESSION_TRANSACTION_LIMIT, rows_module.TRANSACTION_LIMIT) == (1_800, 2_000)
+    rows = [{"price": i} for i in range(2_100)]
+    assert len(rows_module._sample(rows, "s", rows_module.TRANSACTION_LIMIT)[0]) == 2_000
+    limits = []
+    monkeypatch.setattr(rows_module, "_sample", lambda rows, seed, limit: (limits.append(limit), (rows, len(rows)))[1])
+    _load(_request())
+    assert limits == [1_800]
+    monkeypatch.setattr(rows_module, "build_transaction_where", lambda **_: ("TRUE", {}))
+    db = SimpleNamespace(execute=lambda *a: SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: [])))
+    rows_module.fetch_built_rows_with_ids(db, query_scope={"asset_type": "commercial"}, seed_text="s")
+    assert limits == [1_800, 2_000]
+
+
+def test_trade_only_in_the_table_is_checked_against_itself(screen, monkeypatch):
+    frame = screen["frame"]
+    frame["diag_contract_date"] = [f"2026-{1 + i // 28:02d}-{1 + i % 28:02d}" for i in range(len(frame))]
+    monkeypatch.setattr(rows_module, "REGRESSION_TRANSACTION_LIMIT", 20)
+    _, data, _ = _text(monkeypatch, _request())
+    assert data.outside_rows and all(number < 0 for number in data.outside_rows)
+    lookup = built_regression.verification_rows(data)
+    first, second = list(data.outside_rows.values())[:2]
+
+    def check(row, error, predicted):
+        answer = f"{row['contract_date']} 거래의 오차율은 {error}%, 예측금액은 {predicted:,}만원입니다"
+        verification, numbers = verify_answer(answer, built_regression.answer_evidence(data), rows=lookup)
+        assert numbers == set()  # 거래 행에 없는 번호를 화면으로 내보내지 않는다.
+        return [span.kind for span in verification.number_spans], verification
+
+    assert check(first, first["error_pct"], round(first["predicted"]))[0] == ["row_match", "row_match"]
+    kinds, verification = check(first, second["error_pct"], round(second["predicted"]))
+    assert "row_match" not in kinds and "evidence_match" not in kinds
+    for item in verification.items:
+        assert not item.row_numbers and "-" not in item.message.split("값이 다릅니다.")[-1].split(" ")[1]
+
+
+@pytest.mark.parametrize("facts, request_extra, shown", [
+    ({"partial_tx_count": 3}, {}, True), ({"analysis_scope": {"partial_tx_count": 3}}, {}, True),
+    ({"partial_tx_count": 0}, {}, False), ({}, {}, False),
+    ({"partial_tx_count": 3}, {"include_partial": True}, False),
+])
+def test_partial_ownership_line(screen, monkeypatch, facts, request_extra, shown):
+    facts = {**facts, "regression_partial_excluded": 77}
+    text, _, _ = _text(monkeypatch, _request(**request_extra), facts)
+    line = "\n지분 거래 제외: 회귀 지역 표본은 지분 거래 3건을 뺀 수이며, 거래목록 건수에는 들어 있음\n"
+    assert (line in text) is shown
+    assert "77건" not in text
 
 
 def test_rows_without_regression_have_no_prediction_columns():
     row = sanitize_row({"price": 100, "gross_area": 10}, 1)
-    assert not {"predicted", "error_pct", "abs_error_rank"} & set(row)
+    assert not {"predicted", "error_pct"} & set(row)
     assert "predicted" not in _csv_rows([row])
     assert "predicted" not in model_row_lookup([row])[1]
 
@@ -172,7 +279,7 @@ def test_time_adjusted_regression_says_so_instead_of_predicting(screen, monkeypa
     screen["year_index"] = SimpleNamespace(available=True, factor=lambda year: 1.1)
     text, data, _ = _text(monkeypatch, _request())
     assert "\n거래별 예측: 미제공(시점 보정 회귀)\n" in text
-    assert "error_pct(" not in text and data.transaction_mape is None
+    assert "error_pct(" not in text and "거래별 오차 표(" not in text and data.transaction_mape is None
 
 
 @pytest.mark.parametrize("case", ["raises", "too_few", "blocked"])
@@ -185,7 +292,7 @@ def test_failed_fit_keeps_the_question_alive(screen, monkeypatch, case):
         monkeypatch.setattr(fit_module, "judge_exog", lambda exog: SimpleNamespace(tier="blocked"))
     text, data, _ = _text(monkeypatch, _request())
     assert "\n거래별 예측: 미제공\n" in text
-    assert "error_pct(" not in text and data.rows and data.transaction_mape is None
+    assert "error_pct(" not in text and "거래별 오차 표(" not in text and data.rows and data.transaction_mape is None
 
 
 def _influential_facts(frame):
@@ -223,7 +330,7 @@ def test_ambiguous_influential_trade_gets_no_row_number(screen, monkeypatch):
     assert any("row_no" in item for item in shown)
 
     # 같은 거래 둘 중 하나만 추출돼도 행 번호를 붙이지 않는다.
-    monkeypatch.setattr(rows_module, "_sample", lambda rows, seed: ([r for r in rows if r["transaction_id"] != 9999], len(rows)))
+    monkeypatch.setattr(rows_module, "_sample", lambda rows, seed, limit: ([r for r in rows if r["transaction_id"] != 9999], len(rows)))
     _, data, _ = _text(monkeypatch, _request(), facts)
     shown = data.evidence_context["facts"]["screen_residuals"]["influential"]
     assert all("row_no" not in shown[i] for i in twins)
@@ -327,6 +434,14 @@ def test_row_number_is_not_numeric_evidence():
 def test_bare_year(answer, kind, has_transactions):
     evidence = AnswerEvidence(numbers=[3.0], years=[2021.0, 2026.0], has_transactions=has_transactions)
     assert verify_answer(answer, evidence)[0].number_spans[0].kind == kind
+
+
+@pytest.mark.parametrize("form", ["2024년", "2024"])
+def test_bare_year_is_read_like_a_year_with_its_unit(form):
+    context = {"facts": {"primary": {"n": 3}}}
+    assert _kinds(f"계약연도 {form}", context=context)[form] == "row_match"
+    assert _kinds(f"3번 거래는 {form} 계약", context=context)[form] == "row_match"
+    assert _kinds(f"1번 거래는 {form} 계약", context=context)[form] == "unsupported"
 
 
 def test_labels_do_not_change_claim_values():

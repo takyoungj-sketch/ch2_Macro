@@ -225,6 +225,7 @@ _MODEL_FACT_KEYS = (
     "screen_regression_stale",
     "regression_category_labels",
     # 서버가 만드는 값(built_regression.load). 화면이 보낸 값은 쓰지 않는다.
+    "regression_partial_excluded",
     "regression_iqr",
     "transaction_prediction",
 )
