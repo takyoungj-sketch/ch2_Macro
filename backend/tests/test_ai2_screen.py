@@ -1006,7 +1006,7 @@ def test_regression_path_rows_carry_structure_into_model_csv(monkeypatch):
         {"transaction_id": 2, "price": 200, "gross_area": 10, "structure_group": float("nan"), "fit": "포함",
          "diag_contract_date": "2026-06-09", "diag_deal_type": "직거래"},
     ]
-    monkeypatch.setattr(rows_module, "regression_rows", lambda conn, request: [dict(row) for row in sample])
+    monkeypatch.setattr(rows_module, "regression_rows", lambda conn, request, notes=None: [dict(row) for row in sample])
     db = _FakeDb([{"id": 1, "lot_number": "12-3"}, {"id": 2, "lot_number": "45"}])
     rows, total, _ = rows_module.fetch_built_rows_with_lookup(db, query_scope={"regression": {}}, seed_text="s")
     assert total == 2
