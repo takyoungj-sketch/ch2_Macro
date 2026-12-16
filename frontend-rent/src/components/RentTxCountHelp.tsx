@@ -24,7 +24,7 @@ export default function RentTxCountHelp() {
         explain={RENT_TX_COUNT_EXPLAIN}
         title={RENT_TX_COUNT_EXPLAIN.title}
         hideMetadata
-        className="h-5 w-5"
+        className="!h-4 !w-4 !text-[10px]"
         content={<RentHelpContent explain={RENT_TX_COUNT_EXPLAIN} />}
       />
     </span>
