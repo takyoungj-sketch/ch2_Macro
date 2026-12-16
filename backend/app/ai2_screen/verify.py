@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 import math
 import re
@@ -19,7 +20,7 @@ _SPACED_MINUS = re.compile(r"[-−–][ \t]+")
 _MATH_BLOCK = re.compile(r"\\\[.*?\\\]|\\\(.*?\\\)|\$\$.*?\$\$|(?<![\\$])\$(?![$\s])[^$\r\n]+\$", re.S)
 _UNARY_PREFIX = re.compile(r"(?:[=(+]|\\[\[(]|\$\$?)[ \t&{}]*$")
 _COEFFICIENT_TAIL = re.compile(rf"{SIGNED_NUMBER}[ \t]*(?:[×*(]|\\(?:cdot|times|,)|[ID](?:\(|_))")
-# 단위 없이 적은 네 자리 연도("2021", "2021은"). 뒤에 단위가 오면 연도로 보지 않는다.
+# 단위 없이 적은 네 자리 연도("2021", "2021은")는 "2021년"과 같게 본다. 뒤에 단위가 오면 연도로 보지 않는다.
 _YEAR_TAIL = re.compile(
     r"(?:은|는|이|가|을|를|과|와|도|의|에|에는|에서|부터|까지)?(?![\w%㎡²]|[.,]\d)"
     r"(?!\s*(?:%|㎡|[A-Za-z]|[천만억]|건|개|원|세대|호|명|층|번|배|점|평|곳|동|필지|가구|위|일|월))"
@@ -176,7 +177,8 @@ def verify_answer(
     for group in answer_groups(normalized):
         linked = linked_rows(group, lookup)
         anchored = has_transactions and any(claim.kind in ("date", "row") for claim in group)
-        row_numbers.update(linked)
+        # 음수 번호는 오차 표에만 있는(추출 밖) 거래라 거래 행 번호로 내보내지 않는다.
+        row_numbers.update(number for number in linked if number > 0)
         for claim in group:
             if claim.kind in ("date", "row"):
                 continue
@@ -187,8 +189,9 @@ def verify_answer(
             candidates = linked if anchored else lookup
             matches = matching_rows(claim, candidates, linked=anchored)
             evidence_values = year_bounds if claim.kind == "year" else linked_values if anchored else values
-            if claim.kind == "number" and re.fullmatch(r"\d{4}", claim.raw) and _YEAR_TAIL.match(normalized, claim.end):
+            if claim.kind == "number" and re.fullmatch(r"20\d{2}", claim.raw) and _YEAR_TAIL.match(normalized, claim.end):
                 evidence_values = [*evidence_values, *year_bounds]
+                matches |= matching_rows(replace(claim, kind="year"), candidates)
             if (not claim.fields or not anchored) and (
                 any(claim.matches(candidate) for candidate in evidence_values)
                 or any(claim.kind == item.kind and claim.matches(item.value) for item in warning_claims)
@@ -214,14 +217,15 @@ def verify_answer(
                         "unit_price_land": ("대지면적 기준 단가", "만원/㎡"),
                     }
                     detail = " · ".join(
-                        f"{number}번 " + ", ".join(f"{labels[field][0]} {Decimal(str(value)).normalize():,f}{labels[field][1]}"
-                                                  for field, value in fields.items())
+                        ("추출 밖 거래 " if number.startswith("-") else f"{number}번 ")
+                        + ", ".join(f"{labels[field][0]} {Decimal(str(value)).normalize():,f}{labels[field][1]}"
+                                    for field, value in fields.items())
                         for number, fields in expected.items()
                     )
                     items.append(Ai2VerificationItem(
                         kind="row_mismatch", status="warning", value=raw,
                         message=f"답의 {raw}와 거래 행 값이 다릅니다. {detail}.",
-                        row_numbers=[int(number) for number in expected],
+                        row_numbers=[int(number) for number in expected if int(number) > 0],
                         answer_value=claim.value, row_values=expected,
                     ))
                 else:

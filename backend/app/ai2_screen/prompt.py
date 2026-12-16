@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from . import model_input
+from .rows import whole_manwon
 from .screen_facts import sanitize_context_for_model
 from .transaction_view import INVALID_TEXT as TRANSACTION_VIEW_INVALID_TEXT
 
@@ -22,7 +23,6 @@ p값을 우연일 확률이나 귀무가설이 참일 확률로 말하지 않습
 _ERROR_HEADERS = (
     "predicted(만원, 회귀 예측)",
     "error_pct(%, (실제-예측)/실제, 양수=과소평가)",
-    "abs_error_rank(적합 표본 중 절대오차 큰 순)",
 )
 
 
@@ -65,7 +65,7 @@ def _csv_rows(rows: list[dict[str, Any]]) -> str:
             row.get("zone_type"),
             row.get("assessed_land_price"),
             row.get("fit"),
-            *((row.get(key) for key in ("predicted", "error_pct", "abs_error_rank")) if with_errors else ()),
+            *((whole_manwon(row.get("predicted")), row.get("error_pct")) if with_errors else ()),
             row.get("transaction_type"),
             row.get("partial_ownership"),
             features,
@@ -80,6 +80,7 @@ def build_text_parts(
     rows: list[dict[str, Any]],
     total_rows: int,
     transaction_view: str | None = None,
+    error_tables: str | None = None,
 ) -> tuple[str, str, list[dict[str, Any]]]:
     """근거 글, 질문 머리말, 그리고 그 글에 실제로 넣은 블록 목록."""
     facts = dict(context.get("facts") or {})
@@ -147,6 +148,9 @@ def build_text_parts(
             kwargs = {} if key == "regression_reference_categories" else {"separators": (",", ":")}
             extra_lines += "\n" + label + ": " + json.dumps(value, ensure_ascii=False, **kwargs)
             fact_count += 1
+    if partial := facts.pop("regression_partial_excluded", None):
+        extra_lines += f"\n지분 거래 제외: 회귀 지역 표본은 지분 거래 {partial}건을 뺀 수이며, 거래목록 건수에는 들어 있음"
+        fact_count += 1
     if iqr := facts.pop("regression_iqr", None):
         extra_lines += f"\nIQR 이상치 제외(회귀 지역 표본): 제외 전 {iqr['before_n']}건, IQR로 빠진 거래 {iqr['excluded_n']}건"
         fact_count += 1
@@ -163,6 +167,7 @@ def build_text_parts(
         + twin_line
         + "\nAI2 실행 조건: 계산·코드 실행 도구 없음(회귀 재실행 불가). 근거의 회귀 수치는 서버가 계산한 값."
         + extra_lines
+        + (f"\n\n{error_tables}" if error_tables else "")
         + "\n\n같은 조회 조건의 거래 목록 "
         + f"(전체 {total_rows}건 중 {len(rows)}건):\n"
         + _csv_rows(rows)

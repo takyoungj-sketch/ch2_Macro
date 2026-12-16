@@ -114,6 +114,9 @@ class ScreenData:
     region_label: str = field(default="", kw_only=True)
     # 거래별 오차로 낸 MAPE(%). 화면 값과 대조만 하고 모델에 보내지 않는다.
     transaction_mape: float | None = field(default=None, kw_only=True)
+    # 오차 순위표 글과, 그 표에만 있는(추출 밖) 거래의 대조 값. 번호는 음수다.
+    error_tables: str | None = field(default=None, kw_only=True)
+    outside_rows: dict[int, dict[str, Any]] = field(default_factory=dict, kw_only=True)
 
 
 @dataclass(frozen=True)

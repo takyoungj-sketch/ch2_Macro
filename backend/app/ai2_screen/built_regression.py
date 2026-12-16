@@ -18,7 +18,7 @@ from app.built.schemas import RegressionRunRequest
 
 from .evidence import with_built_labels
 from .prompt import SYSTEM_PROMPT, build_text_parts
-from .rows import fetch_built_rows_with_ids, model_row_lookup
+from .rows import error_tables, fetch_built_rows_with_ids, model_row_lookup
 from .schemas import Ai2ContextEnvelope, Ai2VerificationItem, AnswerEvidence, ScreenData
 from .screen_facts import sanitize_context_for_model as sanitize_context
 from .transaction_view import INVALID as TRANSACTION_VIEW_INVALID
@@ -74,25 +74,41 @@ def load(db: Session, envelope: Ai2ContextEnvelope, *, gate: str = "") -> Screen
         id_to_row_no=id_to_row_no,
         rows=rows,
     )
+    tables, outside_rows = (
+        error_tables(notes["fitted"], id_to_row_no) if notes.get("fitted") is not None else (None, {})
+    )
     return ScreenData(
         rows=rows,
         total_rows=total_rows,
         row_lookup=row_lookup,
         sensitive_values=_lookup_sensitive_values(row_lookup),
         evidence_context=_with_transaction_facts(
-            with_built_labels(envelope.context.model_dump(mode="json"), envelope.query_scope), notes, id_to_row_no
+            with_built_labels(envelope.context.model_dump(mode="json"), envelope.query_scope),
+            notes, id_to_row_no, envelope.query_scope.get("regression"),
         ),
         transaction_view=view_text,
         transaction_mape=notes.get("mape"),
+        error_tables=tables,
+        outside_rows=outside_rows,
     )
 
 
-def _with_transaction_facts(context: dict, notes: dict[str, Any], id_to_row_no: dict[int, int]) -> dict:
+def _with_transaction_facts(
+    context: dict, notes: dict[str, Any], id_to_row_no: dict[int, int], regression: dict | None
+) -> dict:
     """거래 행을 만들며 안 사실을 화면 근거에 더한다. 같은 이름으로 화면이 보낸 값은 버린다."""
     facts = {
         key: value for key, value in (context.get("facts") or {}).items()
-        if key not in ("regression_iqr", "transaction_prediction")
+        if key not in ("regression_partial_excluded", "regression_iqr", "transaction_prediction")
     }
+    partial = facts.get("partial_tx_count")
+    if partial is None and isinstance(facts.get("analysis_scope"), dict):
+        partial = facts["analysis_scope"].get("partial_tx_count")
+    if (
+        regression is not None and not regression.get("include_partial")
+        and isinstance(partial, (int, float)) and partial >= 1
+    ):
+        facts["regression_partial_excluded"] = int(partial)
     if notes.get("iqr"):
         facts["regression_iqr"] = notes["iqr"]
     if notes.get("prediction"):
@@ -135,6 +151,7 @@ def evidence_text(context: dict[str, Any], data: ScreenData) -> tuple[str, str, 
         rows=data.rows,
         total_rows=data.total_rows,
         transaction_view=data.transaction_view,
+        error_tables=data.error_tables,
     )
 
 
@@ -143,7 +160,7 @@ def answer_evidence(data: ScreenData) -> AnswerEvidence:
 
 
 def verification_rows(data: ScreenData) -> dict[int, dict[str, Any]]:
-    return model_row_lookup(data.rows)
+    return {**model_row_lookup(data.rows), **data.outside_rows}
 
 
 def screen_checks(envelope: Ai2ContextEnvelope, data: ScreenData) -> list[Ai2VerificationItem]:

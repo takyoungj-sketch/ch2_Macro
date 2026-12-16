@@ -18,6 +18,8 @@ from app.regression_missing import _BLANK
 from .fit import regression_rows
 
 TRANSACTION_LIMIT = 2_000
+# 거래별 예측·오차 열과 오차 순위표가 붙는 회귀 요청은 입력 토큰 상한 안에 들도록 덜 보낸다.
+REGRESSION_TRANSACTION_LIMIT = 1_800
 
 _SELECT = """
     SELECT id, asset_type, deal_type, trade_year_label, contract_year, contract_month,
@@ -103,6 +105,11 @@ def _price_text(price: int | float | None) -> str | None:
     return f"{sign}{eok:,f}억" + (f" {man.normalize():,f}만원" if man else "")
 
 
+def whole_manwon(predicted: float | None) -> int | None:
+    """모델에 보이는 예측금액은 만원 단위 정수다."""
+    return None if predicted is None else round(predicted)
+
+
 def _unit_price(price: float | None, area: float | None) -> float | None:
     if price is None or area in (None, 0):
         return None
@@ -117,12 +124,7 @@ def sanitize_row(row: dict[str, Any], row_no: int) -> dict[str, Any]:
     land_area = _finite(data.get("land_area"))
     errors = {}
     if "predicted" in row:  # 거래별 예측이 있는 회귀에만 있는 칸. 적합에서 빠진 행은 None이다.
-        rank = _finite(data.get("abs_error_rank"))
-        errors = {
-            "predicted": _finite(data.get("predicted")),
-            "error_pct": _finite(data.get("error_pct")),
-            "abs_error_rank": None if rank is None else int(rank),
-        }
+        errors = {"predicted": _finite(data.get("predicted")), "error_pct": _finite(data.get("error_pct"))}
     return {
         "row_no": row_no,
         "period": _iso(data.get("contract_date"))
@@ -176,12 +178,14 @@ def _iqr_filter(rows: list[dict[str, Any]], multiplier: float) -> list[dict[str,
     return filtered.to_dict(orient="records")
 
 
-def _sample(rows: list[dict[str, Any]], seed_text: str) -> tuple[list[dict[str, Any]], int]:
+def _sample(
+    rows: list[dict[str, Any]], seed_text: str, limit: int = TRANSACTION_LIMIT
+) -> tuple[list[dict[str, Any]], int]:
     total = len(rows)
-    if total <= TRANSACTION_LIMIT:
+    if total <= limit:
         return rows, total
     seed = int(hashlib.sha256(seed_text.encode("utf-8")).hexdigest()[:16], 16)
-    indices = sorted(random.Random(seed).sample(range(total), TRANSACTION_LIMIT))
+    indices = sorted(random.Random(seed).sample(range(total), limit))
     return [rows[index] for index in indices], total
 
 
@@ -228,6 +232,55 @@ def model_row_lookup(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
     }
 
 
+# (제목, 큰 값이 먼저 오는 정렬 값, 건수)
+_ERROR_TABLES = (
+    ("절대오차 큰 순", lambda error: error.abs(), 20),
+    ("과소평가(오차율 양수) 큰 순", lambda error: error[error > 0], 10),
+    ("과대평가(오차율 음수) 큰 순", lambda error: -error[error < 0], 10),
+)
+
+
+def error_tables(fitted: Any, id_to_row_no: dict[int, int]) -> tuple[str, dict[int, dict[str, Any]]]:
+    """추출 전 적합 표본 전체에서 정렬한 오차 표와, 표에는 있지만 거래 행에는 없는 거래의 대조 값.
+
+    대조 값의 번호는 거래 행 번호와 겹치지 않게 음수로 매긴다.
+    """
+    lines = [
+        f"거래별 오차 표(기본 회귀 적합 표본 {len(fitted)}건 전체에서 정렬). "
+        "오차율(%) = (거래금액 - 예측금액) / 거래금액 × 100. 양수 = 과소평가, 음수 = 과대평가."
+    ]
+    outside: dict[int, dict[str, Any]] = {}
+    for title, sort_key, limit in _ERROR_TABLES:
+        # 같은 값이면 같은 순위, 놓는 순서는 거래 목록 순서. 행렬 계산의 끝자리 잡음으로 동점이 갈리지 않게 맞춘다.
+        size = sort_key(fitted["error_raw"].dropna().round(9))
+        ranks = size.rank(method="min", ascending=False).sort_values(kind="stable").head(limit)
+        lines.append(f"[{title}, {limit}건까지]")
+        if ranks.empty:
+            lines.append("없음")
+            continue
+        lines.append("순위|row_no|계약일|거래금액|예측금액|오차율(%)|연면적(㎡)|건축물용도")
+        for index, rank in ranks.items():
+            row = fitted.loc[index]
+            identifier = int(row["transaction_id"])
+            date = row["diag_contract_date"]
+            date = _iso(date) if date == date and date is not None else str(row["contract_year"])
+            price, gross_area = _finite(float(row["price"])), _finite(float(row["gross_area"]))
+            predicted = _finite(float(row["predicted"]))
+            error = float(row["error_pct"])
+            row_no = id_to_row_no.get(identifier)
+            if row_no is None:
+                outside[identifier] = {
+                    "contract_date": date, "price": price, "gross_area": gross_area,
+                    "predicted": predicted, "error_pct": error,
+                }
+            values = (
+                int(rank), "추출 밖" if row_no is None else row_no, date, _price_text(price),
+                _price_text(whole_manwon(predicted)), error, gross_area, _label(row.get("building_use")),
+            )
+            lines.append("|".join("" if value is None else str(value).replace("|", " ") for value in values))
+    return "\n".join(lines), {-number: row for number, row in enumerate(outside.values(), start=1)}
+
+
 def fetch_built_rows_with_lookup(
     db: Session,
     *,
@@ -252,7 +305,7 @@ def fetch_built_rows_with_ids(
     if query_scope.get("regression") is not None:
         connection = db.connection() if callable(getattr(db, "connection", None)) else db
         rows = regression_rows(connection, query_scope["regression"], notes)
-        sampled, total = _sample(rows, seed_text)
+        sampled, total = _sample(rows, seed_text, REGRESSION_TRANSACTION_LIMIT)
         extras = {}
         if sampled:
             statement = text(
@@ -314,7 +367,7 @@ def fetch_built_rows_with_ids(
     rows = [dict(row) for row in db.execute(text(_SELECT.format(where=where)), params).mappings().all()]
     if bool(query_scope.get("exclude_outliers_iqr")):
         rows = _iqr_filter(rows, float(query_scope.get("outlier_iqr_multiplier") or 1.5))
-    sampled, total = _sample(rows, seed_text)
+    sampled, total = _sample(rows, seed_text, TRANSACTION_LIMIT)
     return _with_lookup(sampled, total)
 
 
