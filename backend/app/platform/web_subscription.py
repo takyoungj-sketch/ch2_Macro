@@ -657,6 +657,14 @@ def _process_due(db: Session, sub_id: int, now: datetime) -> str:
                 db.rollback()
                 _log.warning("BILLING_REVIEW blocked sub_id=%s order=%s", sub_id, order_label(order_id))
                 return "blocked"
+            # 결제가 있었던 주문이면 거래 없음이라는 답을 믿지 않는다.
+            recorded = payment_ledger.status_of(db, order_id)
+            if recorded in ("approved", "partial_canceled", "canceled"):
+                db.rollback()
+                _log.warning(
+                    "BILLING_REVIEW paid_order sub_id=%s order=%s ledger=%s", sub_id, order_label(order_id), recorded
+                )
+                return "blocked"
             # 조회(최대 30초) 동안 바뀐 해지 예약·상태·빌링키를 시도 기록 전에 다시 본다.
             fresh = db.execute(
                 text(
@@ -1004,6 +1012,8 @@ def _close_canceled(db: Session, row, order_id: str, payment: dict, *, basis: st
             db.rollback()
             _log.error("billing cancel close failed sub_id=%s type=%s", sub_id, type(exc).__name__)
     if not closed:
+        # 다음 조회가 거래 없음으로 바뀌어도 다시 청구하지 않게 표시를 켠다. 커밋은 아래 미확정 기록과 함께 한다.
+        payment_ledger.flag_cancel_signal(db, order_id, at=now, basis=basis, actor="system")
         _mark_unknown(db, order_id, now, basis=basis, reason="canceled_unconfirmed")
         _warn_if_stale(sub_id, order_id, aware(row["next_billing_at"]), now)
         return "unknown"
