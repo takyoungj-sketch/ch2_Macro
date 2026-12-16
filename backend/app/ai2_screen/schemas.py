@@ -112,6 +112,8 @@ class ScreenData:
     transaction_view: str | None
     # 서버가 만든 지역 이름. 있으면 JSONL의 지역 값으로 쓴다.
     region_label: str = field(default="", kw_only=True)
+    # 거래별 오차로 낸 MAPE(%). 화면 값과 대조만 하고 모델에 보내지 않는다.
+    transaction_mape: float | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -126,6 +128,8 @@ class AnswerEvidence:
     primary: dict[str, Any] = field(default_factory=dict)
     # 거래 행을 보내는 화면인지. 조회 결과가 0행인 것과는 다르다.
     has_transactions: bool = True
+    # 화면 근거에서 영향 거래의 예측·오차율을 뺀 숫자. 거래 행과 연결된 문장은 그 행의 값과만 맞춘다.
+    linked_numbers: list[float] | None = None
 
 
 class ScreenLoadError(Exception):

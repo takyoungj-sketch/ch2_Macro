@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pandas as pd
 from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
@@ -64,8 +65,9 @@ def validate_query_scope(scope: dict) -> None:
 def load(db: Session, envelope: Ai2ContextEnvelope, *, gate: str = "") -> ScreenData:
     """거래 행을 조회하고 모델에 넣을 자료를 만든다. 원장 id는 이 함수 밖으로 나가지 않는다."""
     seed_text = json.dumps(envelope.query_scope, ensure_ascii=False, sort_keys=True)
+    notes: dict[str, Any] = {}
     rows, total_rows, row_lookup, id_to_row_no = fetch_built_rows_with_ids(
-        db, query_scope=envelope.query_scope, seed_text=seed_text
+        db, query_scope=envelope.query_scope, seed_text=seed_text, notes=notes
     )
     view_text = build_transaction_view_text(
         TRANSACTION_VIEW_INVALID if envelope.transaction_view_invalid else envelope.transaction_view,
@@ -77,9 +79,54 @@ def load(db: Session, envelope: Ai2ContextEnvelope, *, gate: str = "") -> Screen
         total_rows=total_rows,
         row_lookup=row_lookup,
         sensitive_values=_lookup_sensitive_values(row_lookup),
-        evidence_context=with_built_labels(envelope.context.model_dump(mode="json"), envelope.query_scope),
+        evidence_context=_with_transaction_facts(
+            with_built_labels(envelope.context.model_dump(mode="json"), envelope.query_scope), notes, id_to_row_no
+        ),
         transaction_view=view_text,
+        transaction_mape=notes.get("mape"),
     )
+
+
+def _with_transaction_facts(context: dict, notes: dict[str, Any], id_to_row_no: dict[int, int]) -> dict:
+    """거래 행을 만들며 안 사실을 화면 근거에 더한다. 같은 이름으로 화면이 보낸 값은 버린다."""
+    facts = {
+        key: value for key, value in (context.get("facts") or {}).items()
+        if key not in ("regression_iqr", "transaction_prediction")
+    }
+    if notes.get("iqr"):
+        facts["regression_iqr"] = notes["iqr"]
+    if notes.get("prediction"):
+        facts["transaction_prediction"] = notes["prediction"]
+    residuals = facts.get("screen_residuals")
+    if isinstance(residuals, dict) and isinstance(residuals.get("influential"), list):
+        fitted = notes.get("fitted")
+        influential = []
+        for trade in residuals["influential"]:
+            if isinstance(trade, dict):
+                trade = {key: value for key, value in trade.items() if key != "row_no"}
+                # 추출 전 적합 표본 전체에서 정확히 한 거래일 때만 그 거래의 행 번호를 붙인다.
+                matches = [] if fitted is None else _same_trades(trade, fitted)
+                if len(matches) == 1 and matches[0] in id_to_row_no:
+                    trade["row_no"] = id_to_row_no[matches[0]]
+            influential.append(trade)
+        facts["screen_residuals"] = {**residuals, "influential": influential}
+    return {**context, "facts": facts}
+
+
+def _same_trades(trade: dict, fitted: pd.DataFrame) -> list[int]:
+    """화면 영향 거래(소수 1자리 값)와 연도·금액·면적·예측이 모두 같은 적합 거래의 원장 id."""
+    same = pd.Series(True, index=fitted.index)
+    # 예측은 양쪽 다 반올림한 값이라 경계에서 한 자리 어긋날 수 있다.
+    for name, gap in (("contract_year", 0), ("price", 0.05), ("gross_area", 0.05), ("land_area", 0.05), ("predicted", 0.1)):
+        value = trade.get(name)
+        column = pd.to_numeric(fitted[name], errors="coerce")
+        if value is None:
+            same &= column.isna()
+        elif isinstance(value, (int, float)):
+            same &= (column - value).abs() <= gap + 1e-6
+        else:
+            return []
+    return [int(identifier) for identifier in fitted.loc[same, "transaction_id"]]
 
 
 def evidence_text(context: dict[str, Any], data: ScreenData) -> tuple[str, str, list[dict[str, Any]]]:
@@ -121,6 +168,20 @@ def screen_checks(envelope: Ai2ContextEnvelope, data: ScreenData) -> list[Ai2Ver
                     message=f"거래 행 적합 {replay_fit}건과 화면 적합 {fit_count}건이 다릅니다.",
                 )
             )
+    facts = envelope.context.facts if isinstance(envelope.context.facts, dict) else {}
+    primary = facts.get("primary") if isinstance(facts.get("primary"), dict) else {}
+    mape = primary.get("mape")
+    if (
+        data.transaction_mape is not None and isinstance(mape, (int, float))
+        and abs(round(data.transaction_mape, 2) - mape) > 0.01 + 1e-9
+    ):
+        items.append(
+            Ai2VerificationItem(
+                kind="transaction_mape",
+                status="warning",
+                message=f"거래별 오차로 낸 MAPE {data.transaction_mape:.2f}%와 화면 MAPE {mape}%가 다릅니다.",
+            )
+        )
     for message in _scope_mismatches(envelope.context, envelope.query_scope):
         items.append(Ai2VerificationItem(kind="scope_mismatch", status="warning", message=message))
     return items
