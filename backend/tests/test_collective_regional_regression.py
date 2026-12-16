@@ -864,3 +864,162 @@ def test_screen_other_matches_the_prediction_allow_list(monkeypatch):
     assert "기타" in validation.reason
 
 
+
+
+BLANKS = ["", None, "NaN", "(null)"]
+
+
+def _only(**on) -> RegionalRegressionVariables:
+    flags = dict(
+        households=True, max_floor=False, building_age=False, parking=False,
+        structure=False, builder=False, asset_type_dummy=False, assessed_land_price=False,
+    )
+    flags.update(on)
+    return RegionalRegressionVariables(**flags)
+
+
+@pytest.mark.parametrize("with_other", [True, False])
+@pytest.mark.parametrize("flag, column, prefix, levels_arg, ref_arg", [
+    ("structure", "structure_group", "struct", "struct_levels", "struct_ref"),
+    ("builder", "builder_group", "builder", "builder_levels", "builder_ref"),
+])
+def test_design_with_levels_sends_blanks_to_misang(flag, column, prefix, levels_arg, ref_arg, with_other):
+    values = ["가"] * 8 + ["나"] * 6 + BLANKS + ["희소"]
+    work = pd.DataFrame({"households": [100.0] * len(values), column: values})
+    levels = ["가", "나", "미상"] + (["기타"] if with_other else [])
+    x, _labels, _warn = _design(work, _only(**{flag: True}), **{levels_arg: levels, ref_arg: "가"})
+    assert x[f"{prefix}_미상"].tolist() == [0.0] * 14 + [1.0] * 4 + [0.0]
+    if with_other:
+        assert x[f"{prefix}_기타"].tolist() == [0.0] * 18 + [1.0]
+    else:
+        assert f"{prefix}_기타" not in x.columns
+
+
+def _blank_category_frame(column: str, *, with_other: bool) -> pd.DataFrame:
+    """미상 단지는 기준보다 300 비싸고, 다른 범주는 100 싸다."""
+    n = 160
+    rng = np.random.default_rng(7)
+    group = np.array(["가"] * 70 + ["나"] * 40 + ["빈칸"] * 40 + ["희소"] * 10)
+    if not with_other:
+        group[group == "희소"] = "가"
+    rng.shuffle(group)
+    households = rng.uniform(100, 900, n)
+    effect = {"가": 0.0, "나": -100.0, "빈칸": 300.0, "희소": 50.0}
+    blank_at = np.cumsum(group == "빈칸")
+    rare_at = np.cumsum(group == "희소")
+    values = [
+        BLANKS[blank_at[i] % 4] if g == "빈칸" else (f"희소{rare_at[i]}" if g == "희소" else g)
+        for i, g in enumerate(group)
+    ]
+    frame = pd.DataFrame({
+        "building_key": [f"b{i:03d}" for i in range(n)],
+        "display_name": [f"단지{i}" for i in range(n)],
+        "median": 1000 + households * 0.5 + np.array([effect[g] for g in group]) + rng.normal(0, 3, n),
+        "match_tier": "A",
+        "households": households,
+        "max_floor": 15,
+        "building_age": 10,
+        "parking_per_household": 1.0,
+        "n_tx": 8,
+        "asset_type": "apartment",
+        "structure_group": "철근콘크리트",
+        "builder_group": "한화",
+    })
+    frame[column] = pd.Series(values, dtype=object)
+    return frame
+
+
+CATEGORY_CASES = [("structure", "structure_group", "struct"), ("builder", "builder_group", "builder")]
+
+
+def _category_request(flag: str, **kwargs) -> RegionalRegressionRunRequest:
+    return RegionalRegressionRunRequest(
+        addr1="서울특별시", addr2="종로구", asset_type="apartment", model_type="linear",
+        variables=_only(**{flag: True}), **kwargs,
+    )
+
+
+@pytest.mark.parametrize("with_other", [True, False])
+@pytest.mark.parametrize("flag, column, prefix", CATEGORY_CASES)
+def test_run_estimates_misang_apart_from_reference_and_other(monkeypatch, flag, column, prefix, with_other):
+    df = _blank_category_frame(column, with_other=with_other)
+    monkeypatch.setattr(engine, "load_danji_frame", lambda conn, request: (df.copy(), {}))
+    seen = []
+    original = engine._fit_ols
+
+    def spy(work, x, **kwargs):
+        seen.append((work, x, kwargs["train_idx"]))
+        return original(work, x, **kwargs)
+
+    monkeypatch.setattr(engine, "_fit_ols", spy)
+    result = engine.run_regional_regression(None, _category_request(flag), with_recommendation=False)
+    coefs = {c.name: c.coef for c in result.coefficients}
+    assert coefs[f"{prefix}_미상"] == pytest.approx(300, abs=5)
+    assert coefs[f"{prefix}_나"] == pytest.approx(-100, abs=5)
+    assert result.reference_categories[column] == "가"
+    work, x, train_idx = seen[0]
+    train = work.loc[train_idx, column]
+    blank = train.isna() | train.isin(["", "NaN", "(null)"])
+    assert int(x.loc[train_idx, f"{prefix}_미상"].sum()) == int(blank.sum()) > 0
+    if with_other:
+        rare = train.fillna("").str.startswith("희소")
+        assert int(x.loc[train_idx, f"{prefix}_기타"].sum()) == int(rare.sum()) > 0
+    else:
+        assert f"{prefix}_기타" not in x.columns
+
+
+@pytest.mark.parametrize("flag, column, prefix", CATEGORY_CASES)
+def test_predict_misang_adds_its_own_coefficient(monkeypatch, flag, column, prefix):
+    df = _blank_category_frame(column, with_other=False)
+    monkeypatch.setattr(engine, "load_danji_frame", lambda conn, request: (df.copy(), {}))
+    req = _category_request(flag)
+    unknown = engine.predict_regional(None, req, RegionalRegressionPredictInputs(households=300, **{column: "미상"}))
+    base = engine.predict_regional(None, req, RegionalRegressionPredictInputs(households=300, **{column: "가"}))
+    used = {c["name"]: c for c in unknown["contributions"]}[f"{prefix}_미상"]
+    assert used["value"] == 1.0
+    assert unknown["y_hat"] - base["y_hat"] == pytest.approx(used["coef"], abs=0.11)
+    assert used["coef"] == pytest.approx(300, abs=5)
+
+
+@pytest.mark.parametrize("flag, column, prefix", CATEGORY_CASES)
+def test_drop_mode_equals_fit_without_blank_rows(monkeypatch, flag, column, prefix):
+    df = _blank_category_frame(column, with_other=True)
+    known = df.loc[df[column].notna() & ~df[column].isin(["", "NaN", "(null)"])]
+    req = _category_request(flag, categorical_missing="drop")
+    monkeypatch.setattr(engine, "load_danji_frame", lambda conn, request: (df.copy(), {}))
+    dropped = engine.run_regional_regression(None, req, with_recommendation=False)
+    monkeypatch.setattr(engine, "load_danji_frame", lambda conn, request: (known.copy(), {}))
+    without = engine.run_regional_regression(None, req, with_recommendation=False)
+    assert dropped.n_excluded_missing == 40
+    assert all(c.name != f"{prefix}_미상" for c in dropped.coefficients)
+    assert dropped.n == without.n
+    assert dropped.coefficients == without.coefficients
+    assert dropped.hold_mape == without.hold_mape
+
+
+@pytest.mark.parametrize("with_other, treatment", [(True, "'기타'"), (False, "기준 구조(가)")])
+def test_holdout_only_misang_keeps_fallback_and_notice(with_other, treatment):
+    train_groups = ["가"] * 40 + (["나"] * 5 + ["희소"] * 3 if with_other else ["나"] * 8)
+    groups = train_groups + BLANKS * 2
+    n_train = len(train_groups)
+    work = pd.DataFrame({
+        "median": 500 + np.arange(len(groups)) * 4.0,
+        "households": 80.0 + (np.arange(len(groups)) * 7) % 31,
+        "structure_group": pd.Series(groups, dtype=object),
+    })
+    v = _only(structure=True)
+    support = _category_support(work.iloc[:n_train], v, region_levels=None, region_ref=None)
+    assert "미상" not in support.structure_levels
+    x, _labels, _warn = _design(work, v, **support.design_kwargs())
+    assert "struct_미상" not in x.columns
+    hold = x.iloc[n_train:]
+    assert hold["struct_나"].sum() == 0
+    if with_other:
+        assert hold["struct_기타"].tolist() == [1.0] * 8
+    fit = _fit_ols(
+        work, x, model_type="linear", train_idx=work.index[:n_train], hold_idx=work.index[n_train:],
+        category_support=support,
+    )
+    assert fit["validation"]["status"] == "partial"
+    assert "8곳 중 8곳" in fit["validation"]["reason"]
+    assert treatment in fit["validation"]["reason"]

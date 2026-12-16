@@ -213,3 +213,27 @@ def test_type_dummy_no_floor_warning_when_floors_overlap():
         building_display_names={"ot": "OT", "apt": "APT"},
     )
     assert not any("유형이 층으로 갈립니다" in w for w in warnings)
+
+
+def test_structure_blanks_follow_the_shared_rule():
+    from app.collective.regression.engine import _normalize_structure
+    from app.regression_missing import normalize_categories
+
+    raw = pd.Series([None, np.nan, "", " ", "nan", "None", "NaN", "NULL", "(null)", "(미상)", " 철골조 ", "철근콘크리트"], dtype=object)
+    out = _normalize_structure(raw)
+    assert out.tolist() == ["미상"] * 10 + ["철골조", "철근콘크리트"]
+    assert out.equals(normalize_categories(raw))
+
+
+def test_structure_null_text_joins_misang_dummy():
+    rows = []
+    for bk, st, price in (("aaa", "철근콘크리트", 10000.0), ("bbb", "NULL", 12000.0), ("ccc", None, 12500.0)):
+        for i in range(6):
+            rows.append({"building_key": bk, "display_name": bk, "price": price + i, "floor": 5, "structure_group": st})
+    _, X, _, meta, _ = _build_design_matrix(
+        pd.DataFrame(rows), _req(structure=True), cohort_mode=True,
+        building_display_names={"aaa": "A", "bbb": "B", "ccc": "C"},
+    )
+    assert meta.structure_reference == "철근콘크리트"
+    assert meta.structure_dummy_cols == ["struct_미상"]
+    assert int(X["struct_미상"].sum()) == 12

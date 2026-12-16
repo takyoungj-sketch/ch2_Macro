@@ -952,6 +952,8 @@ def _design(
     region_ref: str | None = None,
 ) -> tuple[pd.DataFrame, dict[str, str], list[str]]:
     """X (no const), name→label, warnings."""
+    from app.regression_missing import normalize_categories
+
     x = pd.DataFrame(index=work.index)
     labels: dict[str, str] = {}
     warnings: list[str] = []
@@ -1020,7 +1022,7 @@ def _design(
 
     if v.structure:
         if struct_levels is not None:
-            raw = work["structure_group"].fillna("").astype(str).str.strip()
+            raw = normalize_categories(work["structure_group"])
             raw = raw.where(raw.isin(struct_levels), "기타")
             levels = struct_levels
         else:
@@ -1042,7 +1044,7 @@ def _design(
 
     if v.builder:
         if builder_levels is not None:
-            raw = work["builder_group"].fillna("").astype(str).str.strip()
+            raw = normalize_categories(work["builder_group"])
             raw = raw.where(raw.isin(builder_levels), "기타")
             levels = builder_levels
         else:

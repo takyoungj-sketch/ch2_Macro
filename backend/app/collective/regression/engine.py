@@ -946,8 +946,9 @@ def _continuous_range(work: pd.DataFrame, col: str) -> ContinuousRange | None:
 
 
 def _normalize_structure(series: pd.Series) -> pd.Series:
-    s = series.where(series.notna(), "미상").astype(str).str.strip()
-    return s.replace({"": "미상", "nan": "미상", "None": "미상"})
+    from app.regression_missing import normalize_categories
+
+    return normalize_categories(series)
 
 
 def _building_level_values(work: pd.DataFrame, col: str) -> pd.Series:
