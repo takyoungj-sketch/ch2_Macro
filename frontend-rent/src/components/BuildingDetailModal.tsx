@@ -14,6 +14,7 @@ import RollingTrendChart from "./RollingTrendChart";
 import { PublishAiContext } from "@ch2/ai-assistant/ActiveAiView";
 import { PrivateFeatureBadge, useFeature } from "@ch2/macro-shell/features";
 import RentPendingNotice from "./RentPendingNotice";
+import RentTxCountHelp from "./RentTxCountHelp";
 
 type PanelMode = "conversion" | "rolling" | "transactions" | "regression";
 type RollingSeriesId = "jeonse" | "mixed_deposit" | "mixed_monthly" | "monthly";
@@ -358,7 +359,7 @@ export default function BuildingDetailModal({
       titleWrap
       subtitle={
         <>
-          {assetTypeLabel(row.asset_type)} · 거래 {n.toLocaleString("ko-KR")}건
+          {assetTypeLabel(row.asset_type)} · 거래 {n.toLocaleString("ko-KR")}건<RentTxCountHelp />
           {row.building_year ? ` · ${row.building_year}년 준공` : ""}
           {row.jibun_address ? ` · ${row.jibun_address}` : ""}
           <RentPendingNotice pendingN={row.pending_n} />

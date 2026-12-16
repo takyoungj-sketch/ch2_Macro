@@ -217,6 +217,9 @@ function DanjiLandPriceRow({
   );
 }
 
+export const ATTRIBUTE_SOURCE_NOTICE =
+  "단지 속성은 K-apt 및 인터넷 검색 자료 등을 기반으로 일부 자동 보강되었습니다. 실제 현황과 다르거나 동일 시공사의 명칭이 다르게 표시될 수 있으므로 중요한 판단 시 별도 확인하시기 바랍니다.";
+
 function AttributeSourceHelp() {
   return (
     <AnalysisHelpPanel
@@ -227,8 +230,7 @@ function AttributeSourceHelp() {
         spec_id: "collective.attribute_source",
         spec_version: "1",
         title: "속성 출처",
-        summary:
-          "1차는 K-apt에서 구하고, 없는 값은 인터넷에서 구했습니다. 인터넷 값의 정확성은 보장하지 못합니다.",
+        summary: ATTRIBUTE_SOURCE_NOTICE,
         interpretation: [],
         limitations: [],
         interpretation_hints: [],
@@ -1442,7 +1444,7 @@ export default function BuildingDetailModal({
               )}
               {histCohortActive && cohortHistQ.data && (
                 <>
-                  <p className="text-xs text-indigo-700 bg-indigo-50 border border-indigo-100 rounded px-2 py-1">
+                  <p className="text-xs text-indigo-700 dark:text-indigo-300 bg-indigo-50 border border-indigo-100 rounded px-2 py-1">
                     {cohortRunKeys.length}개 단지 통합 · 실시간 · n={cohortHistQ.data.n.toLocaleString("ko-KR")}건
                   </p>
                   <p className="text-[11px] text-slate-500">
@@ -1501,7 +1503,7 @@ export default function BuildingDetailModal({
                     <p
                       className={
                         txCohortActive
-                          ? "text-[10px] text-indigo-700 bg-indigo-50 border border-indigo-100 rounded px-2 py-1"
+                          ? "text-[10px] text-indigo-700 dark:text-indigo-300 bg-indigo-50 border border-indigo-100 rounded px-2 py-1"
                           : "text-[10px] text-slate-500 dark:text-slate-400"
                       }
                     >
