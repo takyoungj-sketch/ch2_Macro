@@ -1762,6 +1762,16 @@ def run_regional_regression(
     warnings[0:0] = fitted["sample_notes"]
 
     train = work.loc[fitted["work_index"]]
+    if req.categorical_missing != "drop":
+        from app.regression_missing import rare_unknown_warning
+
+        rare = rare_unknown_warning(
+            train,
+            [(column, {"structure_group": "구조", "builder_group": "시공사"}[column]) for column in cat_cols],
+            unit="곳",
+        )
+        if rare:
+            warnings.append(rare)
 
     for c in fitted["coefficients"]:
         if c.name in labels:

@@ -1023,3 +1023,41 @@ def test_holdout_only_misang_keeps_fallback_and_notice(with_other, treatment):
     assert fit["validation"]["status"] == "partial"
     assert "8곳 중 8곳" in fit["validation"]["reason"]
     assert treatment in fit["validation"]["reason"]
+
+
+def _run_with_blanks(monkeypatch, *, train_blanks=0, hold_blanks=0, missing="keep_unknown", **on):
+    df = _blank_category_frame("structure_group", with_other=False)
+    df["structure_group"] = np.where(np.arange(len(df)) % 3 == 0, "나", "가")
+    df["builder_group"] = df["structure_group"]
+    train_idx, hold_idx = _split_hold(df.index)
+    blank = list(train_idx[:train_blanks]) + list(hold_idx[:hold_blanks])
+    df.loc[blank, ["structure_group", "builder_group"]] = None
+    monkeypatch.setattr(engine, "load_danji_frame", lambda conn, request: (df.copy(), {}))
+    req = RegionalRegressionRunRequest(
+        addr1="서울특별시", addr2="종로구", asset_type="apartment", model_type="linear",
+        variables=_only(**on), categorical_missing=missing,
+    )
+    result = engine.run_regional_regression(None, req, with_recommendation=False)
+    assert result.coefficients
+    return [w for w in result.warnings if w.startswith("미상 범주가 적습니다")]
+
+
+@pytest.mark.parametrize("on, names", [
+    ({"structure": True}, "구조 1곳"),
+    ({"builder": True}, "시공사 1곳"),
+    ({"structure": True, "builder": True}, "구조 1곳, 시공사 1곳"),
+])
+def test_rare_misang_in_training_is_announced(monkeypatch, on, names):
+    assert _run_with_blanks(monkeypatch, train_blanks=1, hold_blanks=3, **on) == [
+        f"미상 범주가 적습니다 ({names}). 그 계수는 불안정할 수 있습니다."
+    ]
+
+
+@pytest.mark.parametrize("case", [
+    dict(train_blanks=5, structure=True, builder=True),
+    dict(hold_blanks=1, structure=True, builder=True),
+    dict(train_blanks=1, missing="drop", structure=True, builder=True),
+    dict(train_blanks=1),
+])
+def test_rare_misang_notice_stays_silent(monkeypatch, case):
+    assert _run_with_blanks(monkeypatch, **case) == []
