@@ -1017,19 +1017,23 @@ def _is_full_cancel(payment: dict, order_id: str) -> bool:
     from app.platform import billing_report  # 그쪽이 이 모듈을 쓰므로 부를 때 가져온다
 
     total = payment.get("totalAmount")
-    return (
+    if not (
         payment.get("orderId") in (None, "", order_id)
         and type(total) is int
         and total == PRICE_KRW
         and billing_report._consistent_cancel_total(payment, "CANCELED") == PRICE_KRW
-    )
+    ):
+        return False
+    # 같은 취소 거래가 두 번 적힌 응답은 합을 믿을 수 없다. 키가 없는 항목은 세지 않는다.
+    keys = [key for item in payment["cancels"] if isinstance(key := item.get("transactionKey"), str) and key]
+    return len(keys) == len(set(keys))
 
 
 def _last_canceled_at(payment: dict, fallback: datetime) -> datetime:
     """가장 늦은 취소 시각. 항목 순서를 믿지 않는다. 하나라도 읽지 못하면 fallback."""
     try:
-        return max(aware(datetime.fromisoformat(str(item["canceledAt"]))) for item in payment["cancels"])
-    except (KeyError, ValueError):
+        return max(aware(datetime.fromisoformat(item["canceledAt"])) for item in payment["cancels"])
+    except (KeyError, TypeError, ValueError):  # TypeError: 문자열이 아닌 값
         return fallback
 
 

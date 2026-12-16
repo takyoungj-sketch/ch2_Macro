@@ -6,13 +6,13 @@
 from __future__ import annotations
 
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
-from app.platform import billing_report
+from app.platform import billing_refund_orders, billing_report
 from app.platform import payment_ledger as pl
 from app.platform import web_subscription as ws
 from app.platform.toss_client import TossApiError, order_label
@@ -230,6 +230,93 @@ def test_a_doubtful_charge_response_closes_nothing(db, toss, monkeypatch, change
     assert _table(db) == before and toss.delete.calls == [] and calls == [order]
 
 
+# 같은 취소 거래 키가 되풀이된 응답. 금액 합만 보면 전액 취소다. 키에 RAW를 넣어 로그·이력에 새지 않는지도 본다.
+ONE, TWO, NO_KEY = f"{RAW}-1", f"{RAW}-2", object()
+REPEATED = [
+    ((5000, 5000), (ONE, ONE)), ((3000, 3000, 4000), (ONE, ONE, TWO)), ((3000, 4000, 3000), (ONE, TWO, ONE)),
+    ((3000, 3000, 4000), (ONE, NO_KEY, ONE)),
+]
+NOT_REPEATED = [(ONE, TWO), (ONE, NO_KEY), (NO_KEY, NO_KEY), (None, None), ("", ""), (7, 7), ({}, {})]
+
+
+def _canceled_with_keys(toss, amounts, keys):  # noqa: F811
+    _canceled(toss, *amounts)
+    for item, key in zip(toss.payment["cancels"], keys, strict=True):
+        if key is not NO_KEY:
+            item["transactionKey"] = key
+
+
+@pytest.mark.parametrize("marked", [False, True])
+@pytest.mark.parametrize(("amounts", "keys"), REPEATED)
+def test_a_repeated_cancel_closes_nothing(db, toss, charges, late, amounts, keys, marked):  # noqa: F811
+    sub_id, order = late(ledger="unknown" if marked else "attempted")
+    _canceled_with_keys(toss, amounts, keys)
+    if marked:
+        assert _webhook(db, order) == (200, "cancel_signal")
+    before, old = _everything(db), _ledger_row(db, order)
+    for now in (_now(), NOW + 49 * HOUR):
+        assert ws._process_due(db, sub_id, now) == "unknown"
+        assert ws.renew_due_subscriptions(db, now=now) == 0
+    after = _everything(db)
+    for name in ("subscriptions", "entitlements", "users"):
+        assert after[name] == before[name]
+    row = _ledger_row(db, order)
+    assert (row["status"], row["cancel_total_krw"], row["approved_at"]) == ("unknown", 0, None)
+    assert row["review_needed"] is marked and _locked(db)
+    # 이미 미확정이던 행에는 이력을 더 쌓지 않는다
+    reasons = [*_reasons(old), *([] if marked else ["canceled_unconfirmed"])]
+    assert _reasons(row) == reasons
+    assert charges == [] and toss.delete.calls == []
+    _canceled_with_keys(toss, (5000, 5000), (ONE, TWO))  # 중복이 풀리면 다음 실행이 닫는다
+    assert ws._process_due(db, sub_id, _now()) == "declined"
+    _closed(db, order, reasons)
+    _ended(db, sub_id, before)
+    assert charges == [] and toss.delete.calls == [KEY_1] and not _locked(db)
+
+
+@pytest.mark.parametrize(("amounts", "keys"), REPEATED)
+def test_a_repeated_cancel_in_the_charge_response_closes_nothing(db, toss, monkeypatch, amounts, keys):  # noqa: F811
+    due, calls = NOW - HOUR, []
+    sub_id = _add(db, due=due, end=due)
+    order = ws.order_id_for(sub_id, due, START)
+    _canceled_with_keys(toss, amounts, keys)
+    _charge_answers(monkeypatch, toss, calls)
+    before = _everything(db)
+    assert ws._process_due(db, sub_id, _now()) == "unknown"
+    row = _ledger_row(db, order)
+    assert (row["status"], row["cancel_total_krw"], row["review_needed"]) == ("unknown", 0, False)
+    assert _reasons(row) == ["lookup_absent", "canceled_unconfirmed"]
+    assert row["history"][-1]["basis"] == "charge_response"
+    assert {**_everything(db), "payment_ledger": 0} == {**before, "payment_ledger": 0}
+    monkeypatch.setattr(ws, "get_payment_by_order", toss.lookup)  # 다음 실행부터는 조회가 답한다
+    assert ws._process_due(db, sub_id, _now()) == "unknown"
+    assert calls == [order] and toss.delete.calls == []
+    _canceled_with_keys(toss, (5000, 5000), (ONE, TWO))
+    assert ws._process_due(db, sub_id, _now()) == "declined"
+    _closed(db, order, ["lookup_absent", "canceled_unconfirmed"])
+    _ended(db, sub_id, before)
+    assert calls == [order] and toss.delete.calls == [KEY_1]
+
+
+@pytest.mark.parametrize("where", ["lookup", "charge_response"])
+@pytest.mark.parametrize("keys", NOT_REPEATED)
+def test_cancels_without_a_repeated_key_still_close(db, toss, monkeypatch, late, keys, where):  # noqa: F811
+    _canceled_with_keys(toss, (5000, 5000), keys)
+    if where == "lookup":
+        sub_id, order = late()
+        reasons = _reasons(_ledger_row(db, order))
+    else:
+        due = NOW - HOUR
+        sub_id = _add(db, due=due, end=due)
+        order, reasons = ws.order_id_for(sub_id, due, START), ["lookup_absent"]
+        _charge_answers(monkeypatch, toss, [])
+    before = _everything(db)
+    assert ws._process_due(db, sub_id, _now()) == "declined"
+    _closed(db, order, reasons, basis=where)
+    _ended(db, sub_id, before)
+    assert toss.delete.calls == [KEY_1]
+
+
 def test_a_doubtful_cancel_stays_in_the_report(db, toss, late, ro, caplog):  # noqa: F811
     sub_id, order = late(ledger="attempted", due=NOW - 30 * HOUR, at=NOW - 30 * HOUR)
     _doubt(toss, {"balanceAmount": 10000})
@@ -390,7 +477,7 @@ def test_a_void_order_is_still_stopped_first(db, toss, charges, late):  # noqa: 
 
 # ---------------------------------------------------------------- 7. 나눠서 전액 취소
 
-@pytest.mark.parametrize("unreadable", [None, "not-a-time", "missing"])
+@pytest.mark.parametrize("unreadable", [None, "not-a-time", "missing", 20261215, True, {"at": 1}])
 def test_several_cancels_use_the_latest_time(db, toss, late, unreadable):  # noqa: F811
     sub_id, order = late()
     _canceled(toss, 3000, 2000, 5000)
@@ -408,6 +495,23 @@ def test_several_cancels_use_the_latest_time(db, toss, late, unreadable):  # noq
     assert (row["cancel_total_krw"], row["history"][-1]["cancel_krw"]) == (10000, 10000)
     assert _reasons(row).count("refund_applied") == 1
     assert row["retain_until"] == _five_years(db, now if unreadable else latest)
+
+
+@pytest.mark.parametrize("value", [20261215, 20261215.0, True, False, None, {}, ["2026-12-15"], "", "not-a-time"])
+def test_a_cancel_time_that_is_not_text_is_unreadable_in_both_paths(value):
+    cancels = [_item(), _item(canceledAt=value)]
+    assert billing_refund_orders._last_canceled_at(cancels) is None  # 환불 명령은 이때 지금 시각을 쓴다
+    assert ws._last_canceled_at({"cancels": cancels}, END) == END
+
+
+@pytest.mark.parametrize("value", [
+    "2026-12-15T10:20:30+09:00", "2026-12-15T01:20:30Z", "2026-12-15T10:20:30.123+09:00", "2026-12-15T01:20:30",
+])
+def test_a_cancel_time_in_text_is_read_the_same_in_both_paths(value):
+    cancels = [_item(canceledAt=value)]
+    read = ws._last_canceled_at({"cancels": cancels}, END)
+    assert read == billing_refund_orders._last_canceled_at(cancels) and read.replace(microsecond=0) == datetime(
+        2026, 12, 15, 1, 20, 30, tzinfo=timezone.utc)
 
 
 # ---------------------------------------------------------------- 8·9. 다른 주문, 이용권이 들어간 결제
