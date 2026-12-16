@@ -115,6 +115,14 @@ def sanitize_row(row: dict[str, Any], row_no: int) -> dict[str, Any]:
     price = _finite(data.get("price"))
     gross_area = _finite(data.get("gross_area"))
     land_area = _finite(data.get("land_area"))
+    errors = {}
+    if "predicted" in row:  # 거래별 예측이 있는 회귀에만 있는 칸. 적합에서 빠진 행은 None이다.
+        rank = _finite(data.get("abs_error_rank"))
+        errors = {
+            "predicted": _finite(data.get("predicted")),
+            "error_pct": _finite(data.get("error_pct")),
+            "abs_error_rank": None if rank is None else int(rank),
+        }
     return {
         "row_no": row_no,
         "period": _iso(data.get("contract_date"))
@@ -134,6 +142,7 @@ def sanitize_row(row: dict[str, Any], row_no: int) -> dict[str, Any]:
         "zone_type": _label(data.get("zone_type")),
         "assessed_land_price": _finite(data.get("assessed_land_price")),
         "fit": data.get("fit"),
+        **errors,
         "unit_price_unit": "만원/㎡",
         "transaction_type": data.get("deal_type"),
         "partial_ownership": _partial_ownership(row.get("is_partial_ownership")),
@@ -213,6 +222,7 @@ def model_row_lookup(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
             "unit_price_land": row.get("unit_price_land"),
             "assessed_land_price": row.get("assessed_land_price"),
             "building_age": (row.get("features") or {}).get("building_age"),
+            **{key: row[key] for key in ("predicted", "error_pct") if key in row},
         }
         for row in rows
     }
@@ -234,13 +244,14 @@ def fetch_built_rows_with_ids(
     *,
     query_scope: dict[str, Any],
     seed_text: str,
+    notes: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], int, dict[int, dict[str, Any]], dict[int, int]]:
-    """위와 같고, 서버 안에서만 쓰는 원장 id -> row_no 대응을 함께 돌려준다."""
+    """위와 같고, 서버 안에서만 쓰는 원장 id -> row_no 대응을 함께 돌려준다. `notes`는 fit.regression_rows 참고."""
     if not isinstance(query_scope, dict):
         return [], 0, {}, {}
     if query_scope.get("regression") is not None:
         connection = db.connection() if callable(getattr(db, "connection", None)) else db
-        rows = regression_rows(connection, query_scope["regression"])
+        rows = regression_rows(connection, query_scope["regression"], notes)
         sampled, total = _sample(rows, seed_text)
         extras = {}
         if sampled:

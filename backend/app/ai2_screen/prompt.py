@@ -19,9 +19,18 @@ p값을 우연일 확률이나 귀무가설이 참일 확률로 말하지 않습
 지번·주소·원본 식별자를 추측하거나 복원하지 않습니다."""
 
 
+_ERROR_HEADERS = (
+    "predicted(만원, 회귀 예측)",
+    "error_pct(%, (실제-예측)/실제, 양수=과소평가)",
+    "abs_error_rank(적합 표본 중 절대오차 큰 순)",
+)
+
+
 def _csv_rows(rows: list[dict[str, Any]]) -> str:
     if not rows:
         return "(거래 행 없음)"
+    # 거래별 예측이 있는 회귀에서만 열을 넣는다. 없으면 기준과 같은 바이트.
+    with_errors = "predicted" in rows[0]
     headers = [
         "row_no",
         "period",
@@ -35,6 +44,7 @@ def _csv_rows(rows: list[dict[str, Any]]) -> str:
         "zone_type",
         "assessed_land_price(원/㎡)",
         "fit",
+        *(_ERROR_HEADERS if with_errors else ()),
         "transaction_type",
         "partial_ownership",
         "features",
@@ -55,6 +65,7 @@ def _csv_rows(rows: list[dict[str, Any]]) -> str:
             row.get("zone_type"),
             row.get("assessed_land_price"),
             row.get("fit"),
+            *((row.get(key) for key in ("predicted", "error_pct", "abs_error_rank")) if with_errors else ()),
             row.get("transaction_type"),
             row.get("partial_ownership"),
             features,
@@ -136,6 +147,12 @@ def build_text_parts(
             kwargs = {} if key == "regression_reference_categories" else {"separators": (",", ":")}
             extra_lines += "\n" + label + ": " + json.dumps(value, ensure_ascii=False, **kwargs)
             fact_count += 1
+    if iqr := facts.pop("regression_iqr", None):
+        extra_lines += f"\nIQR 이상치 제외(회귀 지역 표본): 제외 전 {iqr['before_n']}건, IQR로 빠진 거래 {iqr['excluded_n']}건"
+        fact_count += 1
+    if prediction := facts.pop("transaction_prediction", None):
+        extra_lines += f"\n거래별 예측: {prediction}"
+        fact_count += 1
     screen = json.dumps({**context, "facts": facts} if "facts" in context else context,
                         ensure_ascii=False, separators=(",", ":"))
     evidence = (

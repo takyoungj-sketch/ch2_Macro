@@ -48,7 +48,7 @@ _RESIDUAL = {
         **_fields("key label omitted_n trimmed"),
         "groups": [_fields("label n bias_pct excess_bias_pct mape_pct p_value significant")],
     }],
-    "influential": [_fields("rank contract_year price predicted error_pct gross_area land_area cooks_d leverage")],
+    "influential": [_fields("rank row_no contract_year price predicted error_pct gross_area land_area cooks_d leverage")],
     "refit_shifts": [_fields("name before after shift_se shift_pct")],
 }
 _CATEGORY_KEYS = ("도로조건", "용도지역", "건축물용도", "구조", "유형", "지역")
@@ -143,6 +143,8 @@ def project_screen_facts(facts: dict) -> dict:
                     row["label"] = f"집단 {number}"
         for rank, row in enumerate(residual.get("influential", []), 1):
             row["rank"] = rank
+        if residual.get("influential"):
+            residual["influential_basis"] = "Cook 거리가 큰 순(회귀식에 미친 영향), 오차 크기 순이 아님"
         facts["screen_residuals"] = residual
     if upper := _project(facts.pop("screen_upper_refits", None), [_UPPER]):
         facts["screen_upper_refits"] = [row for row in upper if row.get("n") is not None]
@@ -222,6 +224,9 @@ _MODEL_FACT_KEYS = (
     "screen_twin_explore",
     "screen_regression_stale",
     "regression_category_labels",
+    # 서버가 만드는 값(built_regression.load). 화면이 보낸 값은 쓰지 않는다.
+    "regression_iqr",
+    "transaction_prediction",
 )
 _MODEL_EXPLAIN_KEYS = (
     "spec_id",
