@@ -19,6 +19,11 @@ _SPACED_MINUS = re.compile(r"[-−–][ \t]+")
 _MATH_BLOCK = re.compile(r"\\\[.*?\\\]|\\\(.*?\\\)|\$\$.*?\$\$|(?<![\\$])\$(?![$\s])[^$\r\n]+\$", re.S)
 _UNARY_PREFIX = re.compile(r"(?:[=(+]|\\[\[(]|\$\$?)[ \t&{}]*$")
 _COEFFICIENT_TAIL = re.compile(rf"{SIGNED_NUMBER}[ \t]*(?:[×*(]|\\(?:cdot|times|,)|[ID](?:\(|_))")
+# 단위 없이 적은 네 자리 연도("2021", "2021은"). 뒤에 단위가 오면 연도로 보지 않는다.
+_YEAR_TAIL = re.compile(
+    r"(?:은|는|이|가|을|를|과|와|도|의|에|에는|에서|부터|까지)?(?![\w%㎡²]|[.,]\d)"
+    r"(?!\s*(?:%|㎡|[A-Za-z]|[천만억]|건|개|원|세대|호|명|층|번|배|점|평|곳|동|필지|가구|위|일|월))"
+)
 _BINARY_PREFIX = re.compile(r"(?:\d(?:[ \t]*(?:억|만원|원|㎡|%))?|[)\]])[ \t]*$")
 
 
@@ -97,7 +102,7 @@ def _numbers(value: Any) -> list[float]:
         return [number] if math.isfinite(number) else []
     if isinstance(value, dict):
         return [item for key, child in value.items()
-                if key not in ("regression_category_labels", "category_labels") for item in _numbers(child)]
+                if key not in ("regression_category_labels", "category_labels", "row_no") for item in _numbers(child)]
     if isinstance(value, list):
         return [item for child in value for item in _numbers(child)]
     return []
@@ -108,6 +113,11 @@ def built_answer_evidence(context: dict[str, Any]) -> AnswerEvidence:
     model_context = sanitize_context_for_model(context)
     facts = model_context.get("facts") or {}
     values = _numbers(facts)
+    residuals = facts.get("screen_residuals") or {}
+    linked_values = _numbers({**facts, "screen_residuals": {**residuals, "influential": [
+        {key: value for key, value in trade.items() if key not in ("predicted", "error_pct")}
+        for trade in residuals.get("influential", [])
+    ]}})
     primary = facts.get("primary") or {}
     scope = model_context.get("scope") or {}
     period = scope.get("period") or {}
@@ -121,6 +131,7 @@ def built_answer_evidence(context: dict[str, Any]) -> AnswerEvidence:
         year_bounds.append(int(as_of[:4]))
     return AnswerEvidence(
         numbers=values,
+        linked_numbers=linked_values,
         years=year_bounds,
         category_labels=[
             facts.get("regression_category_labels"),
@@ -147,6 +158,8 @@ def verify_answer(
     warning = primary.get("warning")
     warning_claims = claims_in(warning) if isinstance(warning, str) else []
     lookup = rows or {}
+    has_predictions = any("predicted" in row for row in lookup.values())
+    linked_values = evidence.linked_numbers if has_predictions and evidence.linked_numbers is not None else values
     row_numbers: set[int] = set()
     matched_rows: set[int] = set()
     unsupported: list[str] = []
@@ -172,8 +185,10 @@ def verify_answer(
             raw = answer[start:end]
             detail = None
             candidates = linked if anchored else lookup
-            matches = matching_rows(claim, candidates)
-            evidence_values = year_bounds if claim.kind == "year" else values
+            matches = matching_rows(claim, candidates, linked=anchored)
+            evidence_values = year_bounds if claim.kind == "year" else linked_values if anchored else values
+            if claim.kind == "number" and re.fullmatch(r"\d{4}", claim.raw) and _YEAR_TAIL.match(normalized, claim.end):
+                evidence_values = [*evidence_values, *year_bounds]
             if (not claim.fields or not anchored) and (
                 any(claim.matches(candidate) for candidate in evidence_values)
                 or any(claim.kind == item.kind and claim.matches(item.value) for item in warning_claims)
@@ -188,12 +203,13 @@ def verify_answer(
             elif linked and claim.kind in ("price", "area", "unit_price"):
                 expected = {
                     str(number): evidence for number, row in linked.items()
-                    if (evidence := row_values(claim, row))
+                    if (evidence := row_values(claim, row, linked=True))
                 }
                 if expected:
                     kind = "row_mismatch"
                     labels = {
-                        "price": ("금액", "만원"), "gross_area": ("연면적", "㎡"),
+                        "price": ("금액", "만원"), "predicted": ("예측금액", "만원"),
+                        "gross_area": ("연면적", "㎡"),
                         "land_area": ("대지면적", "㎡"), "unit_price_gross": ("연면적 기준 단가", "만원/㎡"),
                         "unit_price_land": ("대지면적 기준 단가", "만원/㎡"),
                     }
