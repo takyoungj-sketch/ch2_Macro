@@ -541,7 +541,7 @@ export default function CommercialClusterDetailModal({
               {!trendCohortActive && rollingQ.data && rollingQ.data.points.length > 0 && (
                 <>
                   {(rollingQ.data.stats_as_of_label || statsAsOfLabel || periodLabel) && (
-                    <p className="text-xs text-indigo-700 bg-indigo-50 border border-indigo-100 rounded px-2 py-1">
+                    <p className="text-xs text-indigo-700 dark:text-indigo-300 bg-indigo-50 border border-indigo-100 rounded px-2 py-1">
                       {rollingQ.data.stats_as_of_label || statsAsOfLabel}
                       {windowYears ? ` · ${windowYears}년 창` : ""}
                       {periodLabel ? ` · ${periodLabel}` : ""}
@@ -765,7 +765,7 @@ export default function CommercialClusterDetailModal({
               )}
               {histCohortActive && cohortHistQ.data && (
                 <>
-                  <p className="text-xs text-indigo-700">
+                  <p className="text-xs text-indigo-700 dark:text-indigo-300">
                     {cohortRunKeys.length}개 cluster 통합 · 실시간 · n={cohortHistQ.data.n.toLocaleString("ko-KR")}건
                   </p>
                   <p className="text-[11px] text-slate-500">
@@ -815,7 +815,7 @@ export default function CommercialClusterDetailModal({
                   <div className="flex flex-wrap items-start justify-between gap-2 shrink-0">
                     <p className="text-[10px] text-slate-500">
                       {txCohortActive && (
-                        <span className="text-indigo-700 mr-1">{cohortRunKeys.length}개 cluster 통합 ·</span>
+                        <span className="text-indigo-700 dark:text-indigo-300 mr-1">{cohortRunKeys.length}개 cluster 통합 ·</span>
                       )}
                       전체 <strong className="text-slate-700">{activeTxQ.data.total.toLocaleString("ko-KR")}</strong>건
                       {(scope.yearFrom !== "" || scope.yearTo !== "") && (

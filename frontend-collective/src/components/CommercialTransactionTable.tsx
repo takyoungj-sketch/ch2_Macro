@@ -372,7 +372,7 @@ export default function CommercialTransactionTable({
         </span>
         {activeFilterCount > 0 && (
           <>
-            <span className="text-indigo-700">
+            <span className="text-indigo-700 dark:text-indigo-300">
               필터 결과 <strong>{processed.length.toLocaleString("ko-KR")}</strong>건
             </span>
             <button

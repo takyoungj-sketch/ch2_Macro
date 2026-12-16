@@ -3,6 +3,10 @@ import type { StatsGlossaryEntry } from "@ch2/stats-glossary";
 type Copy = Pick<StatsGlossaryEntry, "definition" | "interpretation" | "limitations"> &
   Partial<Pick<StatsGlossaryEntry, "title" | "formula" | "thresholds">>;
 
+/** 전월세 거래건수 안내. 목록 도움말과 상세창 안내가 같이 쓴다. */
+export const RENT_TX_COUNT_NOTICE =
+  "동일 조건의 복수 계약이 하나의 거래로 집계되거나, 원천자료에서 삭제·정정된 일부 거래가 남아 있을 수 있습니다. 거래건수 및 가격 통계는 참고자료로 활용하시기 바랍니다.";
+
 // 임대 앱의 표시 문구만 정리하며 실제 집계기간·산식·적용 조건은 변경하지 않습니다.
 export const RENT_HELP_COPY: Record<string, Copy> = {
   rolling_window: {
@@ -20,13 +24,13 @@ export const RENT_HELP_COPY: Record<string, Copy> = {
   jeonse_deposit: {
     definition: "월세 없이 보증금만 낸 전세 거래의 면적당 보증금을 평균한 값입니다. 반전세와 월세 계약의 보증금은 포함하지 않습니다.",
     interpretation: ["목록의 숫자는 평균 보증금, 괄호 안 숫자는 전세 거래 건수입니다. 단위는 만원/㎡입니다.", "상세에서는 평균과 중앙값을 함께 볼 수 있습니다. 중앙값은 거래금액을 순서대로 놓았을 때 가운데 값입니다."],
-    limitations: ["전세 거래가 없으면 값이 표시되지 않습니다. 거래가 적으면 일부 계약이 평균에 큰 영향을 줄 수 있습니다.", "선택 기간의 거래 통계이며 현재 시세나 개별 주택의 적정 전세금을 뜻하지 않습니다."],
+    limitations: ["전세 거래가 없으면 값이 표시되지 않습니다. 거래가 적으면 일부 계약이 평균에 큰 영향을 줄 수 있습니다.", "선택 기간의 거래 통계이며 현재 시세나 개별 주택의 적정 전세금을 뜻하지 않습니다.", RENT_TX_COUNT_NOTICE],
   },
   monthly_rent_mean: {
     definition: "반전세와 순수월세 계약에서 매달 내는 월세를 면적당 금액으로 바꿔 평균한 값입니다. 보증금은 월세로 환산하지 않습니다.",
     title: "월세 평균 (만원/㎡·월)",
     interpretation: ["실제 계약에 적힌 월세만 비교합니다. 보증금까지 월세로 바꾼 ‘월세환산값’과는 다릅니다.", "괄호 안 숫자는 반전세 거래 건수와 순수월세 거래 건수 순서입니다. 월세가 없는 전세 계약은 제외합니다."],
-    limitations: ["보증금이 서로 다른 계약을 함께 집계하므로 월세가 낮다고 전체 임대 부담도 낮은 것은 아닙니다.", "거래가 없으면 값이 표시되지 않습니다. 거래 건수와 분석기간을 함께 확인해 주세요."],
+    limitations: ["보증금이 서로 다른 계약을 함께 집계하므로 월세가 낮다고 전체 임대 부담도 낮은 것은 아닙니다.", "거래가 없으면 값이 표시되지 않습니다. 거래 건수와 분석기간을 함께 확인해 주세요.", RENT_TX_COUNT_NOTICE],
   },
   jeonse_equiv: {
     definition: "보증금과 월세를 모두 전세 보증금에 해당하는 금액으로 바꿔 비교한 값입니다. 실제 전세 계약금과는 다를 수 있습니다.",
