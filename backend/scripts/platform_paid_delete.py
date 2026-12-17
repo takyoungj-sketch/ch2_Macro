@@ -8,6 +8,8 @@
     python scripts/platform_paid_delete.py delete --user <회원번호> --receipt <접수번호> --label <라벨>
         --machine-id-file /etc/machine-id [--post-fp <지문> --comment-fp <지문>] [--refund-from YYYY-MM-DD]
         [--leave-open-ledger] [--reapply [--expect <구독번호>:<key_fp> ...]]
+    python scripts/platform_paid_delete.py release-stuck --user <회원번호> --receipt <접수번호> --label <라벨>
+        --machine-id-file /etc/machine-id [--service-started-at <시각>] [--operator <이름>] [--reason <이유>]
 
 기본은 미리보기다. 반영은 --apply --confirm "<미리보기가 준 문구>"를 붙인다.
 접속은 서버 설정의 회원 DB다. 접속 인자(--database-url, --database)는 받지 않는다.
@@ -21,6 +23,11 @@ stop: 해지 예약을 켜고 커밋한 뒤, 키가 든 구독마다 토스 키 
 delete: 토스를 부르지 않는다. 키가 남았거나(key_left) 해지 예약이 안 된 살아 있는 구독이 있으면(subscription_live) 거절한다.
     원장에 미확정·확인 표시가 있으면 payment_open. --leave-open-ledger는 그것만 통과시킨다.
     원장(payment_ledger)은 한 행도 바꾸지 않는다. refund_hint는 참고값이다. 이 스크립트는 환불하지 않는다.
+    --leave-open-ledger라도 열린 시도가 10분 안에 손대진 것이면 open_too_recent(10분 뒤 다시).
+release-stuck: 서버 재시작으로 멈춘 AI 예약(서비스 시작 전에 만들어졌고 30분이 지난 reserved)을 푼다.
+    결제가 열려 있어도 돈다(옛 u5_free_delete.py --release-stuck은 결제가 열리면 billing_not_paused).
+    서비스 시작 시각은 --service-started-at, 없으면 systemctl(옛 스크립트의 read_service_start 그대로).
+    운영자는 그 시각 뒤로 그 회원의 작업이 살아 있지 않음을 확인한다. 결제 쪽은 읽지도 쓰지도 않는다.
 """
 
 from __future__ import annotations
@@ -100,6 +107,9 @@ def _parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--leave-open-ledger", action="store_true")
     parser.add_argument("--reapply", action="store_true")
     parser.add_argument("--expect", type=_expect, nargs="+", default=None)
+    parser.add_argument("--service-started-at", default=None)
+    parser.add_argument("--operator", type=_token, default=None)
+    parser.add_argument("--reason", default=None)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--confirm", default=None)
     return parser.parse_args(argv)
@@ -123,12 +133,37 @@ def _execute(argv: list[str]) -> dict:
         return {"ok": False, "committed": False, "reason": f"internal_error type={type(exc).__name__}"}
     if args.command not in paid_delete.COMMANDS:
         return {"ok": False, "committed": False, "reason": "bad_arguments"}
+    release = None
+    if args.command == "release-stuck":
+        if args.reason is not None and not re.fullmatch(r"[A-Za-z0-9 _.-]{1,80}", args.reason):
+            return {"ok": False, "committed": False, "reason": "bad_arguments"}
+        try:
+            started = _service_start(args.service_started_at or "")
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "committed": False, "reason": f"internal_error type={type(exc).__name__}"}
+        release = {
+            "started_at": started,
+            "operator": args.operator or "operator",
+            "reason": args.reason or "backend restarted",
+        }
+    elif args.service_started_at is not None or args.operator is not None or args.reason is not None:
+        return {"ok": False, "committed": False, "reason": "bad_arguments"}
     return paid_delete.run(
         args.command, user=args.user, receipt=args.receipt, label=args.label,
         machine_id_file=args.machine_id_file, apply=args.apply, confirm=args.confirm,
         post_fp=args.post_fp, comment_fp=args.comment_fp, leave_open=args.leave_open_ledger,
-        reapply=args.reapply, expect=expect or None, refund_from=args.refund_from,
+        reapply=args.reapply, expect=expect or None, refund_from=args.refund_from, release=release,
     )
+
+
+def _service_start(explicit: str):
+    """서비스 시작 시각. 옛 스크립트(u5_free_delete.py)의 read_service_start를 고치지 않고 파일에서 가져다 쓴다."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("u5_free_delete_for_p6a", ROOT / "scripts" / "u5_free_delete.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.read_service_start(explicit)
 
 
 def _emit(line: str) -> bool:
