@@ -291,36 +291,76 @@ def canonical_prefix_coalesce_sql(
     sido_expr: str,
     n: int,
 ) -> str:
-    """Canonical admin prefix from arbitrary SQL column expressions (t/rc COALESCE)."""
+    """Canonical admin prefix from arbitrary SQL column expressions (t/rc COALESCE).
+
+    순서대로 처음 맞는 것:
+      1. 법정동 10자리가 이력 from_code → to_code 의 앞 n자리
+      2. 법정동(없으면 읍면동)의 앞 8자리가 폐지됐고 간 곳(앞 n자리)이 한 곳 → 그곳
+      3. 앞 n자리가 폐지됐고 간 곳이 한 곳 → 그곳
+      4. 앞 n자리가 폐지됐고 간 곳이 여럿 → NULL (나뉜 곳은 어느 쪽에도 넣지 않는다)
+      5. 자기 앞 n자리
+    「폐지」= region_codes 에 그 앞자리를 쓰는 활성 법정동이 없음.
+
+    이력 짝표는 바깥 행을 참조하지 않는 서브쿼리라 쿼리마다 한 번만 만든다.
+    """
     if n not in (2, 5, 8):
         raise ValueError(f"canonical_prefix_coalesce_sql n must be 2|5|8, got {n}")
+    beop = f"NULLIF(btrim(({beop_expr})::text), '')"
+    eup = f"NULLIF(btrim(({eup_expr})::text), '')"
     if n == 8:
-        raw = (
-            f"COALESCE(NULLIF(btrim(({beop_expr})::text), ''), "
-            f"NULLIF(btrim(({eup_expr})::text), ''), '')"
-        )
+        raw = f"COALESCE({beop}, {eup}, '')"
     elif n == 5:
-        raw = (
-            f"COALESCE(NULLIF(btrim(({beop_expr})::text), ''), "
-            f"NULLIF(btrim(({sigungu_expr})::text), ''), '')"
-        )
+        sigungu = f"NULLIF(btrim(({sigungu_expr})::text), '')"
+        raw = f"COALESCE({beop}, {eup}, {sigungu}, '')"
     else:
-        raw = (
-            f"COALESCE(NULLIF(btrim(({beop_expr})::text), ''), "
-            f"NULLIF(btrim(({sido_expr})::text), ''), '')"
-        )
+        sido = f"NULLIF(btrim(({sido_expr})::text), '')"
+        raw = f"COALESCE({beop}, {sido}, '')"
+
+    by_code = f"""(
+        SELECT jsonb_object_agg(h.f, left(h.t, {n}))
+        FROM {_LATEST_HISTORY_SQL} h
+      )"""
+    by_old8 = _abolished_prefix_map_sql(8, n)
+    by_old_n = by_old8 if n == 8 else _abolished_prefix_map_sql(n, n)
     return f"""COALESCE(
-      (
-        SELECT left(h.to_code, {n})
-        FROM region_code_history h
-        WHERE left(h.from_code, {n}) = left({raw}, {n})
-          AND length(btrim({raw})) >= {n}
-          AND h.change_type IN ({_TYPES_SQL})
-        ORDER BY h.effective_from DESC, h.id DESC
-        LIMIT 1
-      ),
-      CASE WHEN length(btrim({raw})) >= {n} THEN left(btrim({raw}), {n}) ELSE NULL END
+      {by_code} ->> {beop},
+      NULLIF({by_old8} ->> left(COALESCE({beop}, {eup}), 8), ''),
+      CASE
+        WHEN length({raw}) < {n} THEN NULL
+        WHEN jsonb_exists({by_old_n}, left({raw}, {n}))
+          THEN NULLIF({by_old_n} ->> left({raw}, {n}), '')
+        ELSE left({raw}, {n})
+      END
     )"""
+
+
+# from_code 마다 가장 나중 이력 한 줄
+_LATEST_HISTORY_SQL = f"""(
+          SELECT DISTINCT ON (btrim(from_code::text))
+                 btrim(from_code::text) AS f, btrim(to_code::text) AS t
+          FROM region_code_history
+          WHERE change_type IN ({_TYPES_SQL})
+          ORDER BY btrim(from_code::text), effective_from DESC, id DESC
+        )"""
+
+
+def _abolished_prefix_map_sql(k: int, n: int) -> str:
+    """폐지된 옛 앞 k자리 → 간 곳의 앞 n자리. 간 곳이 여럿이면 ''."""
+    return f"""(
+        SELECT jsonb_object_agg(d.p, d.dest)
+        FROM (
+          SELECT left(h.f, {k}) AS p,
+                 CASE WHEN min(left(h.t, {n})) = max(left(h.t, {n}))
+                      THEN min(left(h.t, {n})) ELSE '' END AS dest
+          FROM {_LATEST_HISTORY_SQL} h
+          WHERE left(h.f, {k}) NOT IN (
+            SELECT left(btrim(a.beopjungri_code::text), {k})
+            FROM region_codes a
+            WHERE COALESCE(a.is_active, TRUE) AND a.beopjungri_code IS NOT NULL
+          )
+          GROUP BY 1
+        ) d
+      )"""
 
 
 def canonical_prefix_expr(alias: str = "lt", n: int = 8) -> str:

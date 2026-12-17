@@ -24,6 +24,9 @@ def _canonical_profile_code(land_db, *, region_level: str, region_code: str) -> 
     """D-028: profile grain keys must be canonical (not historical eup/beop)."""
     code = region_code.strip()
     lv = region_level.strip().lower()
+    if lv == "city":
+        # 구로 나뉜 시의 전체 번호(화성시 41590)는 이력에서 한 구로 바꾸면 안 된다.
+        return code
     probe = code[:8] if lv == "eupmyeondong" and len(code) >= 8 else code
     resolved = resolve_to_canonical(land_db, [probe])
     out = resolved[0] if resolved else probe

@@ -73,6 +73,13 @@ _HAS_REGION = """
   OR rc.beopjungri_code IS NOT NULL
 )
 """
+# 원장 시도 코드가 빈 거래는 주소로 찾은 시도 코드로 묶는다(복합 집계와 같은 규칙).
+# 빈 행만 따로 돌리면 같은 지역을 뒤 묶음이 덮어쓴다.
+# 첫 줄은 결과를 바꾸지 않는다. t 만 보는 조건이라 주소 조인 전에 다른 시도 행을 걸러 낸다.
+_SIDO_FILTER = """
+  AND (btrim(t.sido_code::text) = :sido OR COALESCE(btrim(t.sido_code::text), '') = '')
+  AND COALESCE(NULLIF(btrim(t.sido_code::text), ''), NULLIF(btrim(rc.sido_code::text), '')) = :sido
+"""
 
 ROLLING_SQL = f"""
 SELECT
@@ -266,7 +273,7 @@ def build_rolling(engine, *, as_of: date, windows: list[int], sido_filter: str |
             params = {"p_start": ps, "p_end": pe, "sido": sc}
             with engine.connect() as conn:
                 rows = conn.execute(
-                    text(ROLLING_SQL.format(sido_clause="AND t.sido_code = :sido")),
+                    text(ROLLING_SQL.format(sido_clause=_SIDO_FILTER)),
                     params,
                 ).mappings().all()
             records = _rollup_rolling(rows, as_of=as_of, window_years=wy, ps=ps, pe=pe, batch_id=batch_id)
@@ -285,7 +292,7 @@ def build_annual(engine, *, sido_filter: str | None, batch_id: str) -> int:
         params = {"sido": sc}
         with engine.connect() as conn:
             rows = conn.execute(
-                text(ANNUAL_SQL.format(sido_clause="AND t.sido_code = :sido")),
+                text(ANNUAL_SQL.format(sido_clause=_SIDO_FILTER)),
                 params,
             ).mappings().all()
         records = _rollup_annual([dict(r) for r in rows], batch_id=batch_id)
