@@ -242,3 +242,36 @@ def test_national_splits_months(monkeypatch):
 def test_national_rejects_later_market_month_before_running(monkeypatch):
     with pytest.raises(SystemExit):
         _national(monkeypatch, "--as-of", "2026-12-01", "--market-as-of", "2027-01-01")
+
+
+# --- 동률 순서 ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fetch,extra,order",
+    [
+        (brp._fetch_upper_stats_cells, {"col_axis": "group"}, "region_level, region_code, zone_type, land_category"),
+        (brp._fetch_basic_group_cells, {}, "beopjungri_code, zone_type, land_category"),
+    ],
+)
+def test_land_cell_queries_have_fixed_order(fetch, extra, order):
+    seen = []
+
+    class Conn:
+        def execute(self, stmt, params=None):
+            seen.append(str(stmt))
+
+            class R:
+                def scalar(self):
+                    return True
+
+                def mappings(self):
+                    return self
+
+                def all(self):
+                    return []
+
+            return R()
+
+    fetch(Conn(), as_of=date(2026, 12, 1), window_years=3, sido_code=None, **extra)
+    assert f"ORDER BY {order}" in seen[-1]

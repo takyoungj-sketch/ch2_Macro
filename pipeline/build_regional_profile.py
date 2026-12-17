@@ -463,6 +463,7 @@ def _fetch_upper_stats_cells(
                  OR (region_level IN ('sigungu', 'eupmyeondong', 'city')
                      AND region_code LIKE :sido_prefix)
               )
+            ORDER BY region_level, region_code, zone_type, land_category
             """
         ),
         params,
@@ -500,6 +501,7 @@ def _fetch_basic_group_cells(
             WHERE as_of_month = :as_of AND window_years = :wy AND col_axis = 'group'
               AND zone_type <> 'ALL' AND land_category <> 'ALL'
               AND (:sido IS NULL OR beopjungri_code LIKE :sido_prefix)
+            ORDER BY beopjungri_code, zone_type, land_category
             """
         ),
         params,
