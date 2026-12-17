@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import bindparam, create_engine, text
@@ -29,12 +29,14 @@ from app.platform.billing_period import KST, aware
 from app.platform.db import _normalize_url
 from app.platform.toss_client import TossApiError, log_code, order_label, toss_configured
 
-COMMANDS = ("stop", "delete")
+COMMANDS = ("stop", "delete", "release-stuck")
 LIVE = ("active", "pending")
 OPEN_STATUSES = ("attempted", "unknown")
 PAID_STATUSES = ("approved", "partial_canceled")
 _HAS_KEY = "(toss_billing_key IS NOT NULL AND toss_billing_key <> '')"
 _LOCK_TIMEOUT = "3s"
+# --leave-open-ledger가 거절하는 "방금 시도한 결제"의 폭. 승인 호출 60초·조회 30초 제한보다 넉넉히.
+OPEN_RECENT = timedelta(minutes=10)
 _BUSY_CODES = frozenset({"55P03", "40P01"})
 # 키 지문의 HMAC 비밀값. 서버에 이미 있는 세션 토큰 서명값(SECRET_KEY)을 쓴다. 새 설정값은 만들지 않는다.
 FP_SECRET_NAME = "SECRET_KEY"
@@ -192,7 +194,8 @@ def _ledger(conn: Connection, user_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
         text(
             """
-            SELECT order_id, status, review_needed, amount_krw, cancel_total_krw, period_start, period_end
+            SELECT order_id, status, review_needed, amount_krw, cancel_total_krw, period_start, period_end,
+                   GREATEST(attempted_at, updated_at, last_checked_at) AS last_touched
             FROM payment_ledger WHERE user_id = :uid ORDER BY id
             """
         ),
@@ -260,7 +263,9 @@ def refund_hint(row: dict[str, Any] | None, refund_from: date) -> dict[str, Any]
     days_total = (end - start).days
     if days_total <= 0:
         return None
-    days_left = min(days_total, max(0, (end - refund_from).days))
+    if refund_from < start or refund_from > end:
+        return None  # 기준일이 이용기간 밖이면 참고값을 내지 않는다(환불액은 T가 정한다)
+    days_left = (end - refund_from).days
     paid = int(row["amount_krw"])
     canceled = int(row["cancel_total_krw"] or 0)
     prorated = -(-paid * days_left // days_total)
@@ -289,13 +294,16 @@ def run(
     command: str, *, user: int, receipt: str, label: str, machine_id_file: str, apply: bool = False,
     confirm: str | None = None, post_fp: str = "", comment_fp: str = "", leave_open: bool = False,
     reapply: bool = False, expect: dict[int, str] | None = None, refund_from: date | None = None,
-    now: datetime | None = None,
+    now: datetime | None = None, release: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """명령 하나. 예외를 밖으로 올리지 않는다."""
+    """명령 하나. 예외를 밖으로 올리지 않는다.
+
+    release는 release-stuck에만: {"started_at": 서비스 시작 시각(못 읽었으면 None), "operator", "reason"}.
+    """
     state = {"committed": False}
     try:
         return _run(command, user, receipt, label, machine_id_file, apply, confirm, post_fp, comment_fp,
-                    leave_open, reapply, expect, refund_from, now, state)
+                    leave_open, reapply, expect, refund_from, now, state, release)
     except Refused as exc:
         return {"ok": False, "command": command, "committed": state["committed"], "reason": exc.reason, **exc.extra}
     except Exception as exc:  # noqa: BLE001 - 메시지에 접속 정보·값이 실릴 수 있어 종류만 남긴다
@@ -306,10 +314,12 @@ def run(
 
 
 def _run(command, user, receipt, label, machine_id_file, apply, confirm, post_fp, comment_fp, leave_open,
-         reapply, expect, refund_from, now, state) -> dict[str, Any]:
+         reapply, expect, refund_from, now, state, release=None) -> dict[str, Any]:
     if command not in COMMANDS:
         raise Refused("bad_arguments")
-    if command == "stop" and (leave_open or reapply or expect or post_fp or comment_fp or refund_from):
+    if command != "delete" and (leave_open or reapply or expect or post_fp or comment_fp or refund_from):
+        raise Refused("bad_arguments")
+    if (command == "release-stuck") != (release is not None):
         raise Refused("bad_arguments")
     if expect and not reapply:
         raise Refused("bad_arguments")
@@ -323,6 +333,8 @@ def _run(command, user, receipt, label, machine_id_file, apply, confirm, post_fp
     server_id = fd.machine_hash12(machine_id_file)
     if server_id is None:
         raise Refused("machine_id_unreadable")
+    if release is not None and release.get("started_at") is None:
+        raise Refused("service_start_unreadable")
     now = aware(now or datetime.now(timezone.utc))
     # 오류 메시지에 바인드값(빌링키)이 실리지 않게 한다.
     engine = create_engine(_normalize_url(url), hide_parameters=True)
@@ -335,6 +347,8 @@ def _run(command, user, receipt, label, machine_id_file, apply, confirm, post_fp
         }
         if command == "stop":
             return _stop(engine, base, prefix, apply, confirm, state)
+        if command == "release-stuck":
+            return _release_stuck(engine, base, prefix, apply, confirm, release, now, state)
         options = {
             "post_fp": post_fp, "comment_fp": comment_fp, "leave_open": leave_open, "reapply": reapply,
             "expect": dict(expect or {}), "refund_from": refund_from or now.astimezone(KST).date(), "now": now,
@@ -506,7 +520,31 @@ def _read_delete(conn: Connection, uid: int, options: dict[str, Any]) -> dict[st
     summary = _ledger_summary(ledger)
     keys = _keys(conn, [int(s["id"]) for s in subs if s["has_key"]]) if options["reapply"] else {}
     return {"info": info, "subs": subs, "ledger": ledger, "summary": summary, "keys": keys,
-            "pay_fp": _pay_fp(subs, summary), "shared": _shared_key(conn, uid)}
+            "pay_fp": _pay_fp(subs, summary), "shared": _shared_key(conn, uid),
+            "foreign_ent": _foreign_entitlements(conn, uid)}
+
+
+def _foreign_entitlements(conn: Connection, uid: int) -> int:
+    """그 회원의 구독을 source_sub로 가리키는 다른 회원의 이용권 수(구독을 지우면 ON DELETE SET NULL로 바뀐다)."""
+    return int(conn.execute(
+        text(
+            """
+            SELECT count(*) FROM entitlements e
+            JOIN subscriptions s ON s.id = e.source_sub
+            WHERE s.user_id = :uid AND e.user_id <> :uid
+            """
+        ),
+        {"uid": uid},
+    ).scalar() or 0)
+
+
+def _open_too_recent(rows: list[dict[str, Any]], now: datetime) -> bool:
+    """열린 attempted·unknown 행 가운데 마지막 손댄 시각(시도·갱신·조회)이 10분 안인 것이 있는가."""
+    cutoff = aware(now) - OPEN_RECENT
+    return any(
+        row["status"] in OPEN_STATUSES and row["last_touched"] is not None and aware(row["last_touched"]) > cutoff
+        for row in rows
+    )
 
 
 def _blocks(conn: Connection, uid: int, seen: dict[str, Any], options: dict[str, Any], *,
@@ -525,6 +563,8 @@ def _blocks(conn: Connection, uid: int, seen: dict[str, Any], options: dict[str,
         found.append("billing_not_paused")
     if any(s["source"] != "web_toss" for s in seen["subs"]):
         found.append("foreign_subscription")
+    if seen["foreign_ent"]:
+        found.append("foreign_entitlement")
     if seen["shared"]:
         found.append("key_shared")
     if options["reapply"]:
@@ -537,6 +577,8 @@ def _blocks(conn: Connection, uid: int, seen: dict[str, Any], options: dict[str,
             found.append("subscription_live")
     if seen["summary"]["open"] and not options["leave_open"]:
         found.append("payment_open")
+    elif options["leave_open"] and _open_too_recent(seen["ledger"], options["now"]):
+        found.append("open_too_recent")
     if info["in_progress"]:
         found.append("in_progress")
     if info["today"]:
@@ -684,6 +726,9 @@ def _remove(conn: Connection, uid: int, seen: dict[str, Any], options: dict[str,
                 raise fd.DeleteAbort("count_mismatch")
     fd._delete_eq(conn, "entitlements", uid)
     _step("entitlements_deleted")
+    if _foreign_entitlements(conn, uid):
+        # 다른 회원의 이용권이 이 회원의 구독을 가리킨다. 지우면 남의 행이 조용히 바뀐다.
+        raise fd.DeleteAbort("count_mismatch")
     if options["reapply"] and seen["subs"]:
         # 복원 재적용: 토스 호출 없이 키를 비우고 해지 예약을 켠 뒤 지운다(지문은 위에서 확인했다).
         cleared = conn.execute(
@@ -721,3 +766,46 @@ def _remove(conn: Connection, uid: int, seen: dict[str, Any], options: dict[str,
         },
         "left": left,
     }
+
+
+# ---------------------------------------------------------------- release-stuck
+
+def _release_phrase(prefix: str, base: dict[str, Any], ids: list[str]) -> str:
+    fp = _sha12(["release-fp-v1"] + sorted(ids))
+    return f"{prefix}예약풀기 {base['receipt']} {base['user_id']} {base['label']} {base['database']} 요청{fp}"
+
+
+def _release_stuck(engine: Engine, base: dict[str, Any], prefix: str, apply: bool, confirm: str | None,
+                   release: dict[str, Any], now: datetime, state: dict) -> dict[str, Any]:
+    """멈춘 AI 예약 풀기. 결제 쪽(구독·원장·토스)은 읽지도 쓰지도 않는다. 일시정지 조건 없음.
+
+    대상은 free_delete.stuck_requests 그대로(서비스 시작 전에 만들어졌고 30분이 지난 reserved),
+    푸는 것은 app.ai.allowances.release_abandoned 그대로다. 출력은 건수만.
+    """
+    uid = int(base["user_id"])
+    started = release["started_at"]
+    with engine.connect() as conn:
+        conn.execute(text("SET TRANSACTION READ ONLY"))
+        ids = fd.stuck_requests(conn, uid, started, now=now)
+    body = {**base, "count": len(ids), "confirm": _release_phrase(prefix, base, ids)}
+    if not ids:
+        return {**body, "reason": "nothing_to_release", "confirm": None}
+    if not apply:
+        return body
+    with engine.connect() as conn:
+        conn.execute(text("SET TRANSACTION READ ONLY"))
+        again = fd.stuck_requests(conn, uid, started, now=now)
+    _check_phrase(confirm, _release_phrase(prefix, base, again), " 요청")
+    from app.ai.allowances import release_abandoned  # AI 쪽 함수. 부를 때 가져온다
+
+    released = 0
+    for request_id in again:
+        try:
+            release_abandoned(engine, request_id, release["operator"], release["reason"])
+        except ValueError:
+            # 그사이 끝났거나 30분이 안 된 것으로 바뀌었다. 앞의 것은 이미 풀렸다.
+            state["committed"] = released > 0
+            raise Refused("state_changed", released=released) from None
+        released += 1
+        state["committed"] = True
+    return {**body, "reason": "released", "committed": True, "released": released, "confirm": None}

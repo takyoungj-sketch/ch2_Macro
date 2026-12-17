@@ -270,7 +270,7 @@ def _order(sid, n=1):
 
 
 def _paid(engine, uid, sid, *, n=1, start=None, end=None, status="approved", cancel_total=0, review=False,
-          amount=10000):
+          amount=10000, fresh=False):
     """원장 한 줄(실제 기록 함수로). status가 attempted·unknown이면 승인 전 상태로 둔다."""
     order = _order(sid, n)
     start = start or NOW - timedelta(days=12)
@@ -286,6 +286,13 @@ def _paid(engine, uid, sid, *, n=1, start=None, end=None, status="approved", can
         conn.execute(text(
             "UPDATE payment_ledger SET status=:s, cancel_total_krw=:c, review_needed=:r WHERE order_id=:o"
         ), {"s": status, "c": cancel_total, "r": review, "o": order})
+        if status in ("attempted", "unknown") and not fresh:
+            # 승인 호출이 끝난 지 오래된 열린 행(FIX1의 open_too_recent에 걸리지 않게)
+            conn.execute(text(
+                "UPDATE payment_ledger SET updated_at = attempted_at, "
+                "last_checked_at = CASE WHEN last_checked_at IS NULL THEN NULL ELSE attempted_at END "
+                "WHERE order_id=:o"
+            ), {"o": order})
     return order
 
 
@@ -513,13 +520,16 @@ def _refund(capfd, *argv):
     (date(2027, 1, 31), date(2027, 2, 28), date(2027, 2, 27), 10000, 0, (28, 1, 358)),
     (date(2028, 2, 1), date(2028, 3, 1), date(2028, 2, 15), 10000, 0, (29, 15, 5173)),
     (date(2028, 1, 31), date(2028, 2, 29), date(2028, 2, 29), 10000, 0, (29, 0, 0)),
-    (date(2026, 11, 20), date(2026, 12, 20), date(2026, 11, 10), 10000, 2000, (30, 30, 8000)),
+    (date(2026, 11, 20), date(2026, 12, 20), date(2026, 11, 10), 10000, 2000, None),
 ])
 def test_refund_hint_values(start, end, refund_from, paid, canceled, expected):
     row = {"order_id": "ch2-1-1767323045123451-20261201", "amount_krw": paid, "cancel_total_krw": canceled,
            "period_start": datetime.combine(start, datetime.min.time(), KST),
            "period_end": datetime.combine(end, datetime.min.time(), KST)}
     hint = pd.refund_hint(row, refund_from)
+    if expected is None:
+        assert hint is None
+        return
     assert (hint["days_total"], hint["days_left"], hint["hint_krw"]) == expected
     assert hint["order"] == "ch2-1-...-20261201"
 
@@ -1242,3 +1252,233 @@ def test_reapply_without_expect_needs_no_keys(cli, engine, toss, machine, monkey
     _sub(engine, 92, status="active", end=NOW + timedelta(days=4), due=NOW + timedelta(days=4))
     code, done = _delete(cli, 92, machine, "--reapply")
     assert (code, done["reason"]) == (0, "deleted") and toss.deleted == []
+
+
+# ---------------------------------------------------------------- FIX1: release-stuck
+
+def _stuck(engine, uid, rid, created):
+    _job(engine, rid, uid, status="reserved", created=created)
+
+
+def _release_args(uid, machine, started=None):
+    started = started or (NOW - timedelta(hours=1)).isoformat()
+    return [*_args(uid, machine), "--service-started-at", started]
+
+
+@pytest.mark.parametrize("billing", ["open", "paused"])
+def test_release_stuck_works_with_billing_open_or_paused(cli, engine, toss, machine, monkeypatch, capfd, billing):
+    _billing(monkeypatch, billing)
+    _user(engine, 100, customer=True)
+    end = NOW + timedelta(days=9)
+    sid = _sub(engine, 100, key=f"{KEY}-100", end=end, due=end)
+    _paid(engine, 100, sid)
+    _ent(engine, 100, sid)
+    _stuck(engine, 100, "req-stuck-100", NOW - timedelta(days=2))
+    assert "in_progress" in _delete_preview(cli, 100, machine)["blocks"]
+    billing_rows = {t: _rows(engine, t) for t in ("subscriptions", "payment_ledger", "entitlements", "users")}
+    code, preview = cli("release-stuck", *_release_args(100, machine))
+    assert (code, preview["reason"], preview["count"], preview["committed"]) == (0, "ready", 1, False)
+    assert re.fullmatch(r"TEST 예약풀기 R1 100 TESTLBL ch2_platform_u5p6a_[0-9a-f]+ 요청[0-9a-f]{12}", preview["confirm"])
+    code, done = cli("release-stuck", *_release_args(100, machine), "--apply", "--confirm", preview["confirm"])
+    assert (code, done["reason"], done["released"], done["committed"]) == (0, "released", 1, True)
+    for body in (preview, done):
+        assert "req-stuck" not in json.dumps(body)
+    job = _rows(engine, "ai_allowance_requests", "WHERE id = 'req-stuck-100'")[0]
+    assert (job["status"], job["error"]) == ("failed", "operator_recovered")
+    assert _rows(engine, "ai_allowance_adjustments")[0]["request_id"] == "req-stuck-100"
+    assert _rows(engine, "ai_allowances", "WHERE user_id = 100")[0]["reserved"] == 0
+    assert "in_progress" not in _delete_preview(cli, 100, machine)["blocks"]
+    assert {t: _rows(engine, t) for t in billing_rows} == billing_rows
+    assert toss.deleted == [] and toss.charges == [] and toss.lookups == 0
+    again = cli("release-stuck", *_release_args(100, machine))[1]
+    assert (again["ok"], again["reason"], again["count"], again["confirm"]) == (True, "nothing_to_release", 0, None)
+
+
+@pytest.mark.parametrize(("created", "started_ago"), [
+    (timedelta(minutes=40), timedelta(hours=1)),   # 서비스 시작 뒤에 만든 예약
+    (timedelta(minutes=10), timedelta(minutes=1)),  # 30분이 안 된 예약
+])
+def test_release_stuck_skips_live_or_young_reservations(cli, engine, toss, machine, created, started_ago):
+    _user(engine, 101)
+    _stuck(engine, 101, "req-young-101", NOW - created)
+    before = _all(engine)
+    code, body = cli("release-stuck", *_release_args(101, machine, (NOW - started_ago).isoformat()))
+    assert (code, body["reason"], body["count"]) == (0, "nothing_to_release", 0)
+    code, body = cli("release-stuck", *_release_args(101, machine, (NOW - started_ago).isoformat()), "--apply",
+                     "--confirm", "TEST 예약풀기 R1 101 TESTLBL x 요청000000000000")
+    assert body["reason"] == "nothing_to_release" and _all(engine) == before
+
+
+def test_release_stuck_refuses_when_targets_change(cli, engine, toss, machine):
+    _user(engine, 102)
+    _stuck(engine, 102, "req-a-102", NOW - timedelta(days=2))
+    preview = cli("release-stuck", *_release_args(102, machine))[1]
+    _stuck(engine, 102, "req-b-102", NOW - timedelta(days=1))
+    _refused(cli, engine, "state_changed", "release-stuck", *_release_args(102, machine), "--apply", "--confirm",
+             preview["confirm"])
+    _refused(cli, engine, "confirm_mismatch", "release-stuck", *_release_args(102, machine), "--apply", "--confirm",
+             preview["confirm"].replace(" R1 ", " R2 "))
+
+
+@pytest.mark.parametrize("started", ["garbage", "n/a"])
+def test_release_stuck_needs_a_readable_start_time(cli, engine, toss, machine, started):
+    _user(engine, 103)
+    _stuck(engine, 103, "req-103", NOW - timedelta(days=2))
+    _refused(cli, engine, "service_start_unreadable", "release-stuck", *_release_args(103, machine, started))
+
+
+def test_release_stuck_arguments(cli, engine, toss, machine):
+    _user(engine, 104)
+    assert cli("release-stuck", *_release_args(104, machine), "--leave-open-ledger")[1]["reason"] == "bad_arguments"
+    assert cli("delete", *_args(104, machine), "--service-started-at", "x")[1]["reason"] == "bad_arguments"
+    assert cli("stop", *_args(104, machine), "--operator", "op")[1]["reason"] == "bad_arguments"
+    assert cli("release-stuck", *_release_args(104, machine), "--reason", "bad;reason")[1]["reason"] == "bad_arguments"
+
+
+def test_release_stuck_reuses_the_old_functions_only():
+    source = MODULE.read_text(encoding="utf-8")
+    body = source.split("def _release_stuck", 1)[1]
+    assert "fd.stuck_requests(" in body and "release_abandoned(" in body
+    assert "release_stuck(" not in body.replace("_release_stuck(", "")
+    assert "subscriptions" not in body and "payment_ledger" not in body
+    script_source = SCRIPT.read_text(encoding="utf-8")
+    assert "read_service_start" in script_source and "u5_free_delete.py" in script_source
+
+
+# ---------------------------------------------------------------- FIX1: open_too_recent
+
+def _open_member(engine, uid):
+    _user(engine, uid, customer=True)
+    return _sub(engine, uid, status="expired")
+
+
+def _touch(engine, order, **ago):
+    sets = ", ".join(f"{column} = :{column}" for column in ago)
+    with engine.begin() as conn:
+        conn.execute(text(f"UPDATE payment_ledger SET {sets} WHERE order_id = :o"),
+                     {"o": order, **{c: NOW - v for c, v in ago.items()}})
+
+
+@pytest.mark.parametrize(("minutes", "blocked"), [(5, True), (11, False)])
+def test_leave_open_refuses_a_just_attempted_payment(cli, engine, toss, machine, minutes, blocked):
+    sid = _open_member(engine, 110)
+    order = _paid(engine, 110, sid, status="attempted", fresh=True)
+    ago = timedelta(minutes=minutes)
+    _touch(engine, order, attempted_at=ago, updated_at=ago)
+    assert _delete_preview(cli, 110, machine)["blocks"] == ["payment_open"]
+    preview = _delete_preview(cli, 110, machine, "--leave-open-ledger")
+    if blocked:
+        assert preview["blocks"] == ["open_too_recent"]
+        _refused(cli, engine, "open_too_recent", "delete", *_args(110, machine), "--leave-open-ledger", "--post-fp",
+                 preview["post_fp"], "--comment-fp", preview["comment_fp"], "--apply", "--confirm", preview["confirm"])
+    else:
+        assert preview["blocks"] == []
+        code, done = _delete(cli, 110, machine, "--leave-open-ledger", preview=preview)
+        assert (code, done["reason"]) == (0, "deleted")
+
+
+def test_leave_open_refuses_an_old_attempt_next_to_a_just_checked_unknown(cli, engine, toss, machine):
+    sid = _open_member(engine, 111)
+    old = _paid(engine, 111, sid, status="attempted")
+    recent = _paid(engine, 111, sid, n=2, status="unknown", fresh=True)
+    day = timedelta(days=1)
+    _touch(engine, old, attempted_at=day, updated_at=day)
+    _touch(engine, recent, attempted_at=day, updated_at=day, last_checked_at=timedelta(minutes=2))
+    preview = _delete_preview(cli, 111, machine, "--leave-open-ledger")
+    assert preview["blocks"] == ["open_too_recent"]
+    _touch(engine, recent, last_checked_at=timedelta(minutes=11))
+    assert _delete_preview(cli, 111, machine, "--leave-open-ledger")["blocks"] == []
+
+
+def test_open_too_recent_ignores_a_flagged_fresh_approval(cli, engine, toss, machine):
+    sid = _open_member(engine, 112)
+    order = _paid(engine, 112, sid, review=True, start=NOW - timedelta(minutes=1))
+    _touch(engine, order, updated_at=timedelta(minutes=1))
+    assert _delete_preview(cli, 112, machine)["blocks"] == ["payment_open"]
+    preview = _delete_preview(cli, 112, machine, "--leave-open-ledger")
+    assert preview["blocks"] == [] and preview["open_ledger_left"] == 1
+
+
+def test_open_too_recent_rejudged_under_the_lock(cli, engine, toss, machine):
+    sid = _open_member(engine, 113)
+    order = _paid(engine, 113, sid, status="unknown")
+    preview = _delete_preview(cli, 113, machine, "--leave-open-ledger")
+    assert preview["blocks"] == []
+    _touch(engine, order, last_checked_at=timedelta(seconds=10))  # 원장 요약(지문)은 그대로
+    _refused(cli, engine, "open_too_recent", "delete", *_args(113, machine), "--leave-open-ledger", "--post-fp",
+             preview["post_fp"], "--comment-fp", preview["comment_fp"], "--apply", "--confirm", preview["confirm"])
+
+
+# ---------------------------------------------------------------- FIX1: 일할 참고값 경계
+
+@pytest.mark.parametrize(("refund_from", "expected"), [
+    (date(2026, 11, 19), None), (date(2026, 12, 21), None),
+    (date(2026, 11, 20), (30, 30, 10000)), (date(2026, 12, 20), (30, 0, 0)),
+])
+def test_refund_hint_outside_the_period_is_null(refund_from, expected):
+    row = {"order_id": "ch2-1-1767323045123451-20261201", "amount_krw": 10000, "cancel_total_krw": 0,
+           "period_start": datetime.combine(date(2026, 11, 20), datetime.min.time(), KST),
+           "period_end": datetime.combine(date(2026, 12, 20), datetime.min.time(), KST)}
+    hint = pd.refund_hint(row, refund_from)
+    if expected is None:
+        assert hint is None
+    else:
+        assert (hint["days_total"], hint["days_left"], hint["hint_krw"]) == expected
+
+
+def test_refund_hint_null_through_the_cli(cli, engine, toss, machine):
+    _user(engine, 114, customer=True)
+    start = datetime.combine(TODAY - timedelta(days=12), datetime.min.time(), KST)
+    end = start + timedelta(days=30)
+    sid = _sub(engine, 114, cancel=True, end=end, due=end)
+    _paid(engine, 114, sid, start=start, end=end)
+    before = (start - timedelta(days=1)).date().isoformat()
+    body = _delete_preview(cli, 114, machine, "--refund-from", before)
+    assert body["this_period"] and body["refund_hint"] is None
+
+
+# ---------------------------------------------------------------- FIX1: 다른 회원의 이용권
+
+def test_other_members_entitlement_pointing_at_the_subscription_refuses(cli, engine, toss, machine, monkeypatch):
+    sid, _order = _ready_paid(engine, 21)
+    _user(engine, 22)
+    _ent(engine, 22, sid)
+    before = _all(engine)
+    preview = _delete_preview(cli, 21, machine)
+    assert preview["blocks"] == ["foreign_entitlement"]
+    _refused(cli, engine, "foreign_entitlement", "delete", *_args(21, machine), "--post-fp", preview["post_fp"],
+             "--comment-fp", preview["comment_fp"], "--apply", "--confirm", preview["confirm"])
+    # 판정을 지나쳐도(대상 확인 뒤 생긴 경우) 구독을 지우기 직전에 다시 막는다.
+    real = pd._foreign_entitlements
+    reached = {"remove": False}
+    monkeypatch.setattr(pd, "_step", lambda name: reached.update(remove=reached["remove"] or name ==
+                                                                  "entitlements_deleted"))
+    monkeypatch.setattr(pd, "_foreign_entitlements", lambda conn, uid: real(conn, uid) if reached["remove"] else 0)
+    code, body = _delete(cli, 21, machine)
+    assert (code, body["reason"], body["committed"]) == (2, "count_mismatch", False)
+    assert _all(engine) == before
+
+
+
+# ---------------------------------------------------------------- FIX1: 절차 문장 확인(key_not_removed → refund-hold)
+
+def test_key_not_removed_then_refund_hold_blocks_undo_and_renewal(cli, engine, toss, machine, capfd):
+    _user(engine, 115, customer=True)
+    end = NOW + timedelta(days=18)
+    sid = _sub(engine, 115, key=f"{KEY}-115", end=end, due=end)
+    order = _paid(engine, 115, sid)
+    toss.errors[f"{KEY}-115"] = TossApiError(500, '{"code":"INTERNAL_ERROR"}')
+    _, stopped = _stop(cli, 115, machine)
+    assert stopped["reason"] == "key_not_removed"
+    held = _refund(capfd, "refund-hold", order)
+    assert held["ok"] and held["committed"], held
+    with Session(engine) as db:
+        with pytest.raises(ValueError, match="review_pending"):
+            ws.set_cancel_at_period_end(db, 115, False)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE subscriptions SET next_billing_at = :d WHERE id = :s"),
+                     {"d": NOW - timedelta(hours=1), "s": sid})
+    with Session(engine) as db:
+        assert ws.renew_due_subscriptions(db, now=NOW) == 0
+    assert toss.charges == []
+    assert _sub_row(engine, sid)["cancel_at_period_end"] is True
