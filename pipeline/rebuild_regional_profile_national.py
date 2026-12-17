@@ -33,6 +33,8 @@ PIPE = REPO / "pipeline"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
+sys.path.insert(0, str(PIPE))
+
 DEFAULT_PROFILE_VERSION = "v2.1-national"
 DEFAULT_MARKET_WINDOWS = "3,5"
 DEFAULT_PROFILE_WINDOWS = "3"  # D-029: 지역프로필 제품 창 = 3년만
@@ -45,6 +47,12 @@ def _run(cmd: list[str], *, dry_run: bool) -> None:
     subprocess.run(cmd, cwd=PIPE, check=True)
 
 
+def resolve_months(as_of: str | None, market_as_of: str | None):
+    from build_regional_profile import resolve_months as _resolve
+
+    return _resolve(as_of, market_as_of)
+
+
 def _parse_windows(raw: str) -> list[int]:
     return [int(x.strip()) for x in raw.split(",") if x.strip()]
 
@@ -52,6 +60,12 @@ def _parse_windows(raw: str) -> list[int]:
 def main() -> None:
     p = argparse.ArgumentParser(description="전국 regional profile + twin rebuild")
     p.add_argument("--as-of", type=str, default=None)
+    p.add_argument(
+        "--market-as-of",
+        type=str,
+        default=None,
+        help="시장 통계 기준월(3년 창). 미지정이면 --as-of. 프로필·닮은 지역 저장 이름은 --as-of",
+    )
     p.add_argument(
         "--windows",
         type=str,
@@ -79,27 +93,33 @@ def main() -> None:
 
     py = sys.executable
     as_of_args = ["--as-of", args.as_of] if args.as_of else []
+    market_args = ["--as-of", args.market_as_of] if args.market_as_of else as_of_args
+    profile_args = list(as_of_args)
+    if args.market_as_of:
+        # 시장 통계를 돌리기 전에 앞뒤를 확인한다.
+        resolve_months(args.as_of, args.market_as_of)
+        profile_args += ["--market-as-of", args.market_as_of]
     market_windows = args.windows
     profile_windows = _parse_windows(args.profile_windows)
 
     if not args.skip_land:
-        cmd = [py, "build_land_market_stats.py", "--windows", market_windows, *as_of_args]
+        cmd = [py, "build_land_market_stats.py", "--windows", market_windows, *market_args]
         if args.include_extended_land:
             cmd.append("--include-extended")
         _run(cmd, dry_run=args.dry_run)
 
     if not args.skip_collective:
-        cmd = [py, "build_collective_market_stats.py", "--windows", market_windows, *as_of_args]
+        cmd = [py, "build_collective_market_stats.py", "--windows", market_windows, *market_args]
         if args.collective_rolling_only:
             cmd.append("--rolling-only")
         _run(cmd, dry_run=args.dry_run)
 
     if not args.skip_built:
-        cmd = [py, "build_built_market_stats.py", "--windows", market_windows, *as_of_args]
+        cmd = [py, "build_built_market_stats.py", "--windows", market_windows, *market_args]
         _run(cmd, dry_run=args.dry_run)
 
     if not args.skip_collective_commercial:
-        cmd = [py, "build_collective_commercial_market_stats.py", "--windows", market_windows, *as_of_args]
+        cmd = [py, "build_collective_commercial_market_stats.py", "--windows", market_windows, *market_args]
         _run(cmd, dry_run=args.dry_run)
 
     if not args.skip_profile:
@@ -111,7 +131,7 @@ def main() -> None:
                 args.profile_version,
                 "--window-years",
                 str(wy),
-                *as_of_args,
+                *profile_args,
             ]
             _run(cmd, dry_run=args.dry_run)
 

@@ -30,6 +30,14 @@ from land_domain_extraction import (  # noqa: E402
     jimok_group_features,
     load_domain_config,
 )
+from profile_readiness import (  # noqa: E402
+    DEFAULT_POPULATION_MONTH,
+    collect_problems,
+    fetch_active_sidos,
+    fetch_stored_profile_sidos,
+    partial_month_problem,
+    report_problems,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -365,13 +373,14 @@ def _population_for_region(
     region_level: str,
     region_code: str,
     stats_year: int,
+    stats_month: int = DEFAULT_POPULATION_MONTH,
 ) -> dict:
     code = str(region_code).strip()
     if region_level == "beopjungri":
         sql = """
             SELECT total_population AS pop
             FROM population_stats
-            WHERE stats_year = :yr AND admin_code = :code
+            WHERE stats_year = :yr AND stats_month = :pm AND admin_code = :code
             LIMIT 1
         """
         params = {"yr": stats_year, "code": code}
@@ -380,7 +389,7 @@ def _population_for_region(
         sql = """
             SELECT SUM(total_population) AS pop
             FROM population_stats
-            WHERE stats_year = :yr AND admin_code LIKE :pfx
+            WHERE stats_year = :yr AND stats_month = :pm AND admin_code LIKE :pfx
         """
         params = {"yr": stats_year, "pfx": f"{prefix}%"}
     elif region_level == "sigungu":
@@ -389,7 +398,7 @@ def _population_for_region(
             SELECT SUM(ps.total_population) AS pop
             FROM population_stats ps
             JOIN region_codes rc ON rc.beopjungri_code = ps.admin_code
-            WHERE ps.stats_year = :yr AND rc.sigungu_code = :sg
+            WHERE ps.stats_year = :yr AND ps.stats_month = :pm AND rc.sigungu_code = :sg
         """
         params = {"yr": stats_year, "sg": prefix}
     elif region_level == "city":
@@ -398,7 +407,7 @@ def _population_for_region(
             SELECT SUM(ps.total_population) AS pop
             FROM population_stats ps
             JOIN region_codes rc ON rc.beopjungri_code = ps.admin_code
-            WHERE ps.stats_year = :yr
+            WHERE ps.stats_year = :yr AND ps.stats_month = :pm
               AND LPAD(
                     (FLOOR(CAST(NULLIF(TRIM(rc.sigungu_code), '') AS INTEGER) / 10) * 10)::TEXT,
                     5, '0'
@@ -410,12 +419,13 @@ def _population_for_region(
             SELECT SUM(ps.total_population) AS pop
             FROM population_stats ps
             JOIN region_codes rc ON rc.beopjungri_code = ps.admin_code
-            WHERE ps.stats_year = :yr AND rc.sido_code = :sido
+            WHERE ps.stats_year = :yr AND ps.stats_month = :pm AND rc.sido_code = :sido
         """
         params = {"yr": stats_year, "sido": code}
     else:
         return {}
 
+    params["pm"] = stats_month
     row = conn.execute(text(sql), params).mappings().first()
     if not row or row["pop"] is None:
         return {}
@@ -816,41 +826,112 @@ def upsert_profiles(
     return n
 
 
-def main() -> None:
-    p = argparse.ArgumentParser(description="regional_profile 빌드 (충북 파일럿)")
+def add_readiness_arguments(p: argparse.ArgumentParser) -> None:
+    """빌더와 profile_readiness.py 가 같이 쓰는 옵션."""
     p.add_argument("--as-of", type=str, default=None)
+    p.add_argument(
+        "--market-as-of",
+        type=str,
+        default=None,
+        help="3년 창(market_stats·토지 구성)을 읽는 기준월. 미지정이면 --as-of",
+    )
     p.add_argument("--window-years", type=int, default=3, help="Profile 제품 창 (D-029: 기본 3)")
-    p.add_argument("--profile-version", type=str, default=DEFAULT_PROFILE_VERSION)
     p.add_argument(
         "--sido-code",
         type=str,
         default=None,
         help="시도 코드 필터 (미지정=전국). 파일럿: 43",
     )
-    p.add_argument("--no-escalate-land", action="store_true")
+    p.add_argument(
+        "--population-month",
+        type=int,
+        default=DEFAULT_POPULATION_MONTH,
+        choices=range(1, 13),
+        metavar="1-12",
+        help="인구를 읽는 달 (기본 12)",
+    )
     p.add_argument("--skip-population", action="store_true")
     p.add_argument("--skip-composition", action="store_true")
     p.add_argument("--skip-jimok-group", action="store_true", help="지목군·용도×지목군 Top1~3 (D-029) 생략")
     p.add_argument("--skip-yearly-mix", action="store_true", help="3개년 8대유형 yearly_mix (D-027) 생략")
     p.add_argument("--yearly-mix-years", type=int, default=3, help="yearly_mix 최근 완결 연도 수")
+
+
+def resolve_months(as_of_raw: str | None, market_as_of_raw: str | None) -> tuple[date, date]:
+    """(as_of, market_as_of). market_as_of 가 as_of 보다 뒤면 멈춘다."""
+    as_of = parse_as_of_month(as_of_raw) if as_of_raw else default_as_of_month()
+    market_as_of = parse_as_of_month(market_as_of_raw) if market_as_of_raw else as_of
+    if market_as_of > as_of:
+        raise SystemExit(f"--market-as-of({market_as_of}) 가 --as-of({as_of}) 보다 뒤입니다.")
+    return as_of, market_as_of
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="regional_profile 빌드 (충북 파일럿)")
+    add_readiness_arguments(p)
+    p.add_argument("--profile-version", type=str, default=DEFAULT_PROFILE_VERSION)
+    p.add_argument("--no-escalate-land", action="store_true")
     p.add_argument("--skip-rank", action="store_true", help="전국 순위 마트 생략 (D-053)")
+    p.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help="준비 검사에 걸려도 이유를 출력하고 계속 (시험·비교용). 운영 생성에는 쓰지 않는다",
+    )
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
 
-    as_of = parse_as_of_month(args.as_of) if args.as_of else default_as_of_month()
+    as_of, market_as_of = resolve_months(args.as_of, args.market_as_of)
     batch_id = str(uuid.uuid4())
     sido = str(args.sido_code).strip() if args.sido_code else None
     coll_eng = get_collective_engine()
+    land_eng = get_land_engine_for_region_copy()
+    years = recent_complete_years(as_of, args.yearly_mix_years)
+    log.info(
+        "as_of=%s market_as_of=%s years=%s population=%s-%02d",
+        as_of, market_as_of, years, as_of.year - 1, args.population_month,
+    )
+
+    # 계산·저장 전에 모두 본다.
+    with coll_eng.connect() as cconn, land_eng.connect() as lconn, get_built_engine().connect() as bconn:
+        if sido and not args.dry_run:
+            problem = partial_month_problem(
+                as_of=as_of,
+                stored_sidos=fetch_stored_profile_sidos(
+                    cconn,
+                    profile_version=args.profile_version,
+                    as_of=as_of,
+                    window_years=args.window_years,
+                ),
+                active_sidos=fetch_active_sidos(lconn, None),
+            )
+            if problem:
+                raise SystemExit(problem)
+        problems = collect_problems(
+            coll_conn=cconn,
+            land_conn=lconn,
+            built_conn=bconn,
+            as_of=as_of,
+            market_as_of=market_as_of,
+            window_years=args.window_years,
+            years=years,
+            sido_code=sido,
+            population_month=args.population_month,
+            skip_population=args.skip_population,
+            skip_composition=args.skip_composition,
+            skip_jimok_group=args.skip_jimok_group,
+            skip_yearly_mix=args.skip_yearly_mix,
+        )
+    report_problems(problems, allow_missing=args.allow_missing)
 
     with coll_eng.connect() as conn:
         if not conn.execute(text("SELECT to_regclass('public.market_stats') IS NOT NULL")).scalar():
             raise SystemExit("market_stats 없음 — build_land_market_stats / build_collective_market_stats 먼저")
         market_rows = _fetch_market_rows(
-            conn, as_of=as_of, window_years=args.window_years, sido_code=sido
+            conn, as_of=market_as_of, window_years=args.window_years, sido_code=sido
         )
 
     if not market_rows:
-        raise SystemExit(f"market_stats 행 없음 (as_of={as_of}, sido={sido})")
+        raise SystemExit(f"market_stats 행 없음 (as_of={market_as_of}, sido={sido})")
 
     profiles = build_features_from_market(
         market_rows, escalate_land=not args.no_escalate_land
@@ -860,101 +941,89 @@ def main() -> None:
     _, comp_rules = load_domain_config()
 
     if not args.skip_composition:
-        try:
-            with get_land_engine_for_region_copy().connect() as lconn:
-                comp_map = _fetch_composition_by_region(
-                    lconn,
-                    as_of=as_of,
-                    window_years=args.window_years,
-                    sido_code=sido,
-                    comp_rules=comp_rules,
-                )
-            for key, comp in comp_map.items():
-                profiles.setdefault(key, {}).update(comp)
-        except Exception as exc:
-            log.warning("composition merge skipped: %s", exc)
+        with get_land_engine_for_region_copy().connect() as lconn:
+            comp_map = _fetch_composition_by_region(
+                lconn,
+                as_of=market_as_of,
+                window_years=args.window_years,
+                sido_code=sido,
+                comp_rules=comp_rules,
+            )
+        for key, comp in comp_map.items():
+            profiles.setdefault(key, {}).update(comp)
 
     if not args.skip_jimok_group:
-        try:
-            with get_land_engine_for_region_copy().connect() as lconn:
-                jimok_map = _fetch_jimok_group_by_region(
-                    lconn, as_of=as_of, window_years=args.window_years, sido_code=sido
-                )
-            for key, feats in jimok_map.items():
-                profiles.setdefault(key, {}).update(feats)
-            beop_n = sum(1 for (lv, _) in jimok_map if lv == "beopjungri")
-            log.info(
-                "jimok_group/land_top merged for %s regions (beopjungri=%s)",
-                len(jimok_map),
-                beop_n,
+        with get_land_engine_for_region_copy().connect() as lconn:
+            jimok_map = _fetch_jimok_group_by_region(
+                lconn, as_of=market_as_of, window_years=args.window_years, sido_code=sido
             )
-        except Exception as exc:
-            log.warning("jimok_group merge skipped: %s", exc)
+        for key, feats in jimok_map.items():
+            profiles.setdefault(key, {}).update(feats)
+        beop_n = sum(1 for (lv, _) in jimok_map if lv == "beopjungri")
+        log.info(
+            "jimok_group/land_top merged for %s regions (beopjungri=%s)",
+            len(jimok_map),
+            beop_n,
+        )
 
     if not args.skip_yearly_mix:
-        try:
-            years = recent_complete_years(as_of, args.yearly_mix_years)
-            with get_land_engine_for_region_copy().connect() as lconn:
-                land_map = _fetch_land_yearly(lconn, years=years, sido_code=sido)
-            # D-029: land annual에만 있는 리도 프로필 시드
-            for level, code, _cy in land_map:
-                if level == "beopjungri":
-                    profiles.setdefault((level, code), {})
-            with get_built_engine().connect() as bconn:
-                built_map = _fetch_region_annual_yearly(
-                    bconn, table="built_annual_stats", domain_col="asset_type",
+        with get_land_engine_for_region_copy().connect() as lconn:
+            land_map = _fetch_land_yearly(lconn, years=years, sido_code=sido)
+        # D-029: land annual에만 있는 리도 프로필 시드
+        for level, code, _cy in land_map:
+            if level == "beopjungri":
+                profiles.setdefault((level, code), {})
+        with get_built_engine().connect() as bconn:
+            built_map = _fetch_region_annual_yearly(
+                bconn, table="built_annual_stats", domain_col="asset_type",
+                years=years, sido_code=sido,
+            )
+            with coll_eng.connect() as cconn:
+                cc_map = _fetch_region_annual_yearly(
+                    cconn, table="collective_commercial_region_annual_stats", domain_col="asset_type",
                     years=years, sido_code=sido,
                 )
-                with coll_eng.connect() as cconn:
-                    cc_map = _fetch_region_annual_yearly(
-                        cconn, table="collective_commercial_region_annual_stats", domain_col="asset_type",
-                        years=years, sido_code=sido,
-                    )
-                    market_map = _fetch_region_annual_yearly(
-                        cconn, table="market_annual_stats", domain_col="market_domain",
-                        years=years, sido_code=sido,
-                    )
-                    beop_ledger_map = _fetch_beop_yearly_from_ledgers(
-                        cconn, bconn, years=years, sido_code=sido
-                    )
-            _rollup_yearly_maps_to_city(land_map, built_map, cc_map, market_map)
-            mix_map = build_yearly_mix(
-                list(profiles.keys()),
-                years,
-                land_map=land_map,
-                built_map=built_map,
-                cc_map=cc_map,
-                market_map=market_map,
-                beop_ledger_map=beop_ledger_map,
-                include_empty_levels=frozenset({"beopjungri", "eupmyeondong", "city"}),
-            )
-            for key, mix in mix_map.items():
-                feats = profiles.setdefault(key, {})
-                feats["yearly_mix"] = mix
-                _attach_mask_and_represent(feats, mix)
-            log.info(
-                "yearly_mix merged for %s regions (years=%s, beop_ledger_cells=%s)",
-                len(mix_map),
-                years,
-                len(beop_ledger_map),
-            )
-        except Exception as exc:
-            log.warning("yearly_mix merge skipped: %s", exc)
+                market_map = _fetch_region_annual_yearly(
+                    cconn, table="market_annual_stats", domain_col="market_domain",
+                    years=years, sido_code=sido,
+                )
+                beop_ledger_map = _fetch_beop_yearly_from_ledgers(
+                    cconn, bconn, years=years, sido_code=sido
+                )
+        _rollup_yearly_maps_to_city(land_map, built_map, cc_map, market_map)
+        mix_map = build_yearly_mix(
+            list(profiles.keys()),
+            years,
+            land_map=land_map,
+            built_map=built_map,
+            cc_map=cc_map,
+            market_map=market_map,
+            beop_ledger_map=beop_ledger_map,
+            include_empty_levels=frozenset({"beopjungri", "eupmyeondong", "city"}),
+        )
+        for key, mix in mix_map.items():
+            feats = profiles.setdefault(key, {})
+            feats["yearly_mix"] = mix
+            _attach_mask_and_represent(feats, mix)
+        log.info(
+            "yearly_mix merged for %s regions (years=%s, beop_ledger_cells=%s)",
+            len(mix_map),
+            years,
+            len(beop_ledger_map),
+        )
 
     if not args.skip_population:
         pop_year = as_of.year - 1
-        try:
-            with get_land_engine_for_region_copy().connect() as lconn:
-                if lconn.execute(text("SELECT to_regclass('public.population_stats') IS NOT NULL")).scalar():
-                    for key in list(profiles.keys()):
-                        level, code = key
-                        pop = _population_for_region(
-                            lconn, region_level=level, region_code=code, stats_year=pop_year
-                        )
-                        if pop:
-                            profiles[key].update(pop)
-        except Exception as exc:
-            log.warning("population merge skipped: %s", exc)
+        with get_land_engine_for_region_copy().connect() as lconn:
+            if lconn.execute(text("SELECT to_regclass('public.population_stats') IS NOT NULL")).scalar():
+                for key in list(profiles.keys()):
+                    level, code = key
+                    pop = _population_for_region(
+                        lconn, region_level=level, region_code=code, stats_year=pop_year,
+                        stats_month=args.population_month,
+                    )
+                    if pop:
+                        profiles[key].update(pop)
 
     if args.dry_run:
         log.info("dry-run: would upsert %s profiles", len(profiles))
@@ -990,7 +1059,11 @@ def main() -> None:
                 as_of=as_of,
             )
         except Exception as exc:  # noqa: BLE001
-            log.warning("regional_profile_rank skipped: %s", exc)
+            log.exception("regional_profile_rank 실패")
+            raise SystemExit(
+                f"순위 갱신 실패: {exc}\n프로필 {n}행은 이미 저장된 뒤입니다. "
+                "build_regional_profile_rank.py 를 따로 다시 돌리세요."
+            ) from exc
 
 
 if __name__ == "__main__":
