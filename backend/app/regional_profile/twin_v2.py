@@ -297,17 +297,49 @@ def _v1_scores(
     region_level: str,
     anchor: str,
     twins: list[str],
+    profile_version: str,
+    window_years: int,
 ) -> dict[str, float]:
+    """V1 점수는 제품 닮은 지역 카드가 고르는 배치에서만 읽는다. 배치가 없으면 빈 값."""
     if not twins:
         return {}
     source = land_db if region_level == "beopjungri" and land_db is not None else db
     try:
+        # router 가 이 모듈을 함수 안에서 import 하므로 여기서도 함수 안에서 import.
+        from app.regional_profile.router import (
+            _resolve_beop_twin_batch,
+            _resolve_twin_batch,
+        )
+
+        if region_level == "beopjungri":
+            batch_row, _ = _resolve_beop_twin_batch(
+                source,
+                profile_version=profile_version,
+                window_years=window_years,
+                twin_profile="general",
+            )
+        else:
+            batch_row, _ = _resolve_twin_batch(
+                source,
+                table=(
+                    "twin_eupmyeondong_neighbor_mvp"
+                    if region_level == "eupmyeondong"
+                    else "twin_region_neighbor_mvp"
+                ),
+                profile_version=profile_version,
+                window_years=window_years,
+                scope="region" if region_level == "eupmyeondong" else "national",
+                twin_profile="general",
+            )
+        if not batch_row:
+            return {}
         if region_level == "eupmyeondong":
             stmt = text(
                 """
                 SELECT twin_eupmyeondong_code AS code, similarity_score
                 FROM twin_eupmyeondong_neighbor_mvp
-                WHERE anchor_eupmyeondong_code = :anchor
+                WHERE batch_key = :bk
+                  AND anchor_eupmyeondong_code = :anchor
                   AND twin_eupmyeondong_code IN :twins
                 """
             ).bindparams(bindparam("twins", expanding=True))
@@ -316,7 +348,8 @@ def _v1_scores(
                 """
                 SELECT twin_sigungu_code AS code, similarity_score
                 FROM twin_region_neighbor_mvp
-                WHERE anchor_sigungu_code = :anchor
+                WHERE batch_key = :bk
+                  AND anchor_sigungu_code = :anchor
                   AND twin_sigungu_code IN :twins
                 """
             ).bindparams(bindparam("twins", expanding=True))
@@ -325,11 +358,14 @@ def _v1_scores(
                 """
                 SELECT twin_region_code AS code, similarity_score
                 FROM twin_neighbor_v8
-                WHERE anchor_region_code = :anchor
+                WHERE batch_key = :bk
+                  AND anchor_region_code = :anchor
                   AND twin_region_code IN :twins
                 """
             ).bindparams(bindparam("twins", expanding=True))
-        rows = source.execute(stmt, {"anchor": anchor, "twins": twins}).mappings().all()
+        rows = source.execute(
+            stmt, {"bk": batch_row["batch_key"], "anchor": anchor, "twins": twins}
+        ).mappings().all()
     except Exception:
         return {}
     out: dict[str, float] = {}
@@ -493,6 +529,8 @@ def rank_twins_v2(
             region_level=lv,
             anchor=anchor_code,
             twins=[c for c, _ in top],
+            profile_version=profile_version,
+            window_years=window_years,
         )
 
     def _name_row(code: str) -> dict[str, str]:
