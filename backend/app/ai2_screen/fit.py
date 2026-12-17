@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from app.built.regression import engine
-from app.built.regression.residuals import _pct_errors
+from app.built.regression.residuals import _leverage, _pct_errors
 from app.built.schemas import RegressionRunRequest
 from app.regression_sample_judge import judge_exog
 
@@ -13,7 +13,7 @@ PREDICTION_TIME_ADJUSTED = "미제공(시점 보정 회귀)"
 
 
 def _fit_errors(y, X, frame, *, response_scale: str, pool_refit: bool):
-    """화면(engine._fit_ols)과 같은 적합의 거래별 예측·오차율. 화면에 회귀 결과가 없는 조건이면 None."""
+    """화면(engine._fit_ols)과 같은 적합의 거래별 예측·오차율·레버리지. 화면에 회귀 결과가 없는 조건이면 None."""
     import statsmodels.api as sm
 
     if len(y) < 10 or X.empty:
@@ -23,14 +23,20 @@ def _fit_errors(y, X, frame, *, response_scale: str, pool_refit: bool):
         return None
     price = pd.to_numeric(frame["price"], errors="coerce").loc[y.index].to_numpy()
     predicted = engine._insample_pred_price(model, response_scale=response_scale)
-    return pd.DataFrame({"predicted": predicted, "error_pct": _pct_errors(price, predicted)}, index=y.index)
+    errors = pd.DataFrame({"predicted": predicted, "error_pct": _pct_errors(price, predicted)}, index=y.index)
+    # 레버리지는 화면 잔차 진단(residuals._leverage)과 같은 식. 못 구하면 칸이 없다.
+    leverage = _leverage(model)
+    if leverage is not None:
+        errors["leverage"] = leverage
+    return errors
 
 
 def regression_rows(conn, request: dict, notes: dict | None = None) -> list[dict]:
     """화면 회귀의 지역 표본 행. 적합에 든 행에는 예측·오차율을 붙인다.
 
     `notes`(서버 내부용)에는 행에 담기지 않는 사실을 적는다: `prediction`(못 붙인 이유), `iqr`(제외 전·제외 건수),
-    `mape`(거래별 오차의 평균 절대값), `fitted`(추출 전 적합 표본. `error_raw`는 반올림 전 오차율).
+    `mape`(거래별 오차의 평균 절대값), `fitted`(추출 전 적합 표본. `error_raw`는 반올림 전 오차율,
+    `leverage`는 레버리지이며 거래 행에는 넣지 않는다).
     """
     notes = {} if notes is None else notes
     notes["prediction"] = PREDICTION_MISSING
@@ -107,8 +113,10 @@ def regression_rows(conn, request: dict, notes: dict | None = None) -> list[dict
         notes["prediction"] = None
         notes["mape"] = float(size.mean()) if np.isfinite(size).any() else None
         # 반올림은 화면(residuals.py)과 같은 파이썬 round를 쓴다.
-        result = result.join(errors.map(lambda value: round(value, 1)))
+        result = result.join(errors[["predicted", "error_pct"]].map(lambda value: round(value, 1)))
     result = result.sort_values("diag_contract_date", ascending=False, kind="stable")
     if errors is not None:
-        notes["fitted"] = result.loc[result.index.isin(y.index)].join(errors["error_pct"].rename("error_raw"))
+        notes["fitted"] = result.loc[result.index.isin(y.index)].join(
+            errors["error_pct"].rename("error_raw").to_frame().join(errors.drop(columns=["predicted", "error_pct"]))
+        )
     return result.to_dict(orient="records")

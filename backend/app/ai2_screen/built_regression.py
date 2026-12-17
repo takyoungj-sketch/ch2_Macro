@@ -7,6 +7,7 @@ answer_evidence, verification_rows, screen_checks, evidence_summary.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import Any
 
 import pandas as pd
@@ -74,8 +75,8 @@ def load(db: Session, envelope: Ai2ContextEnvelope, *, gate: str = "") -> Screen
         id_to_row_no=id_to_row_no,
         rows=rows,
     )
-    tables, outside_rows = (
-        error_tables(notes["fitted"], id_to_row_no) if notes.get("fitted") is not None else (None, {})
+    tables, outside_rows, table_numbers = (
+        error_tables(notes["fitted"], id_to_row_no) if notes.get("fitted") is not None else (None, {}, [])
     )
     return ScreenData(
         rows=rows,
@@ -90,6 +91,7 @@ def load(db: Session, envelope: Ai2ContextEnvelope, *, gate: str = "") -> Screen
         transaction_mape=notes.get("mape"),
         error_tables=tables,
         outside_rows=outside_rows,
+        table_numbers=table_numbers,
     )
 
 
@@ -174,7 +176,15 @@ def evidence_text(context: dict[str, Any], data: ScreenData) -> tuple[str, str, 
 
 
 def answer_evidence(data: ScreenData) -> AnswerEvidence:
-    return built_answer_evidence(data.evidence_context)
+    evidence = built_answer_evidence(data.evidence_context)
+    if not data.table_numbers:
+        return evidence
+    linked = evidence.linked_numbers
+    return replace(
+        evidence,
+        numbers=[*evidence.numbers, *data.table_numbers],
+        linked_numbers=None if linked is None else [*linked, *data.table_numbers],
+    )
 
 
 def verification_rows(data: ScreenData) -> dict[int, dict[str, Any]]:

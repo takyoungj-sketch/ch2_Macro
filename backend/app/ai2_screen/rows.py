@@ -241,16 +241,22 @@ _ERROR_TABLES = (
 )
 
 
-def error_tables(fitted: Any, id_to_row_no: dict[int, int]) -> tuple[str, dict[int, dict[str, Any]]]:
-    """추출 전 적합 표본 전체에서 정렬한 오차 표와, 표에는 있지만 거래 행에는 없는 거래의 대조 값.
+# 「절대오차 작은 순」 표에 실린 거래 중 이 값 이상이면 회귀식이 그 거래에 맞춰진 거래(레버리지 1)로 적는다.
+EXACT_LEVERAGE = 0.999
 
-    대조 값의 번호는 거래 행 번호와 겹치지 않게 음수로 매긴다.
+
+def error_tables(
+    fitted: Any, id_to_row_no: dict[int, int]
+) -> tuple[str, dict[int, dict[str, Any]], list[float]]:
+    """추출 전 적합 표본 전체에서 정렬한 오차 표, 표에는 있지만 거래 행에는 없는 거래의 대조 값,
+    그리고 표 글에만 있는 숫자(레버리지 1 건수). 대조 값의 번호는 거래 행 번호와 겹치지 않게 음수로 매긴다.
     """
     lines = [
         f"거래별 오차 표(기본 회귀 적합 표본 {len(fitted)}건 전체에서 정렬). "
         "오차율(%) = (거래금액 - 예측금액) / 거래금액 × 100. 양수 = 과소평가, 음수 = 과대평가."
     ]
     outside: dict[int, dict[str, Any]] = {}
+    numbers: list[float] = []
     for title, sort_key, limit in _ERROR_TABLES:
         # 같은 값이면 같은 순위, 놓는 순서는 거래 목록 순서. 행렬 계산의 끝자리 잡음으로 동점이 갈리지 않게 맞춘다.
         size = sort_key(fitted["error_raw"].dropna().round(9))
@@ -279,7 +285,18 @@ def error_tables(fitted: Any, id_to_row_no: dict[int, int]) -> tuple[str, dict[i
                 _price_text(whole_manwon(predicted)), error, gross_area, _label(row.get("building_use")),
             )
             lines.append("|".join("" if value is None else str(value).replace("|", " ") for value in values))
-    return "\n".join(lines), {-number: row for number, row in enumerate(outside.values(), start=1)}
+        if title == "절대오차 작은 순" and "leverage" in fitted:
+            exact = [index for index in ranks.index if fitted.at[index, "leverage"] >= EXACT_LEVERAGE]
+            if exact:
+                labels = [
+                    str(id_to_row_no.get(int(fitted.at[index, "transaction_id"]), "추출 밖")) for index in exact
+                ]
+                lines.append(
+                    f"이 표에서 레버리지 1(0.999 이상)인 거래 {len(exact)}건(row_no {', '.join(labels)}): "
+                    "그 거래를 빼면 추정할 수 없는 계수가 있어 회귀식이 그 거래에 맞춰짐"
+                )
+                numbers.append(float(len(exact)))
+    return "\n".join(lines), {-number: row for number, row in enumerate(outside.values(), start=1)}, numbers
 
 
 def fetch_built_rows_with_lookup(

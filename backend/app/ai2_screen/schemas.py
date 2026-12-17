@@ -117,6 +117,8 @@ class ScreenData:
     # 오차 순위표 글과, 그 표에만 있는(추출 밖) 거래의 대조 값. 번호는 음수다.
     error_tables: str | None = field(default=None, kw_only=True)
     outside_rows: dict[int, dict[str, Any]] = field(default_factory=dict, kw_only=True)
+    # 오차 표 글에만 있는 숫자(레버리지 1 건수). 답 검증 근거에 더한다.
+    table_numbers: list[float] = field(default_factory=list, kw_only=True)
 
 
 @dataclass(frozen=True)

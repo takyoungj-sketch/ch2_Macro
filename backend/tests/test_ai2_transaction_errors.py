@@ -211,7 +211,8 @@ def test_empty_side_of_the_table_says_none():
         "transaction_id": [1], "price": [100.0], "predicted": [150.0], "error_pct": [-50.0], "error_raw": [-50.0],
         "gross_area": [10.0], "diag_contract_date": ["2026-01-02"], "contract_year": [2026], "building_use": [None],
     })
-    text, outside = rows_module.error_tables(fitted, {1: 1})
+    text, outside, numbers = rows_module.error_tables(fitted, {1: 1})
+    assert numbers == [] and "레버리지" not in text  # 레버리지 칸이 없으면 줄도 없다
     assert "[과소평가(오차율 양수) 큰 순, 10건까지]\n없음\n" in text and outside == {}
     assert text.endswith("1|1|2026-01-02|100만원|150만원|-50.0|10.0|")
 
@@ -564,3 +565,130 @@ def test_row_words_point_to_the_row(reference):
 
 def test_missing_row_word_stays_a_number():
     assert _kinds("row 99 거래의 오차율은 26.3%입니다")["99"] == "unsupported"
+
+
+# --- 보완 3: 칸이 어긋난 줄, 순위 범위, 레버리지 1 줄 ---
+
+def _table(rows, header="| 순위 | 행 번호 | 계약일 | 거래금액 | 예측금액 | 오차율(%) |", count=None):
+    body = "\n".join(rows)
+    count = count or f"{len(rows)}건"
+    return f"오차가 큰 {count}입니다.\n\n{header}\n|---|---|---|---|---|---|\n{body}"
+
+
+GOOD1 = "| 1 | 1 | 2026-06-19 | 13억 7,300만원 | 10억 1,235만원 | 26.3 |"
+GOOD2 = "| 2 | 2 | 2025-03-05 | 10억 5,000만원 | 13억 2,195만원 | -25.9 |"
+
+
+def _status(answer):
+    return verify_answer(answer, CONTEXT, rows=ROWS)[0].status
+
+
+def test_shifted_line_keeps_its_numbers():
+    assert _status(_table([GOOD1, GOOD2])) == "pass"
+    # 순위 칸이 빠져 행 번호가 「순위」 열로 밀린 줄: 다른 거래의 번호, 없는 번호 모두 경고
+    other = "| 2 | 2026-06-19 | 13억 7,300만원 | 10억 1,235만원 | 26.3 |"
+    missing = "| 999 | 2026-06-19 | 13억 7,300만원 | 10억 1,235만원 | 26.3 |"
+    assert _status(_table([other, GOOD2])) == "warning"
+    assert _status(_table([missing, GOOD2])) == "warning"
+    # 칸이 하나 더 있는 줄도 같다
+    extra = "| 1 | 2 | 비고 | 2026-06-19 | 13억 7,300만원 | 10억 1,235만원 | 26.3 |"
+    extra_missing = "| 1 | 999 | 비고 | 2026-06-19 | 13억 7,300만원 | 10억 1,235만원 | 26.3 |"
+    assert _status(_table([extra, GOOD2])) == "warning"
+    assert _status(_table([extra_missing, GOOD2])) == "warning"
+
+
+@pytest.mark.parametrize("rank, status", [
+    ("4823", "warning"), ("0", "warning"), ("1", "pass"), ("20", "pass"), ("7위", "pass"), ("21", "warning"),
+])
+def test_rank_cell_is_only_an_order_within_range(rank, status):
+    # 근거에 0 근처 값이 없는 화면. 범위 밖 순위는 숫자로 남아 원래 규칙대로 대조된다.
+    context = {**CONTEXT, "facts": {**CONTEXT["facts"], "screen_residuals": {"n": 89, "influential": []}}}
+    answer = _table([GOOD1.replace("| 1 |", f"| {rank} |", 1), GOOD2])
+    assert verify_answer(answer, context, rows=ROWS)[0].status == status
+
+
+def test_out_of_range_rank_is_judged_by_the_usual_rule():
+    # 순위 칸의 0은 지우지 않는다. 근거에 Cook 거리 0.3481이 있으면 정수 ±0.5 규칙으로 근거 일치다(원래 규칙).
+    kinds = _table_kinds_of(_table([GOOD1.replace("| 1 |", "| 0 |", 1), GOOD2]))
+    assert ("0", "evidence_match") in kinds
+
+
+def _table_kinds_of(answer):
+    raw = answer.encode("utf-16-le")
+    return [(raw[s.start * 2:s.end * 2].decode("utf-16-le"), s.kind)
+            for s in verify_answer(answer, CONTEXT, rows=ROWS)[0].number_spans]
+
+
+def test_tied_ranks_and_long_tables_pass():
+    assert _status(_table([GOOD1, GOOD2.replace("| 2 |", "| 1 |", 1)])) == "pass"
+    # 표 본문이 20행을 넘으면 그 행 수까지 순위로 본다.
+    rows = [GOOD1] * 23 + [GOOD1.replace("| 1 |", "| 24 |", 1)]
+    assert _status(_table(rows)) == "pass"
+    assert _status(_table([GOOD1] * 23 + [GOOD1.replace("| 1 |", "| 25 |", 1)])) == "warning"
+
+
+def test_two_tables_are_each_checked():
+    first = _table([GOOD1, GOOD2])
+    assert _status(first + "\n\n" + first) == "pass"
+    for wrong in (
+        GOOD1.replace("13억 7,300만원", "12억"),           # 금액
+        GOOD1.replace("10억 1,235만원", "13억 2,195만원"),  # 예측
+        GOOD1.replace("| 26.3 |", "| 31.4 |"),             # 오차율
+        GOOD1.replace("| 1 | 1 |", "| 1 | 2 |"),           # 행 번호
+    ):
+        assert _status(first + "\n\n" + _table([wrong, GOOD2])) == "warning", wrong
+
+
+def _lonely(screen, zone="외딴지역"):
+    """용도지역 범주에 한 거래뿐이면 그 더미가 그 거래를 그대로 맞춘다(레버리지 1)."""
+    frame = screen["frame"]
+    frame.loc[[4, 9], "zone_type"] = [zone, zone + "2"]
+    return [int(frame.loc[i, "transaction_id"]) for i in (4, 9)]
+
+
+def test_exact_leverage_line_under_the_best_fit_table(screen, monkeypatch):
+    lonely = _lonely(screen)
+    text, data, _ = _text(monkeypatch, _request())
+    block = text.split("[절대오차 작은 순, 10건까지]\n", 1)[1].split("\n\n", 1)[0].splitlines()
+    numbers = [int(row["row_no"]) for row in data.rows if row["error_pct"] in (0.0, -0.0) and row["fit"] == "포함"]
+    expected = sorted(numbers)
+    note = block[-1]
+    assert note.startswith("이 표에서 레버리지 1(0.999 이상)인 거래 2건(row_no ")
+    assert sorted(int(n) for n in note.split("row_no ")[1].split(")")[0].split(", ")) == expected
+    assert note.endswith("그 거래를 빼면 추정할 수 없는 계수가 있어 회귀식이 그 거래에 맞춰짐")
+    # 표의 행은 바뀌지 않는다: 머리글 + 10행 + 이 줄
+    assert len(block) == 12 and all(line.count("|") == 7 for line in block[:-1])
+    assert len(lonely) == 2 and not any(str(i) in text for i in lonely)
+    # 다른 표에는 줄이 없다
+    assert text.count("레버리지 1(") == 1
+    # 「2건」은 근거 일치
+    assert ("2건", "evidence_match") in _spans("레버리지가 높은 거래는 2건입니다", data)
+    without = ScreenData(data.rows, data.total_rows, {}, (), data.evidence_context, None, outside_rows=data.outside_rows)
+    assert ("2건", "unsupported") in _spans("레버리지가 높은 거래는 2건입니다", without)
+    # 거래 행 CSV에는 레버리지가 없다
+    assert "leverage" not in text and all("leverage" not in row for row in data.rows)
+
+
+def test_outside_trade_is_counted_as_outside(screen, monkeypatch):
+    lonely = _lonely(screen)
+    monkeypatch.setattr(rows_module, "_sample", lambda rows, seed, limit: (
+        [row for row in rows if row["transaction_id"] != lonely[0]], len(rows)))
+    text, _, _ = _text(monkeypatch, _request())
+    note = next(line for line in text.splitlines() if line.startswith("이 표에서 레버리지"))
+    assert "2건(row_no " in note and note.count("추출 밖") == 1
+
+
+def test_no_leverage_line_without_exact_trades(screen, monkeypatch):
+    text, data, _ = _text(monkeypatch, _request())
+    assert "레버리지" not in text and data.table_numbers == []
+
+
+def test_leverage_matches_the_screen_formula(screen):
+    _lonely(screen)
+    notes = {}
+    fit_module.regression_rows(None, _request(), notes)
+    request = engine.RegressionRunRequest.model_validate(_request())
+    y, X, _ = engine._build_design_matrix(screen["frame"], request.variables, unified=False, response_scale="linear")
+    import statsmodels.api as sm
+    hat = sm.OLS(y, sm.add_constant(X)).fit().get_influence().hat_matrix_diag
+    assert np.allclose(notes["fitted"]["leverage"].reindex(y.index).to_numpy(), hat, atol=1e-9)

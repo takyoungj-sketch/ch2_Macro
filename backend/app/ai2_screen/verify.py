@@ -70,18 +70,23 @@ def _read_tables(text: str, rows: dict[int, dict]) -> tuple[str, set[int]]:
         names = [header[a:b].strip().strip("*").strip() for a, b in _cells(header)]
         body = index + 2
         while body < len(lines) and "|" in lines[body] and lines[body].strip():
-            line = lines[body]
-            for column, (a, b) in enumerate(_cells(line)):
-                name = names[column] if column < len(names) else ""
+            body += 1
+        # 순위는 1부터 서버 표의 최대 길이(20)나 이 표의 행 수까지만 순서를 세는 글자로 본다.
+        last_rank = max(20, body - index - 2)
+        for line_no in range(index + 2, body):
+            line = lines[line_no]
+            cells = _cells(line)
+            if len(cells) != len(names):
+                continue  # 칸이 밀린 줄은 어느 열인지 알 수 없어 숫자를 그대로 대조한다.
+            for name, (a, b) in zip(names, cells):
                 found = _TABLE_INTEGER.fullmatch(line, a, b)
                 if found is None:
                     continue
-                at = starts[body] + found.start(2)
-                if name in _RANK_HEADERS:
+                at = starts[line_no] + found.start(2)
+                if name in _RANK_HEADERS and 1 <= int(found[2]) <= last_rank:
                     chars[at:at + len(found[2]) + len(found[3])] = " " * (len(found[2]) + len(found[3]))
                 elif name.lower() in _ROW_HEADERS and int(found[2]) in rows and found[1]:
                     chars[at - 1] = "#"  # 숫자 앞 칸 안의 공백·별표 한 글자. 없는 번호는 숫자로 남아 대조된다.
-            body += 1
         # 표 바로 앞 문단(빈 줄 사이에 낀 줄들)의 건수
         above = index - 1
         while above >= 0 and not lines[above].strip():
