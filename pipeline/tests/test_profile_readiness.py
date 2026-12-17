@@ -22,18 +22,29 @@ def _land_years():
 
 
 def _table_years():
-    return {t: set(YEARS) for t in pr.ANNUAL_TABLES}
+    return {t: _land_years() for t in pr.ANNUAL_TABLES}
 
 
 def test_yearly_pass_and_stop():
-    assert pr.check_yearly(SIDOS, YEARS, land_sido_years=_land_years(), table_years=_table_years()) == []
+    assert pr.check_yearly(SIDOS, YEARS, land_sido_years=_land_years(), table_sido_years=_table_years()) == []
     land = _land_years() - {("43", 2026)}
     tables = _table_years()
-    tables["market_annual_stats"] = {2024, 2025}
+    tables["market_annual_stats"] = {(s, y) for s, y in _land_years() if y != 2026}
     del tables["built_annual_stats"]
-    problems = pr.check_yearly(SIDOS, YEARS, land_sido_years=land, table_years=tables)
-    assert len(problems) == 3
+    problems = pr.check_yearly(SIDOS, YEARS, land_sido_years=land, table_sido_years=tables)
+    assert len(problems) == 5  # 토지 1, built 3개 연도, market 1개 연도
     assert "2026년 시도 43" in problems[0]
+
+
+@pytest.mark.parametrize("table", pr.ANNUAL_TABLES)
+def test_yearly_stops_when_one_sido_year_is_missing(table):
+    tables = _table_years()
+    tables[table] = tables[table] - {("43", 2025)}
+    assert pr.check_yearly(SIDOS, YEARS, land_sido_years=_land_years(), table_sido_years=tables) == [
+        f"연간표 {table} 행 없음: 2025년 시도 43"
+    ]
+    # --sido-code 로 다른 시도만 보면 통과
+    assert pr.check_yearly({"41"}, YEARS, land_sido_years=_land_years(), table_sido_years=tables) == []
 
 
 def test_market_pass_and_stop():

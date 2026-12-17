@@ -52,17 +52,20 @@ def check_yearly(
     years: list[int],
     *,
     land_sido_years: set[tuple[str, int]],
-    table_years: dict[str, set[int]],
+    table_sido_years: dict[str, set[tuple[str, int]]],
 ) -> list[str]:
     problems: list[str] = []
     for year in years:
         missing = sorted(s for s in sidos if (s, year) not in land_sido_years)
         if missing:
             problems.append(f"토지 연간 거래 없음: {year}년 시도 {', '.join(missing)}")
+    # 연간표는 유형과 상관없이 시도 × 연도마다 시도 행이 하나 이상 있어야 한다.
     for table in ANNUAL_TABLES:
-        missing_years = [y for y in years if y not in table_years.get(table, set())]
-        if missing_years:
-            problems.append(f"연간표 {table} 에 연도 없음: {', '.join(map(str, missing_years))}")
+        have = table_sido_years.get(table, set())
+        for year in years:
+            missing = sorted(s for s in sidos if (s, year) not in have)
+            if missing:
+                problems.append(f"연간표 {table} 행 없음: {year}년 시도 {', '.join(missing)}")
     return problems
 
 
@@ -336,7 +339,7 @@ def collect_problems(
             sidos,
             years,
             land_sido_years=land_sido_years,
-            table_years={t: {y for _, _, y in rows} for t, rows in annual.items()},
+            table_sido_years={t: {(s, y) for _, s, y in rows} for t, rows in annual.items()},
         )
 
     latest = max(years)
