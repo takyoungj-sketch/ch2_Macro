@@ -237,6 +237,7 @@ _ERROR_TABLES = (
     ("절대오차 큰 순", lambda error: error.abs(), 20),
     ("과소평가(오차율 양수) 큰 순", lambda error: error[error > 0], 10),
     ("과대평가(오차율 음수) 큰 순", lambda error: -error[error < 0], 10),
+    ("절대오차 작은 순", lambda error: -error.abs(), 10),
 )
 
 

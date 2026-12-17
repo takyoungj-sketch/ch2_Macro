@@ -28,6 +28,83 @@ _YEAR_TAIL = re.compile(
 _BINARY_PREFIX = re.compile(r"(?:\d(?:[ \t]*(?:억|만원|원|㎡|%))?|[)\]])[ \t]*$")
 
 
+# 답의 마크다운 표: 「순위」 열의 정수는 순서를 세는 글자, 「행 번호」 열의 정수는 행 참조다.
+_RANK_HEADERS = frozenset({"순위"})
+_ROW_HEADERS = frozenset({"행 번호", "행번호", "row_no"})
+_TABLE_SEPARATOR = re.compile(r"[ \t]*\|?(?:[ \t]*:?-+:?[ \t]*\|)+(?:[ \t]*:?-+:?[ \t]*)?")
+_TABLE_INTEGER = re.compile(r"([ \t*]*)(\d{1,5})(위?)[ \t*]*")
+# 본문의 「row 92」「row_no 92」「행 번호 92」는 「92번」과 같은 행 참조다.
+_ROW_WORD = re.compile(r"(?<![\w])(row_no|row|행[ \t]*번호)([ \t]*:?[ \t]*)(\d{1,5})(?![\d,.]\d|\d|-\d)", re.I)
+_TABLE_COUNT = re.compile(r"(?<![\d.,])(\d{1,5})\s*건")
+
+
+def _cells(line: str) -> list[tuple[int, int]]:
+    """표 한 줄의 칸 위치(줄 안의 시작·끝). 줄 앞뒤의 바깥 막대 밖은 칸이 아니다."""
+    edges = [-1, *(index for index, character in enumerate(line) if character == "|"), len(line)]
+    cells = [(left + 1, right) for left, right in zip(edges, edges[1:])]
+    if cells and not line[:cells[0][1]].strip():
+        cells = cells[1:]
+    if cells and not line[cells[-1][0]:].strip():
+        cells = cells[:-1]
+    return cells
+
+
+def _read_tables(text: str, rows: dict[int, dict]) -> tuple[str, set[int]]:
+    """답의 표를 읽어 순위 칸은 지우고, 있는 행 번호 칸은 「#N」 행 참조로 바꾼다(글자 수는 그대로).
+
+    함께 돌려주는 위치는 표 바로 앞 문단에서 그 표의 본문 행 수와 같은 「N건」의 시작 위치다.
+    """
+    chars = list(text)
+    starts, position = [], 0
+    lines = text.split("\n")
+    for line in lines:
+        starts.append(position)
+        position += len(line) + 1
+    counts: set[int] = set()
+    index = 0
+    while index + 1 < len(lines):
+        header, separator = lines[index], lines[index + 1]
+        if "|" not in header or not _TABLE_SEPARATOR.fullmatch(separator):
+            index += 1
+            continue
+        names = [header[a:b].strip().strip("*").strip() for a, b in _cells(header)]
+        body = index + 2
+        while body < len(lines) and "|" in lines[body] and lines[body].strip():
+            line = lines[body]
+            for column, (a, b) in enumerate(_cells(line)):
+                name = names[column] if column < len(names) else ""
+                found = _TABLE_INTEGER.fullmatch(line, a, b)
+                if found is None:
+                    continue
+                at = starts[body] + found.start(2)
+                if name in _RANK_HEADERS:
+                    chars[at:at + len(found[2]) + len(found[3])] = " " * (len(found[2]) + len(found[3]))
+                elif name.lower() in _ROW_HEADERS and int(found[2]) in rows and found[1]:
+                    chars[at - 1] = "#"  # 숫자 앞 칸 안의 공백·별표 한 글자. 없는 번호는 숫자로 남아 대조된다.
+            body += 1
+        # 표 바로 앞 문단(빈 줄 사이에 낀 줄들)의 건수
+        above = index - 1
+        while above >= 0 and not lines[above].strip():
+            above -= 1
+        first = above
+        while first - 1 >= 0 and lines[first - 1].strip() and "|" not in lines[first - 1]:
+            first -= 1
+        if above >= 0 and "|" not in lines[above]:
+            for line_no in range(first, above + 1):
+                for found in _TABLE_COUNT.finditer(lines[line_no]):
+                    if int(found[1]) == body - index - 2:
+                        counts.add(starts[line_no] + found.start(1))
+        index = body
+    text = "".join(chars)
+
+    def row_word(found: re.Match) -> str:
+        if int(found[3]) not in rows:
+            return found[0]
+        return "행" + " " * (len(found[1]) - 1 + len(found[2])) + found[3]
+
+    return _ROW_WORD.sub(row_word, text), counts
+
+
 def _unary_minus(answer: str, start: int, end: int, math_blocks: list[re.Match]) -> bool:
     line_before = answer[answer.rfind("\n", 0, start) + 1:start]
     if _UNARY_PREFIX.search(line_before):
@@ -174,6 +251,7 @@ def verify_answer(
     normalized, source = _normalize_math_numbers(answer)
     for labels in evidence.category_labels:
         normalized = _without_category_labels(normalized, labels)
+    normalized, table_counts = _read_tables(normalized, {number: row for number, row in lookup.items() if number > 0})
     for group in answer_groups(normalized):
         linked = linked_rows(group, lookup)
         anchored = has_transactions and any(claim.kind in ("date", "row") for claim in group)
@@ -192,7 +270,10 @@ def verify_answer(
             if claim.kind == "number" and re.fullmatch(r"20\d{2}", claim.raw) and _YEAR_TAIL.match(normalized, claim.end):
                 evidence_values = [*evidence_values, *year_bounds]
                 matches |= matching_rows(replace(claim, kind="year"), candidates)
-            if (not claim.fields or not anchored) and (
+            if claim.kind == "count" and claim.start in table_counts:
+                kind = "evidence_match"
+                checked += 1
+            elif (not claim.fields or not anchored) and (
                 any(claim.matches(candidate) for candidate in evidence_values)
                 or any(claim.kind == item.kind and claim.matches(item.value) for item in warning_claims)
             ):
