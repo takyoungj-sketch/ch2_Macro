@@ -84,7 +84,7 @@ def load(db: Session, envelope: Ai2ContextEnvelope, *, gate: str = "") -> Screen
         sensitive_values=_lookup_sensitive_values(row_lookup),
         evidence_context=_with_transaction_facts(
             with_built_labels(envelope.context.model_dump(mode="json"), envelope.query_scope),
-            notes, id_to_row_no, envelope.query_scope.get("regression"),
+            notes, id_to_row_no, envelope.query_scope.get("regression"), total_rows,
         ),
         transaction_view=view_text,
         transaction_mape=notes.get("mape"),
@@ -94,7 +94,8 @@ def load(db: Session, envelope: Ai2ContextEnvelope, *, gate: str = "") -> Screen
 
 
 def _with_transaction_facts(
-    context: dict, notes: dict[str, Any], id_to_row_no: dict[int, int], regression: dict | None
+    context: dict, notes: dict[str, Any], id_to_row_no: dict[int, int], regression: dict | None,
+    total_rows: int | None = None,
 ) -> dict:
     """거래 행을 만들며 안 사실을 화면 근거에 더한다. 같은 이름으로 화면이 보낸 값은 버린다."""
     facts = {
@@ -108,7 +109,7 @@ def _with_transaction_facts(
         regression is not None and not regression.get("include_partial")
         and isinstance(partial, (int, float)) and partial >= 1
     ):
-        facts["regression_partial_excluded"] = int(partial)
+        facts["regression_partial_excluded"] = _partial_counts(int(partial), regression, notes, total_rows)
     if notes.get("iqr"):
         facts["regression_iqr"] = notes["iqr"]
     if notes.get("prediction"):
@@ -127,6 +128,23 @@ def _with_transaction_facts(
             influential.append(trade)
         facts["screen_residuals"] = {**residuals, "influential": influential}
     return {**context, "facts": facts}
+
+
+def _partial_counts(partial: int, regression: dict, notes: dict[str, Any], total_rows: int | None) -> int | dict:
+    """지분 줄에 적을 건수. 지분을 포함한 합계는 화면 거래목록(지분·직거래·IQR을 빼지 않고 셈)과 같은 수다.
+
+    합계를 맞게 셀 수 없는 조건이면 지분 건수만 둔다. 직거래 제외를 켜면 지분 건수가 직거래를 뺀 뒤의 수라
+    직거래이면서 지분인 거래가 어디에도 안 잡히고, 통합회귀(pool_refit) 표본은 화면 거래목록과 범위가 다르다.
+    """
+    if regression.get("exclude_direct_trades") or regression.get("pool_refit") is not None:
+        return partial
+    if regression.get("exclude_outliers_iqr"):
+        sample = (notes.get("iqr") or {}).get("before_n")  # 거래목록은 IQR을 빼지 않으므로 제외 전 건수
+    else:
+        sample = total_rows
+    if not isinstance(sample, int) or isinstance(sample, bool) or sample < 1:
+        return partial
+    return {"excluded": partial, "with_partial": sample + partial, "sample": sample}
 
 
 def _same_trades(trade: dict, fitted: pd.DataFrame) -> list[int]:

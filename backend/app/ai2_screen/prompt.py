@@ -149,7 +149,16 @@ def build_text_parts(
             extra_lines += "\n" + label + ": " + json.dumps(value, ensure_ascii=False, **kwargs)
             fact_count += 1
     if partial := facts.pop("regression_partial_excluded", None):
-        extra_lines += f"\n지분 거래 제외: 회귀 지역 표본은 지분 거래 {partial}건을 뺀 수이며, 거래목록 건수에는 들어 있음"
+        if isinstance(partial, dict):
+            sample = (f"IQR 제외 전 {partial['sample']}건(아래 거래 행은 이 표본에서 IQR 이상치를 뺀 것)"
+                      if facts.get("regression_iqr") else f"{partial['sample']}건(아래 거래 행이 이 표본)")
+            extra_lines += (
+                f"\n지분 거래 제외: 같은 지역·기간·필터에서 지분 거래를 포함하면 {partial['with_partial']}건"
+                f"(화면 거래목록 건수는 지분 거래를 포함해 셈), 지분 거래 {partial['excluded']}건을 뺀 회귀 지역 표본은 "
+                + sample
+            )
+        else:
+            extra_lines += f"\n지분 거래 제외: 회귀 지역 표본은 지분 거래 {partial}건을 뺀 수이며, 거래목록 건수에는 들어 있음"
         fact_count += 1
     if iqr := facts.pop("regression_iqr", None):
         extra_lines += f"\nIQR 이상치 제외(회귀 지역 표본): 제외 전 {iqr['before_n']}건, IQR로 빠진 거래 {iqr['excluded_n']}건"

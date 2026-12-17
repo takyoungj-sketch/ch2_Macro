@@ -165,10 +165,17 @@ def test_error_tables_are_sorted_over_the_whole_fit_before_sampling(screen, monk
     assert "거래별 오차 표(기본 회귀 적합 표본 60건 전체에서 정렬). 오차율(%) = (거래금액 - 예측금액) / 거래금액 × 100. " in text
     assert "순위|row_no|계약일|거래금액|예측금액|오차율(%)|연면적(㎡)|건축물용도" in text
     tables = _tables(text)
+    assert list(tables) == [
+        "절대오차 큰 순, 20건까지", "과소평가(오차율 양수) 큰 순, 10건까지",
+        "과대평가(오차율 음수) 큰 순, 10건까지", "절대오차 작은 순, 10건까지",
+    ]
+    smallest = [abs(float(row[5])) for row in tables["절대오차 작은 순, 10건까지"]]
+    assert smallest == sorted(smallest) and smallest[-1] <= min(abs(float(row[5])) for row in tables["절대오차 큰 순, 20건까지"])
     for title, limit, key in (
         ("절대오차 큰 순, 20건까지", 20, lambda e: e.abs()),
         ("과소평가(오차율 양수) 큰 순, 10건까지", 10, lambda e: e[e > 0]),
         ("과대평가(오차율 음수) 큰 순, 10건까지", 10, lambda e: -e[e < 0]),
+        ("절대오차 작은 순, 10건까지", 10, lambda e: -e.abs()),
     ):
         assert [float(row[5]) for row in tables[title]] == _expected(frame, limit, key)
         assert [row[0] for row in tables[title]] == [str(i) for i in range(1, limit + 1)]
@@ -252,10 +259,60 @@ def test_trade_only_in_the_table_is_checked_against_itself(screen, monkeypatch):
 ])
 def test_partial_ownership_line(screen, monkeypatch, facts, request_extra, shown):
     facts = {**facts, "regression_partial_excluded": 77}
-    text, _, _ = _text(monkeypatch, _request(**request_extra), facts)
-    line = "\n지분 거래 제외: 회귀 지역 표본은 지분 거래 3건을 뺀 수이며, 거래목록 건수에는 들어 있음\n"
+    text, data, _ = _text(monkeypatch, _request(**request_extra), facts)
+    line = ("\n지분 거래 제외: 같은 지역·기간·필터에서 지분 거래를 포함하면 63건(화면 거래목록 건수는 지분 거래를 포함해 셈), "
+            "지분 거래 3건을 뺀 회귀 지역 표본은 60건(아래 거래 행이 이 표본)\n")
     assert (line in text) is shown
     assert "77건" not in text
+    if shown:
+        assert data.total_rows == 60
+        # 합계도 근거라서 답의 「63건」은 근거 일치다.
+        kinds = {raw: kind for raw, kind in _spans("거래목록은 지분 포함 63건, 회귀 표본은 60건입니다", data)}
+        assert kinds == {"63건": "evidence_match", "60건": "evidence_match"}
+
+
+def test_partial_total_counts_before_iqr(screen, monkeypatch):
+    frame = screen["frame"]
+    screen["before"] = frame
+    screen["frame"] = frame.drop(index=[5, 6])
+    text, data, _ = _text(monkeypatch, _request(exclude_outliers_iqr=True), {"partial_tx_count": 3})
+    assert data.total_rows == 58
+    assert (
+        "\n지분 거래 제외: 같은 지역·기간·필터에서 지분 거래를 포함하면 63건(화면 거래목록 건수는 지분 거래를 포함해 셈), "
+        "지분 거래 3건을 뺀 회귀 지역 표본은 IQR 제외 전 60건(아래 거래 행은 이 표본에서 IQR 이상치를 뺀 것)"
+        "\nIQR 이상치 제외(회귀 지역 표본): 제외 전 60건, IQR로 빠진 거래 2건\n"
+    ) in text
+
+
+@pytest.mark.parametrize("request_extra", [
+    {"exclude_direct_trades": True},
+    {"pool_refit": {"admin_level": "eupmyeondong", "region_column": None, "model_signature": "s"}},
+])
+def test_partial_total_is_left_out_when_it_cannot_be_counted(screen, monkeypatch, request_extra):
+    monkeypatch.setattr(engine, "_prepare_pool_refit", lambda conn, req, refit: (SimpleNamespace(df=screen["frame"]), None))
+    text, _, _ = _text(monkeypatch, _request(**request_extra), {"partial_tx_count": 3})
+    assert "\n지분 거래 제외: 회귀 지역 표본은 지분 거래 3건을 뺀 수이며, 거래목록 건수에는 들어 있음\n" in text
+    assert "포함하면" not in text
+
+
+@pytest.mark.parametrize("regression, notes, total, expected", [
+    ({}, {}, 95, {"excluded": 1, "with_partial": 96, "sample": 95}),
+    ({"exclude_outliers_iqr": True}, {"iqr": {"before_n": 95, "excluded_n": 3}}, 92,
+     {"excluded": 1, "with_partial": 96, "sample": 95}),
+    ({"exclude_outliers_iqr": True}, {}, 92, 1),  # IQR 제외 전 건수가 없다
+    ({}, {}, None, 1), ({}, {}, 0, 1),
+    ({"exclude_direct_trades": True}, {}, 95, 1),
+])
+def test_partial_counts(regression, notes, total, expected):
+    assert built_regression._partial_counts(1, regression, notes, total) == expected
+
+
+def _spans(answer, data):
+    verification, _ = verify_answer(
+        answer, built_regression.answer_evidence(data), rows=built_regression.verification_rows(data)
+    )
+    raw = answer.encode("utf-16-le")
+    return [(raw[s.start * 2:s.end * 2].decode("utf-16-le"), s.kind) for s in verification.number_spans]
 
 
 def test_rows_without_regression_have_no_prediction_columns():
@@ -451,3 +508,59 @@ def test_labels_do_not_change_claim_values():
 
 def test_screen_data_default_has_no_mape():
     assert ScreenData([], 0, {}, (), {}, None).transaction_mape is None
+
+
+TABLE = """오차가 큰 {count}건을 순서대로 정리했습니다.
+
+| 순위 | {row_header} | 계약일 | 거래금액 | 예측금액 | 오차율(%) |
+|---:|---|---|---|---|---|
+| 7 | {first} | 2026-06-19 | 13억 7,300만원 | 10억 1,235만원 | 26.3 |
+| 9 | 2 | 2025-03-05 | 10억 5,000만원 | 13억 2,195만원 | -25.9 |"""
+
+
+def _table_kinds(**kw):
+    answer = TABLE.format(**{"count": "2건", "row_header": "행 번호", "first": "1", **kw})
+    raw = answer.encode("utf-16-le")
+    spans = verify_answer(answer, CONTEXT, rows=ROWS)[0].number_spans
+    return [(raw[s.start * 2:s.end * 2].decode("utf-16-le"), s.kind) for s in spans]
+
+
+@pytest.mark.parametrize("row_header", ["행 번호", "행번호", "row_no", "**행 번호**"])
+def test_correct_table_answer_passes(row_header):
+    kinds = _table_kinds(row_header=row_header)
+    assert kinds[0] == ("2건", "evidence_match")
+    assert {kind for _, kind in kinds[1:]} == {"row_match"}
+    assert not any(raw in ("7", "9", "1", "2") for raw, _ in kinds)  # 순위·행 번호는 숫자로 대조하지 않는다
+
+
+def test_wrong_table_answers_are_still_caught():
+    # 표의 본문 행 수와 다른 건수
+    assert ("3건", "unsupported") in _table_kinds(count="3건")
+    # 행 번호 칸과 다른 거래의 값: 2번 행에 1번 거래의 금액·예측·오차율
+    wrong = _table_kinds(first="2")
+    assert ("13억 7,300만원", "row_mismatch") in wrong and ("26.3", "unsupported") in wrong
+    # 없는 행 번호는 숫자로 남아 주황
+    assert ("99", "unsupported") in _table_kinds(first="99")
+    # 순위가 아닌 칸의 엉뚱한 정수
+    assert ("2", "unsupported") in _table_kinds(row_header="구분")
+
+
+def test_count_only_applies_to_the_paragraph_right_above_the_table():
+    answer = TABLE.format(count="2건", row_header="행 번호", first="1").replace(
+        "정리했습니다.\n\n", "정리했습니다.\n\n표는 아래와 같습니다.\n\n"
+    )
+    spans = verify_answer(answer, CONTEXT, rows=ROWS)[0].number_spans
+    assert spans[0].kind == "unsupported"
+
+
+@pytest.mark.parametrize("reference", ["row 1", "row_no 1", "행 번호 1", "행번호 1", "ROW 1", "row_no: 1", "1번"])
+def test_row_words_point_to_the_row(reference):
+    answer = f"{reference} 거래의 예측금액은 10억 1,235만원, 오차율은 26.3%입니다"
+    assert _kinds(answer) == {"10억 1,235만원": "row_match", "26.3%": "row_match"}
+    assert _kinds(answer.replace("26.3%", "-25.9%"))["-25.9%"] == "unsupported"
+    _, numbers = verify_answer(answer, CONTEXT, rows=ROWS)
+    assert numbers == {1}
+
+
+def test_missing_row_word_stays_a_number():
+    assert _kinds("row 99 거래의 오차율은 26.3%입니다")["99"] == "unsupported"
