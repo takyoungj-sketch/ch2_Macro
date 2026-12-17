@@ -286,7 +286,7 @@ def test_partial_total_counts_before_iqr(screen, monkeypatch):
 
 
 @pytest.mark.parametrize("request_extra", [
-    {"exclude_direct_trades": True},
+    {"exclude_direct_trades": True}, {"building_age_min": 0}, {"building_age_max": 60},
     {"pool_refit": {"admin_level": "eupmyeondong", "region_column": None, "model_signature": "s"}},
 ])
 def test_partial_total_is_left_out_when_it_cannot_be_counted(screen, monkeypatch, request_extra):
@@ -303,6 +303,11 @@ def test_partial_total_is_left_out_when_it_cannot_be_counted(screen, monkeypatch
     ({"exclude_outliers_iqr": True}, {}, 92, 1),  # IQR 제외 전 건수가 없다
     ({}, {}, None, 1), ({}, {}, 0, 1),
     ({"exclude_direct_trades": True}, {}, 95, 1),
+    # 연식 필터: 회귀는 대장 연식으로 채운 뒤 거르고 거래목록은 원장 연식으로 거른다.
+    ({"building_age_min": 0}, {}, 95, 1), ({"building_age_max": 30}, {}, 95, 1),
+    ({"building_age_min": 5, "building_age_max": 30, "exclude_outliers_iqr": True},
+     {"iqr": {"before_n": 95, "excluded_n": 3}}, 92, 1),
+    ({"building_age_min": None, "building_age_max": None}, {}, 95, {"excluded": 1, "with_partial": 96, "sample": 95}),
 ])
 def test_partial_counts(regression, notes, total, expected):
     assert built_regression._partial_counts(1, regression, notes, total) == expected
