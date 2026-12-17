@@ -30,6 +30,7 @@ import {
 import CohortTrendPanel from "./CohortTrendPanel";
 import type { CohortTrendMetric } from "./MultiBuildingTrendChart";
 import DraggableModalShell from "./DraggableModalShell";
+import ShareNotice from "./ShareNotice";
 import HistogramChart from "./HistogramChart";
 import CommercialFloorIndexPanel from "./CommercialFloorIndexPanel";
 import CommercialRegressionPanel from "./CommercialRegressionPanel";
@@ -516,6 +517,7 @@ export default function CommercialClusterDetailModal({
       minHeight={360}
       bodyClassName="flex-1 min-h-0 overflow-auto px-4 py-3 space-y-4"
     >
+          <ShareNotice />
           {panel === "trend" && (
             <>
               {trendCohortActive && cohortRollingQ.isLoading && (
