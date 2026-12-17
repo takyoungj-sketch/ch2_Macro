@@ -546,13 +546,15 @@ def main() -> None:
     except Exception as exc:  # noqa: BLE001
         log.warning("land engine 실패 (%s) — 이름은 코드", exc)
         land = None
-    refresh_regional_profile_rank(
+    counts = refresh_regional_profile_rank(
         coll,
         land,
         profile_version=args.profile_version,
         window_years=args.window_years,
         as_of=as_of,
     )
+    if not counts:
+        raise SystemExit("순위 갱신 실패: 대상 regional_profile 행이 없습니다. 저장된 프로필은 그대로입니다.")
 
 
 if __name__ == "__main__":

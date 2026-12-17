@@ -10,6 +10,9 @@
     python seed_population_csv.py --file ../data/population/지역별(법정동)..._20221231.csv
     python seed_population_csv.py --file ...csv --dry-run
     python seed_population_csv.py --file ...csv --all-sido   # 전국 (주의: 해당 연도·월 행 전량 교체)
+
+법정동코드는 넣기 전에 지금 활성 코드로 바꾼다(population_code_map.py). --codes-prefix 는 바꾼 뒤 코드에 적용.
+dry-run 도 region_codes·region_code_history 를 읽는다.
 """
 
 from __future__ import annotations
@@ -24,6 +27,8 @@ import pandas as pd
 from sqlalchemy import text
 
 from db_utils import get_engine
+from population_code_map import load_fixture_map, remap_rows, sigungu_without_population
+from region_canonical import load_history_snapshot
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -145,6 +150,44 @@ def load_population_rows(path: Path) -> tuple[list[dict], int, int, str]:
     return rows_out, stats_year, stats_month, src
 
 
+def load_region_state(engine) -> tuple[dict[str, str], object]:
+    """(활성 법정동코드 → 시군구코드, 코드 이력). 읽기만."""
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                """
+                SELECT btrim(beopjungri_code::text), btrim(sigungu_code::text)
+                FROM region_codes
+                WHERE COALESCE(is_active, TRUE) AND btrim(beopjungri_code::text) <> ''
+                """
+            )
+        ).fetchall()
+        snapshot = load_history_snapshot(conn)
+    active = {str(r[0]): str(r[1]) for r in rows}
+    if not active:
+        raise SystemExit("region_codes 에 활성 코드가 없어 인구 코드를 바꿀 수 없습니다.")
+    return active, snapshot
+
+
+def log_remap_report(report, empty_sigungu: list[str]) -> None:
+    log.info("전체 %d행, 인구 %s명", report.total_rows, f"{report.total_population:,}")
+    log.info("코드를 바꾼 행 %d %s", report.mapped_rows, report.mapped_by_method)
+    log.info(
+        "바꾼 뒤 %d행, 인구 %s명 — 전후 인구 합 %s",
+        report.output_rows,
+        f"{report.output_population:,}",
+        "같음" if report.population_preserved else "다름",
+    )
+    log.info(
+        "못 바꾼 행(원래 코드로 둠) %d개, 인구 %s명",
+        len(report.unresolved),
+        f"{sum(pop for _, pop in report.unresolved):,}",
+    )
+    for code, pop in report.unresolved:
+        log.info("  못 바꿈 %s 인구 %s", code, f"{pop:,}")
+    log.info("인구가 하나도 없는 활성 시군구 %d곳: %s", len(empty_sigungu), ", ".join(empty_sigungu) or "-")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="법정동 인구 CSV → population_stats 적재")
     parser.add_argument("--file", required=True, help="CSV 경로")
@@ -174,23 +217,32 @@ def main() -> None:
     raw_prefix = args.codes_prefix if args.codes_prefix is not None else ""
     prefix = "" if args.all_sido else str(raw_prefix).strip()
 
+    engine = get_engine()
+    active, snapshot = load_region_state(engine)
+    rows, report = remap_rows(
+        rows, active=set(active), snapshot=snapshot, fixture=load_fixture_map()
+    )
+    if not report.population_preserved:
+        raise SystemExit("코드 변환 전후 인구 합이 다릅니다.")
+    log_remap_report(report, sigungu_without_population(rows, active, prefix=prefix))
+
     filtered = rows
     if prefix:
         filtered = [r for r in rows if str(r["admin_code"]).startswith(prefix)]
 
     log.info(
-        "파싱 완료: 총 %d행 → 접두 '%s' 적용 후 %d행 (%d년 %d월 기준)",
+        "파싱 완료: 총 %d행 → 접두 '%s' 적용 후 %d행, 인구 %s명 (%d년 %d월 기준)",
         len(rows),
         prefix or "(전국)",
         len(filtered),
+        f"{sum(r['total_population'] for r in filtered):,}",
         stats_year,
         stats_month,
     )
     if args.dry_run:
-        log.info("dry-run 종료 (skipped 원본 행은 별도 카운트 없음)")
+        log.info("dry-run 종료 — DB에 쓰지 않았습니다")
         return
 
-    engine = get_engine()
     insert_stmt = text(
         """
         INSERT INTO population_stats (
