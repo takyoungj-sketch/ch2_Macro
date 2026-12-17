@@ -137,8 +137,12 @@ def _partial_counts(partial: int, regression: dict, notes: dict[str, Any], total
 
     합계를 맞게 셀 수 없는 조건이면 지분 건수만 둔다. 직거래 제외를 켜면 지분 건수가 직거래를 뺀 뒤의 수라
     직거래이면서 지분인 거래가 어디에도 안 잡히고, 통합회귀(pool_refit) 표본은 화면 거래목록과 범위가 다르다.
+    연식 필터를 걸면 회귀는 대장 사용승인연도로 연식을 채운 뒤 거르고 거래목록은 원장 연식으로 걸러 건수가 다르다.
     """
-    if regression.get("exclude_direct_trades") or regression.get("pool_refit") is not None:
+    if (
+        regression.get("exclude_direct_trades") or regression.get("pool_refit") is not None
+        or regression.get("building_age_min") is not None or regression.get("building_age_max") is not None
+    ):
         return partial
     if regression.get("exclude_outliers_iqr"):
         sample = (notes.get("iqr") or {}).get("before_n")  # 거래목록은 IQR을 빼지 않으므로 제외 전 건수
