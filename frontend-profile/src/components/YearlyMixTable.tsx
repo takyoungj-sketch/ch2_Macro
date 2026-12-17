@@ -3,6 +3,7 @@ import { StatsGlossaryHelp } from "@ch2/stats-glossary";
 import type { YearlyMix, YearlyMixType, YearlyTypeCell } from "../types";
 import { YEARLY_MIX_TYPES } from "../types";
 import { formatAmountManwon, formatInt, formatYoy } from "../utils/format";
+import { COLLECTIVE_SHARE_NOTICE } from "../constants/shareNotice";
 
 interface Props {
   yearlyMix: YearlyMix;
@@ -43,6 +44,9 @@ export default function YearlyMixTable({ yearlyMix, className }: Props) {
       </div>
       <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
         상가 = 상업업무 + 집합상가, 공장 = 공장창고 + 집합공장 (Profile 집계 단계에서만 병합)
+      </p>
+      <p className="mt-2 text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded px-2 py-1">
+        {COLLECTIVE_SHARE_NOTICE}
       </p>
 
       <div className="mt-4 overflow-x-auto">

@@ -20,6 +20,7 @@ import { fetchAllCommercialClusters, fetchCommercialAddr2, fetchCommercialAddr3,
 import CommercialClusterDetailModal from "./components/CommercialClusterDetailModal";
 import { clusterMatchesQuery } from "./components/CommercialClusterTable";
 import BuildingStatsTable, { buildingMatchesQuery } from "./components/BuildingStatsTable";
+import ShareNotice from "./components/ShareNotice";
 import StatsTableExpandButton from "./components/StatsTableExpandButton";
 import BuildingDetailModal from "./components/BuildingDetailModal";
 import BuildingKeySplitGuard from "./components/BuildingKeySplitGuard";
@@ -1119,6 +1120,9 @@ export default function App({ combinedPreview = false }: { combinedPreview?: boo
                   />
                 </label>
               </div>
+              {combinedPreview && scope.includeShops && !!shopsQ.data?.items.length && (
+                <ShareNotice className="mb-2" />
+              )}
               <div className={combinedPreview && !narrow ? "min-h-0 flex-1" : undefined}>
               <BuildingStatsTable
                 items={buildingsQ.data?.items ?? EMPTY_BUILDINGS}

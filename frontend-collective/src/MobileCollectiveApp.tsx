@@ -6,6 +6,7 @@ import { fetchAllBuildings, fetchBuildingRollingStats, fetchBuildingAreaRolling,
 import { fetchAllCommercialClusters, fetchCommercialRollingStats, fetchCommercialAreaRolling } from "./api/commercialClient";
 import type { AssetSelectorType, CommercialAssetSelectorType, CommercialClusterRow, RollingStatsResponse, CommercialRollingStatsResponse } from "./types";
 import RollingTrendChart from "./components/RollingTrendChart";
+import ShareNotice from "./components/ShareNotice";
 import { buildingDisplayName } from "./utils/buildingName";
 import AreaRollingView, { RollingScopeToggle, type RollingScope } from "./components/AreaRollingView";
 import { encodeResidentialAssetKinds, toggleResidentialAssetKind, type ResidentialAssetKind } from "./utils/residentialAssetTypes";
@@ -63,6 +64,7 @@ export default function MobileCollectiveApp({ commercial = false }: { commercial
     {stats.isError && <p role="alert">통계를 불러오지 못했습니다. <button onClick={() => stats.refetch()}>다시 시도</button></p>}
     {stats.data && <>
       <p className="ch2-field-note">{stats.data.period_start} ~ {stats.data.period_end} · {stats.data.total.toLocaleString()}곳 · 만원/㎡<br />이름을 누르면 5년 롤링 추이를 볼 수 있습니다.</p>
+      {commercial && <ShareNotice mobile />}
       <table className="ch2-field-table" aria-label={`${commercial ? "도로명별" : "단지별"} 기본통계`}><thead><tr><th>{commercial ? "도로명" : "단지·건물"}</th><th>거래수</th><th>중앙값</th><th>평균</th></tr></thead><tbody>{stats.data.items.map(row => <tr key={`${key(row)}:${row.asset_type}`}>
         <th className="ch2-field-name" scope="row"><button onClick={() => { setRollScope("all"); setSelected(row); }}>{name(row)}</button></th><td>{row.count.toLocaleString()}</td><td>{price(row.median)}</td><td>{price(row.mean)}</td>
       </tr>)}</tbody></table>

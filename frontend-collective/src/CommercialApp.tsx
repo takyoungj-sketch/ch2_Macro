@@ -15,6 +15,7 @@ import { fetchCollectiveMapResolveCodes } from "./api/mapClient";
 import { CH2_AI_ACTION_EVENT, type AiScreenAction } from "@ch2/ai-assistant/aiActions";
 import CommercialClusterTable, { clusterMatchesQuery } from "./components/CommercialClusterTable";
 import StatsTableExpandButton from "./components/StatsTableExpandButton";
+import ShareNotice from "./components/ShareNotice";
 import CommercialClusterDetailModal from "./components/CommercialClusterDetailModal";
 import CollectiveRegionMapHub, { type MapPanelMode } from "./components/CollectiveRegionMapHub";
 import CollapsibleLeftSidebar from "@ch2/macro-shell/CollapsibleLeftSidebar";
@@ -807,6 +808,7 @@ export default function CommercialApp() {
                     />
                   </label>
                 </div>
+                <ShareNotice className="mb-2" />
                 <CommercialClusterTable
                   items={clustersQ.data.items}
                   wide={tableWide}

@@ -1,6 +1,7 @@
 import type { RegionalProfileFeatures, YearlyMix, YearlyMixType } from "../types";
 import { DOMINANT_TYPE_APP, DOMINANT_TYPE_LABEL, deepLinkTo } from "../utils/deepLinks";
 import { formatAmountManwon, formatInt, formatPercent, formatUnitPrice } from "../utils/format";
+import { COLLECTIVE_SHARE_NOTICE } from "../constants/shareNotice";
 
 interface Props {
   regionLevel: string;
@@ -66,6 +67,12 @@ export default function DominantMarketCard({
             <PriceDistribution key={prefix} label={label} features={features} prefix={prefix} />
           ))}
         </div>
+      )}
+
+      {(dominant === "상가" || dominant === "공장") && (
+        <p className="mt-3 text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded px-2 py-1">
+          {COLLECTIVE_SHARE_NOTICE}
+        </p>
       )}
     </div>
   );
