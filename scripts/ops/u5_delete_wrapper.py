@@ -10,6 +10,7 @@ python scripts/ops/u5_delete_wrapper.py <명령> --label <라벨> --receipt <접
   release-preview | release --confirm <문구> [--service-started-at <시각>]   멈춘 AI 예약 풀기
   dry-run [--refund-from D] [--leave-open-ledger] [--post-fp F --comment-fp F]   삭제 미리보기
   execute --confirm <문구> --post-fp F --comment-fp F [--refund-from D] [--leave-open-ledger]
+  settle-open                                실행시작에 남은 이 접수를 서버 미리보기(읽기)로 확인해 완료·실패로 닫는다
   reapply                                    복원 뒤 재적용(delete --reapply --expect)
   recopy                                     원격 없음. 지금 장부로 암호화 사본과 ledger.sha만 다시 만든다
 
@@ -56,6 +57,7 @@ COPY_DIR = Path(r"G:\CH2_backup\deletion_ledger")
 KST = timezone(timedelta(hours=9))
 DUE_DAYS = 10
 UNVERIFIED = "미확인"  # 서버 식별(server_id·database) 대조를 통과하지 못한 출력의 막힘 사유에 붙인다
+SETTLE_WAIT = timedelta(minutes=10)  # 실행시작 뒤 이만큼 지나야 "회원이 있다"를 실패로 닫는다(SSH_TIMEOUT의 두 배)
 OPEN_OK = {"재적용 불필요(삭제 유지)", "커밋 확인"}
 _DESTINATION_FLAGS = ("--database-url", "--database", "--ip", "--host", "--destination")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{1,40}")
@@ -360,19 +362,22 @@ def _payload(raw, entry: dict, *, user_id: int | None = None, receipt: str | Non
 
 
 def _gate(config: dict, label: str, *, ledger: Path, marker: Path, known_hosts: Path,
-          block: str | None) -> dict:
-    """원격을 부르기 전 공통 조건. 통과하면 {"ok": True, "entry": ..., "args": ...}."""
+          block: str | None, settling: bool = False) -> dict:
+    """원격을 부르기 전 공통 조건. 통과하면 {"ok": True, "entry": ..., "args": ...}.
+
+    settling은 settle-open만 켠다: ledger_open과 copy_mismatch를 보지 않는다(나머지 조건은 같다).
+    """
     if "destination" in config:
         return {"ok": False, "reason": "operator_destination"}
     try:
         entry = _entry(config, label)
     except ValueError as exc:
         return {"ok": False, "reason": str(exc)}
-    if open_entries(ledger):
+    if not settling and open_entries(ledger):
         return {"ok": False, "reason": "ledger_open"}
     if block:
         return {"ok": False, "reason": block}
-    if ledger.exists() and not copy_matches(ledger, marker):
+    if not settling and ledger.exists() and not copy_matches(ledger, marker):
         return {"ok": False, "reason": "copy_mismatch"}
     if not known_hosts.is_file():
         return {"ok": False, "reason": "host_unpinned"}
@@ -582,6 +587,51 @@ def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
     }
 
 
+# ---------------------------------------------------------------- 실행시작 닫기
+
+def _started_at(ledger: Path, receipt: str, user_id: int) -> datetime | None:
+    """그 접수·회원의 마지막 실행시작 줄의 시각(UTC)."""
+    stamps = [r["stamp"] for r in _mine(ledger, receipt, user_id) if r["stage"] == "실행시작"]
+    try:
+        return datetime.strptime(stamps[-1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (IndexError, ValueError):
+        return None
+
+
+def settle_open(config: dict, label: str, *, receipt: str, user_id: int, ledger: Path, marker: Path,
+                known_hosts: Path, runner, now: datetime | None = None) -> dict:
+    """실행시작에 남은 접수 하나를 서버 미리보기(읽기만)로 확인해 완료·실패로 닫는다.
+
+    삭제는 한 트랜잭션이라 회원이 없으면(absent) 커밋된 것이고 있으면 안 된 것이다. verified인 출력만 쓴다.
+    미리보기는 잠금 없이 읽는다. ssh만 끊기고 서버의 삭제가 커밋 전이면 회원이 아직 보이므로,
+    "있다"는 실행시작에서 SETTLE_WAIT가 지난 뒤에만 실패로 적는다. absent는 되돌아오지 않으니 바로 적는다.
+    """
+    stages = stages_for(ledger, receipt, user_id)
+    block = None if stages and stages[-1] == "실행시작" else "not_open"
+    gate = _gate(config, label, ledger=ledger, marker=marker, known_hosts=known_hosts, block=block, settling=True)
+    if not gate.get("ok"):
+        return {"ok": False, "reason": gate["reason"], "written": False}
+    started = _started_at(ledger, receipt, user_id)
+    asked = now or datetime.now(timezone.utc)
+    payload, reason = _verified_payload(
+        call_remote(gate, label, "delete", receipt=receipt, user_id=user_id, extra=[], runner=runner))
+    if payload is None:
+        return {"ok": False, "reason": reason, "stage": "실행시작", "written": False}
+    gone = reason == "absent"
+    if not gone and (started is None or asked - started < SETTLE_WAIT):
+        return {"ok": False, "reason": "settle_too_early", "stage": "실행시작", "written": False,
+                "retry_at": (started + SETTLE_WAIT).astimezone(KST).isoformat() if started else None}
+    stage = "완료" if gone else "실패"
+    detail = "settled absent" if gone else f"settled present {reason}"
+    try:
+        append_stage(ledger, receipt, user_id, stage, gone, detail)
+    except OSError:
+        return {"ok": False, "reason": "ledger_write_failed", "stage": "실행시작", "written": False}
+    except ValueError:  # 묻는 사이에 다른 창이 이 접수를 닫았다
+        return {"ok": False, "reason": "not_open", "written": False}
+    return {"ok": True, "reason": detail, "stage": stage, "committed": gone, "written": True}
+
+
 # ---------------------------------------------------------------- 재적용
 
 def _verified_payload(checked) -> tuple[dict | None, str]:
@@ -692,6 +742,7 @@ def status_of(ledger: Path, receipt: str, user_id: int, *, now: datetime | None 
         "ok": True, "reason": "status", "receipt": receipt, "user_id": user_id, **dates,
         "overdue": bool(due and today_kst(now) > due),
         "stage": stages[-1] if stages else None,
+        "open": bool(stages and stages[-1] == "실행시작"),
         "stop": ({"detail": stops[-1]["detail"], "committed": stops[-1]["committed"], "at": stops[-1]["stamp"]}
                  if stops else None),
         "removed_keys": len(removed_keys(ledger, receipt, user_id)),
@@ -725,7 +776,7 @@ class _QuietParser(argparse.ArgumentParser):
 COMMANDS = (
     "confirm-identity", "approve", "withdraw", "pin-host", "status",
     "stop-preview", "stop", "release-preview", "release", "dry-run", "execute", "reapply",
-    "recopy",
+    "recopy", "settle-open",
 )
 
 
@@ -889,6 +940,12 @@ def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=No
 
     common = dict(receipt=args.receipt, user_id=args.user, ledger=ledger, marker=marker, known_hosts=known,
                   runner=run)
+    if args.command == "settle-open":
+        result = settle_open(config, args.label, now=now, **common)
+        result.update(copied_after_write(result.pop("written")))
+        if result.get("copied") is False:
+            result.update(ok=False, reason="copy_failed")  # 줄은 남는다. recopy로 맞춘다
+        return _print(result)
     if args.command == "stop-preview":
         result = preview(config, args.label, "stop", extra=[],
                          block=identity_block(stages_for(ledger, args.receipt, args.user)), **common)

@@ -843,6 +843,177 @@ def test_recopy_works_while_the_ledger_is_open_and_keeps_it_open(box):
     assert box.run("dry-run")[1]["reason"] == "ledger_open"
 
 
+# ---------------------------------------------------------------- P6C. settle-open(실행시작 닫기)
+
+def _later(minutes=11):
+    return datetime.now(timezone.utc) + timedelta(minutes=minutes)
+
+
+def _opened(box, receipt="R1", user=7):
+    """execute의 답을 못 읽은 꼴: 실행시작에 남고 사본·표식은 어긋나 있다."""
+    if not W.stages_for(box.ledger, receipt, user):
+        for stage in ("본인확인완료", "삭제승인"):
+            W.append_stage(box.ledger, receipt, user, stage, False)
+    W.append_stage(box.ledger, receipt, user, "실행시작", False)
+
+
+def _absent(**extra):
+    return _server("delete", **{"ok": False, "reason": "absent", "blocks": ["absent"], **extra})
+
+
+def test_settle_absent_closes_as_done_even_right_away(box):
+    _opened(box)
+    assert box.run("dry-run")[1]["reason"] == "ledger_open" and not W.copy_matches(box.ledger, box.marker)
+    fake = Fake(box.ledger, _absent())
+    code, body = box.run("settle-open", runner=fake)
+    assert code == 0 and body == {"ok": True, "reason": "settled absent", "stage": "완료", "committed": True,
+                                  "copied": True}
+    assert _parts(fake.remotes[0])[2:] == ["delete", "--user", "7", "--receipt", "R1", "--label", "prod",
+                                           "--machine-id-file", "/etc/machine-id"]
+    row = box.lines()[-1]
+    assert (row["stage"], row["committed"], row["detail"]) == ("완료", "true", "settled absent")
+    assert W.copy_matches(box.ledger, box.marker) and box.gpg.read_bytes() == box.ledger.read_bytes()
+    assert [t["stage"] for t in W.reapply_targets(box.ledger)] == ["완료"]
+    box.ready(receipt="R2", user=8)  # 다른 접수가 다시 돈다
+    preview = _delete_preview(user_id=8, receipt="R2")
+    assert box.run("dry-run", receipt="R2", user=8, runner=Fake(box.ledger, preview))[0] == 0
+
+
+@pytest.mark.parametrize("output,reason", [
+    (_server("delete", confirm="삭제 X"), "ready"),
+    (_server("delete", ok=False, reason="payment_open", blocks=["payment_open"]), "payment_open"),
+    (_server("delete", ok=False, reason="substitute_account", blocks=["substitute_account"]), "substitute_account"),
+])
+def test_settle_present_closes_as_failed_and_execute_runs_again(box, output, reason):
+    _opened(box)
+    code, body = box.run("settle-open", runner=Fake(box.ledger, output), now=_later())
+    assert code == 0 and body["stage"] == "실패" and body["committed"] is False and body["copied"] is True
+    row = box.lines()[-1]
+    assert (row["stage"], row["committed"], row["detail"]) == ("실패", "false", f"settled present {reason}")
+    assert W.reapply_targets(box.ledger) == []
+    fake = Fake(box.ledger, _delete_preview(), _delete_preview(committed=True, reason="deleted", confirm=None))
+    code, body = box.run("execute", "--confirm", NASTY, "--post-fp", FP_A, "--comment-fp", FP_B, runner=fake)
+    assert code == 0 and body["stage"] == "완료"
+
+
+def test_settle_present_waits_ten_minutes_from_the_last_start(box):
+    """서버의 삭제가 아직 커밋 전이면 회원이 보인다. 그 사이의 "있다"로 닫지 않는다."""
+    old = "2026-01-01T00:00:00Z"  # 오래전에 실패로 끝난 첫 시도. 이 시각으로 재면 안 된다
+    box.ledger.write_text("".join(f"R1\t7\t{old}\t{stage}\tfalse\t\n" for stage in
+                                  ("본인확인완료", "삭제승인", "실행시작", "실패")), encoding="utf-8")
+    _opened(box)
+    before = box.ledger.read_bytes()
+    for now in (None, _later(9), _later(-60)):  # 방금 / 9분 뒤 / PC 시계가 뒤로 감
+        code, body = box.run("settle-open", runner=Fake(box.ledger, _server("delete")), now=now)
+        assert code == 2 and body["reason"] == "settle_too_early" and body["stage"] == "실행시작"
+        assert datetime.fromisoformat(body["retry_at"]) > datetime.now(timezone.utc)
+    assert box.ledger.read_bytes() == before
+    assert box.run("settle-open", runner=Fake(box.ledger, _server("delete")), now=_later())[1]["stage"] == "실패"
+
+
+@pytest.mark.parametrize("output,reason", [
+    ({"ok": False, "reason": "absent", "committed": False}, "absent 미확인"),
+    (_only_server(ok=False, reason="absent", committed=False), "absent 미확인"),
+    ({"ok": False, "reason": "absent", "database": DATABASE}, "absent 미확인"),
+    ({"ok": False, "reason": "absent", "verified": True}, "absent 미확인"),
+    ({"ok": False, "reason": "busy", "committed": False}, "busy 미확인"),
+    (json.dumps(_absent()) + "\nlog", "remote_unreadable"),
+    (json.dumps(_absent()) + "\n" + json.dumps(_absent()), "remote_unreadable"),
+    ("", "remote_unreadable"),
+    (_absent(server_id="otherserver1"), "machine_id_mismatch"),
+    (_absent(database="ch2_other"), "database_mismatch"),
+    (_absent(user_id=8), "remote_mismatch"),
+    (_absent(receipt="R2"), "remote_mismatch"),
+])
+def test_settle_without_a_verified_answer_writes_nothing(box, output, reason):
+    _opened(box)
+    before = box.ledger.read_bytes()
+    code, body = box.run("settle-open", runner=Fake(box.ledger, output), now=_later())
+    assert code == 2 and body == {"ok": False, "reason": reason, "stage": "실행시작"}
+    assert box.ledger.read_bytes() == before and not box.marker.exists() and not box.gpg.exists()
+
+
+def test_settle_refuses_entries_that_are_not_open_without_calling(box):
+    assert box.run("settle-open")[1] == {"ok": False, "reason": "not_open"}  # 장부 없음
+    assert not box.ledger.exists()
+    _opened(box, "R9", 9)  # 다른 접수가 열려 있어도 아래 접수는 열린 것이 아니다
+    box.ready()
+    box.ready(approve=False, receipt="R2", user=8)
+    assert box.run("withdraw", receipt="R2", user=8)[0] == 0
+    _done(box.ledger, "R3", 10)
+    before = box.ledger.read_bytes()
+    for receipt, user in (("R1", 7), ("R2", 8), ("R3", 10), ("R404", 7), ("R9", 7), ("R1", 9)):
+        assert box.run("settle-open", receipt=receipt, user=user)[1] == {"ok": False, "reason": "not_open"}
+    assert box.ledger.read_bytes() == before
+
+
+def test_settle_sees_through_record_lines_and_status_shows_open(box):
+    box.ready()
+    assert box.run("status")[1]["open"] is False
+    _opened(box)
+    for kind, detail in (("청구중단", "stopped 11:removed:0123456789ab"), ("막힘", "delete busy")):
+        W.append_record(box.ledger, "R1", 7, kind, False, detail)
+    assert box.run("status")[1]["open"] is True
+    assert box.run("settle-open", runner=Fake(box.ledger, _absent()))[1]["stage"] == "완료"
+    assert box.run("status")[1]["open"] is False
+    W.append_record(box.ledger, "R1", 7, "막힘", False, "delete busy")
+    assert box.run("settle-open")[1]["reason"] == "not_open"
+
+
+def test_settle_closes_one_entry_at_a_time(box):
+    _opened(box)
+    _opened(box, "R2", 8)
+    before = box.ledger.read_bytes()
+    assert box.run("settle-open", runner=Fake(box.ledger, _absent()))[1]["stage"] == "완료"
+    added = box.ledger.read_bytes()[len(before):].decode("utf-8")
+    assert box.ledger.read_bytes().startswith(before) and added.count("\n") == 1 and added.startswith("R1\t7\t")
+    assert W.stages_for(box.ledger, "R2", 8)[-1] == "실행시작"
+    for command in ("dry-run", "stop-preview", "release-preview"):
+        assert box.run(command)[1]["reason"] == "ledger_open"
+    answer = _absent(user_id=8, receipt="R2")
+    assert box.run("settle-open", receipt="R2", user=8, runner=Fake(box.ledger, answer))[0] == 0
+    assert W.open_entries(box.ledger) == []
+
+
+def test_settle_copy_failure_keeps_the_line_and_recopy_repairs(box):
+    _opened(box)
+    code, body = box.run("settle-open", runner=Fake(box.ledger, _absent()), encrypt=_refuse)
+    assert code == 2 and body["reason"] == "copy_failed" and body["stage"] == "완료" and body["copied"] is False
+    assert box.lines()[-1]["detail"] == "settled absent"
+    box.ready(receipt="R2", user=8)  # 여기서 사본이 맞춰진다. 다시 어긋나게 만든다
+    assert box.run("stop-preview", receipt="R2", user=8, encrypt=_refuse,
+                   runner=Fake(box.ledger, _server("stop", ok=False, reason="busy", user_id=8, receipt="R2"))
+                   )[1]["copied"] is False
+    assert box.run("dry-run", receipt="R2", user=8)[1]["reason"] == "copy_mismatch"
+    assert box.run("recopy", receipt=None, user=None)[0] == 0
+    preview = _delete_preview(user_id=8, receipt="R2")
+    assert box.run("dry-run", receipt="R2", user=8, runner=Fake(box.ledger, preview))[0] == 0
+
+
+def test_settle_keeps_every_other_gate(box):
+    _opened(box)
+    assert box.run("settle-open", label="nope")[1]["reason"] == "unknown_label"
+    for extra in (["--confirm", "x"], ["--leave-open-ledger"], ["--refund-from", "2026-12-18"], ["--force"],
+                  ["--post-fp", FP_A, "--comment-fp", FP_B], ["--received", "2026-12-18"]):
+        assert box.run("settle-open", *extra)[1]["reason"] == "bad_arguments"
+    assert box.run("settle-open", "--host", "x")[1]["reason"] == "destination_argument"
+    known = box.ledger.parent / "known_hosts_prod"
+    known.rename(known.with_name("moved"))
+    assert box.run("settle-open")[1]["reason"] == "host_unpinned"
+    assert W.stages_for(box.ledger, "R1", 7)[-1] == "실행시작"
+
+
+def test_settle_does_not_overwrite_a_close_made_while_asking(box):
+    _opened(box)
+
+    def other_window(parts):
+        W.append_stage(box.ledger, "R1", 7, "완료", True, "deleted")
+        return _server("delete")
+
+    assert box.run("settle-open", runner=Fake(box.ledger, other_window), now=_later())[1]["reason"] == "not_open"
+    assert W.stages_for(box.ledger, "R1", 7)[-1] == "완료"
+
+
 # ---------------------------------------------------------------- 7. 끝에서 끝까지(격리 PostgreSQL)
 
 try:  # 격리 DB 픽스처를 P6A 시험에서 그대로 가져온다(같은 마이그레이션, 같은 토스 대역)
@@ -963,3 +1134,126 @@ def test_end_to_end_paid_member_stop_delete_and_reapply(engine, toss, machine, b
             for argv, code, body in outputs
         ) + "\n", encoding="utf-8")
         Path(dump + ".ledger").write_bytes(box.ledger.read_bytes())
+
+
+class _RealSsh:
+    """가짜 ssh. 실제 스크립트를 부르되 반영(--apply)의 답을 버리거나(lost) 아예 보내지 않는다(unsent)."""
+
+    def __init__(self, engine, machine, box):
+        from app.platform.free_delete import machine_hash12
+
+        with engine.connect() as conn:
+            database = str(conn.execute(text("SELECT current_database()")).scalar())
+        config = {"labels": {"TEST": {
+            "ip": IP, "host_key_fingerprint": "SHA256:example", "ssh_user": "ubuntu",
+            "machine_id_hash12": machine_hash12(str(machine)), "database_name": database,
+        }}}
+        (box.ledger.parent / "wrapper.json").write_text(json.dumps(config), encoding="utf-8")
+        (box.ledger.parent / "known_hosts_TEST").write_text(f"{IP} ssh-ed25519 AAAA\n", encoding="utf-8")
+        self.machine, self.box, self.mode, self.log, self.applied = machine, box, "", [], 0
+
+    def __call__(self, args):
+        parts = _parts(args[-1])
+        apply = "--apply" in parts
+        self.applied += apply
+        if apply and self.mode == "unsent":
+            return {"stdout": ""}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            p6a.script.main([str(self.machine) if part == "/etc/machine-id" else part for part in parts[2:]])
+        return {"stdout": "" if apply and self.mode == "lost" else out.getvalue()}
+
+    def step(self, *argv, user, now=None):
+        code, body = self.box.run(*argv, runner=self, label="TEST", receipt="D-0001", user=user, now=now)
+        shown = {k: body[k] for k in ("ok", "reason", "stage", "committed", "copied", "open", "open_service")
+                 if k in body}
+        self.log.append(f"{argv[0]} exit={code} {json.dumps(shown, ensure_ascii=False)}")
+        return code, body
+
+    def execute(self, user):
+        preview = self.step("dry-run", user=user)[1]
+        assert preview["reason"] == "ready"
+        return self.step("execute", "--confirm", preview["confirm"], "--post-fp", preview["post_fp"],
+                         "--comment-fp", preview["comment_fp"], user=user)
+
+    def dump(self, name):
+        target = os.environ.get("P6C_DEMO_OUT", "").strip()
+        if target:
+            Path(target, name).write_text("\n".join(self.log) + "\n\n"
+                                          + self.box.ledger.read_text(encoding="utf-8"), encoding="utf-8")
+
+
+def _users(eng, uid):
+    with eng.connect() as conn:
+        return conn.execute(text("SELECT count(*) FROM users WHERE id=:u"), {"u": uid}).scalar()
+
+
+@pytest.mark.skipif(p6a is None, reason="P6A 시험 모듈 없음")
+def test_end_to_end_lost_answer_settles_as_done_and_reapplies(engine, toss, machine, box, monkeypatch):
+    uid = 601
+    p6a._user(engine, uid)
+    backup = _snapshot(engine, uid)
+    ssh = _RealSsh(engine, machine, box)
+    for command in ("confirm-identity", "approve"):
+        assert ssh.step(command, user=uid)[0] == 0
+    ssh.mode = "lost"
+    code, body = ssh.execute(uid)
+    assert code == 2 and body["stage"] == "실행시작" and _users(engine, uid) == 0
+    ssh.mode = ""
+    assert ssh.step("status", user=uid)[1]["open"] is True
+    assert ssh.step("dry-run", user=uid)[1]["reason"] == "ledger_open"
+    applied = ssh.applied
+    code, body = ssh.step("settle-open", user=uid)
+    assert code == 0 and body["stage"] == "완료" and ssh.applied == applied
+    _restore(engine, backup)
+    assert _users(engine, uid) == 1
+    p6a._billing(monkeypatch, "paused")
+    code, body = ssh.step("reapply", user=uid)
+    assert code == 0 and body["open_service"] is True and body["rows"][0]["class"] == "커밋 확인"
+    assert _users(engine, uid) == 0
+    ssh.dump("demo_a.txt")
+
+
+@pytest.mark.skipif(p6a is None, reason="P6A 시험 모듈 없음")
+def test_end_to_end_unsent_delete_settles_as_failed_and_runs_again(engine, toss, machine, box):
+    uid = 602
+    p6a._user(engine, uid)
+    ssh = _RealSsh(engine, machine, box)
+    for command in ("confirm-identity", "approve"):
+        assert ssh.step(command, user=uid)[0] == 0
+    ssh.mode = "unsent"
+    assert ssh.execute(uid)[1]["stage"] == "실행시작" and _users(engine, uid) == 1
+    ssh.mode = ""
+    assert ssh.step("settle-open", user=uid)[1]["reason"] == "settle_too_early"
+    code, body = ssh.step("settle-open", user=uid, now=_later())
+    assert code == 0 and body["stage"] == "실패" and body["reason"] == "settled present ready"
+    assert _users(engine, uid) == 1 and ssh.applied == 1
+    code, body = ssh.execute(uid)
+    assert code == 0 and body["stage"] == "완료" and _users(engine, uid) == 0
+    ssh.dump("demo_b.txt")
+
+
+@pytest.mark.skipif(p6a is None, reason="P6A 시험 모듈 없음")
+def test_end_to_end_settle_during_the_uncommitted_delete_does_not_close(engine, toss, machine, box, monkeypatch):
+    """회원 행을 지우고 커밋하기 직전에 settle-open을 부른다. 서버는 식별과 함께 ready를 준다."""
+    uid = 603
+    p6a._user(engine, uid)
+    ssh = _RealSsh(engine, machine, box)
+    for command in ("confirm-identity", "approve"):
+        assert ssh.step(command, user=uid)[0] == 0
+    seen = []
+
+    def step(name):
+        if name == "user_deleted":
+            raw = ssh([f"ubuntu@{IP}", W.remote_command("TEST", "delete", receipt="D-0001", user_id=uid)])
+            seen.append(json.loads(raw["stdout"]))
+            seen.append(ssh.step("settle-open", user=uid)[1])
+
+    monkeypatch.setattr(p6a.pd, "_step", step)
+    ssh.mode = "lost"
+    assert ssh.execute(uid)[1]["stage"] == "실행시작"
+    assert seen[0]["reason"] == "ready" and seen[0]["server_id"] and seen[0]["database"]
+    assert seen[1]["reason"] == "settle_too_early"
+    assert _users(engine, uid) == 0
+    assert ssh.step("settle-open", user=uid)[1]["stage"] == "완료"
+    ssh.dump("demo_c.txt")
