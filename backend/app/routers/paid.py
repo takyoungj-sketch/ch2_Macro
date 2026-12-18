@@ -2005,7 +2005,19 @@ def _fetch_matrix_cell_filtered_transactions(
         trait_join = """
         LEFT JOIN land_transaction_trait_link tl
           ON tl.transaction_hash = lt.transaction_hash"""
+    # IMP-036: 칸 행을 먼저 확정(MATERIALIZED)한 뒤 지역 이름을 붙인다. 합치면 플래너가 칸 행 수를
+    # 1건으로 잘못 보고 칸 행마다 region_codes 전체를 훑는다(청주 칸 약 18초 → 0.3초).
     tx_sql = f"""
+        WITH cell AS MATERIALIZED (
+            SELECT lt.id, lt.contract_year, lt.contract_month, lt.contract_date,
+                   lt.is_partial_ownership, lt.beopjungri_code, lt.lot_display,
+                   lt.land_category_resolved, lt.zone_type_resolved,
+                   lt.partial_ownership_label, lt.deal_type, lt.area_sqm,
+                   lt.total_price_10k, lt.unit_price_per_sqm, lt.road_condition,
+                   lt.transaction_hash
+            FROM land_transactions_resolved lt
+            WHERE {merged_where}
+        )
         SELECT lt.id, lt.contract_year, lt.contract_month, lt.contract_date, lt.is_partial_ownership,
                ({code_expr}) AS beopjungri_code,
                TRIM(BOTH FROM COALESCE(rc.sigungu_name::text, '')) AS sigungu_name,
@@ -2023,10 +2035,9 @@ def _fetch_matrix_cell_filtered_transactions(
                TRIM(BOTH FROM COALESCE(lt.road_condition::text, '')) AS road_condition
                {zone_sql}
                {trait_sql}
-        FROM land_transactions_resolved lt
+        FROM cell lt
         {join_sql}
         {trait_join}
-        WHERE {merged_where}
         ORDER BY lt.contract_year ASC, lt.contract_month ASC, lt.id ASC
         """
     rows = _paid_execute(db, tx_sql, dict(merged_params)).fetchall()
