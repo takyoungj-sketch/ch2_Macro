@@ -546,30 +546,32 @@ def test_reapply_deletes_a_restored_user(db, tmp_path, monkeypatch):
     for stage, committed in (("본인확인완료", False), ("삭제승인", False), ("실행시작", False), ("완료", True)):
         wrapper.append_stage(ledger, "R10", 10, stage, committed)
     before = ledger.read_bytes()
+    from app.platform.free_delete import machine_hash12
+
     config = {"labels": {"TEST": {
         "ip": "203.0.113.10", "host_key_fingerprint": "SHA256:example-prod-fingerprint",
-        "machine_id_hash12": "exampleprod01", "database_name": name,
+        "machine_id_hash12": machine_hash12(str(machine)), "database_name": name,
     }}}
     (root / "wrapper.json").write_text(json.dumps(config), encoding="utf-8")
     monkeypatch.setenv("U5_LEDGER_DIR", str(root))
     monkeypatch.setenv("U5_WRAPPER_CONFIG", str(root / "wrapper.json"))
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "platform_paid_delete.py"
+    script_spec = importlib.util.spec_from_file_location("platform_paid_delete_pg", script_path)
+    script = importlib.util.module_from_spec(script_spec)
+    script_spec.loader.exec_module(script)
     calls = []
 
     def runner(args):
+        # 가짜 ssh: 조립된 원격 문자열을 셸처럼 나눠 실제 P6 스크립트를 이 시험 DB(U5_TEST_DATABASE_URL)로 부른다.
         remote = args[-1]
         calls.append(remote)
         parts = shlex.split(remote.split("&&", 1)[1])
-
-        def flag(key):
-            return parts[parts.index(key) + 1]
-
-        result = delete_account(
-            db, user_id=int(flag("--user")), receipt=flag("--receipt"), label=flag("--label"),
-            database_name=name, phrase=flag("--phrase"), execute="--execute" in parts,
-            post_fp=flag("--post-fp"), comment_fp=flag("--comment-fp"),
-            machine_id_file=str(machine), now=NOW,
-        )
-        return {"stdout": json.dumps(result)}
+        assert parts[:2] == [".venv/bin/python", "scripts/platform_paid_delete.py"]
+        argv = [str(machine) if part == "/etc/machine-id" else part for part in parts[2:]]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            script.main(argv)
+        return {"stdout": out.getvalue()}
 
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -579,17 +581,15 @@ def test_reapply_deletes_a_restored_user(db, tmp_path, monkeypatch):
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(raw)
 
-        code = wrapper.main(
-            ["reapply", "--label", "TEST", "--post-fp", post_fp, "--comment-fp", comment_fp],
-            runner=runner, encrypt=save, copy_root=copies,
-        )
+        code = wrapper.main(["reapply", "--label", "TEST"], runner=runner, encrypt=save, copy_root=copies)
     body = json.loads(buf.getvalue())
     assert code == 0 and body["open_service"] is True
     assert body["rows"][0]["class"] == "커밋 확인" and body["rows"][0]["committed"] is True
-    assert "--execute" not in calls[0] and "--execute" in calls[1]
+    assert "--apply" not in calls[0] and "--apply" in calls[1]
+    assert all("u5_free_delete" not in call and "--reapply" in call for call in calls)
     assert ledger.read_bytes() == before
     report = next(root.glob("reapply_*.txt")).read_text(encoding="utf-8")
-    assert "R10\t10\t커밋 확인\ttrue" in report
+    assert "R10\t10\t커밋 확인\ttrue\tdeleted" in report
     with db.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM users WHERE id=10")).scalar() == 0
         for table in ("posts", "comments", "ai_allowance_accounts", "ai_allowance_requests"):
