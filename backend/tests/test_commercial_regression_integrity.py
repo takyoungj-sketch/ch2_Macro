@@ -310,14 +310,12 @@ def test_no_blank_design_matrix_unchanged():
     assert ref == "12m미만" and cats == sorted(cats)
 
 
-def test_single_real_category_with_blank_gets_unknown_dummy():
+def test_single_real_category_with_blank_drops_variable_like_before():
     df = _road_df(blank_n=6, cats=("25m미만",), counts=(30,))
-    part, _, cats, ref = engine._add_cat_dummies(df, "road_width_label", "roadw", lambda c: c)
-    assert list(part.columns) == ["roadw_미상"] and cats == ["25m미만"] and ref == "25m미만"
-    none_blank = _road_df(blank_n=0, cats=("25m미만",), counts=(30,))
-    assert engine._add_cat_dummies(none_blank, "road_width_label", "roadw", lambda c: c)[0].empty
-    all_blank = none_blank.assign(road_width_label=None)
-    assert engine._add_cat_dummies(all_blank, "road_width_label", "roadw", lambda c: c)[0].empty
+    part, labels, cats, ref = engine._add_cat_dummies(df, "road_width_label", "roadw", lambda c: c)
+    assert part.empty and labels == {} and cats == [] and ref is None
+    for variant in (df.assign(road_width_label=None), df[df.road_width_label.notna()]):
+        assert engine._add_cat_dummies(variant, "road_width_label", "roadw", lambda c: c)[0].empty
 
 
 def test_rare_unknown_warning_and_no_unknown_in_predict_options():
@@ -336,3 +334,24 @@ def test_rare_unknown_warning_and_no_unknown_in_predict_options():
     many = _road_df(blank_n=9)
     _, _, _, resp2 = engine._run_regression_core(many, req, is_shop=True)
     assert not any("미상 범주가 적습니다" in w for w in resp2.warnings)
+
+
+def test_unknown_column_fully_explained_by_other_columns_is_dropped():
+    df = _road_df(blank_n=12)
+    # 빈칸 거래가 곧 특정 용도지역 거래라서 「미상」 열이 zone 더미와 똑같다.
+    df["zone_type"] = np.where(df.road_width_label.isna(), "공업", "상업")
+    req = _road_req()
+    req.variables.zone_type = True
+    _, X, meta, resp = engine._run_regression_core(df, req, is_shop=True)
+    assert "roadw_미상" not in X.columns and "zone_상업" in X.columns
+    assert any("「미상」 열이 다른 열로 모두 설명" in w and "roadw_미상" in w for w in resp.warnings)
+    out = engine.predict_commercial_regression(df, req, CommercialRegressionPredictInputs(
+        gross_area=85, building_age=10, zone_type="상업", road_width_label="8m미만"), is_shop=True)
+    assert out["y_hat"] > 0
+
+
+def test_unknown_column_kept_when_it_adds_information():
+    df = _road_df(blank_n=12)
+    _, X, _, resp = engine._run_regression_core(df, _road_req(), is_shop=True)
+    assert "roadw_미상" in X.columns
+    assert not any("모두 설명" in w for w in resp.warnings)
