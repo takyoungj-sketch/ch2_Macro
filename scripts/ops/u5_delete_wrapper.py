@@ -16,6 +16,7 @@ python scripts/ops/u5_delete_wrapper.py <명령> --label <라벨> --receipt <접
 
 서버에서는 backend/scripts/platform_paid_delete.py만 부른다. 확인 문구는 래퍼가 만들지 않는다:
 미리보기 출력의 confirm을 운영자가 --confirm으로 그대로 넘기고, 래퍼는 고치지 않고 --apply --confirm으로 전달한다.
+접속 키(labels.<라벨>.identity_file)와 gpg 실행 파일(gpg_path)은 wrapper.json의 선택 칸으로만 받는다(절대 경로).
 IP, 호스트, DB URL을 받는 인자는 없다. 서버에서 스크립트를 래퍼 없이 실행하는 것은 런북에서 금지한다.
 
 삭제 장부 한 줄: 접수 \\t 회원 \\t 시각 \\t 단계 \\t committed \\t detail
@@ -90,11 +91,23 @@ def _entry(config: dict, label: str) -> dict:
     return entry
 
 
+def identity_file_block(entry: dict) -> str | None:
+    """설정에 접속 키 파일이 적혀 있는데 쓸 수 없으면 거절. 있는지만 본다(읽지 않고, 경로를 출력하지 않는다)."""
+    raw = entry.get("identity_file")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not Path(raw).is_absolute() or not Path(raw).is_file():
+        return "identity_missing_file"
+    return None
+
+
 def ssh_args(entry: dict, known_hosts: Path) -> list[str]:
+    identity = entry.get("identity_file")
     return [
         "ssh",
         "-o", "StrictHostKeyChecking=yes",
         "-o", f"UserKnownHostsFile={known_hosts}",
+        *(["-i", identity, "-o", "IdentitiesOnly=yes"] if identity is not None else []),
         f"{entry.get('ssh_user', 'ubuntu')}@{entry['ip']}",
     ]
 
@@ -381,6 +394,9 @@ def _gate(config: dict, label: str, *, ledger: Path, marker: Path, known_hosts: 
         return {"ok": False, "reason": "copy_mismatch"}
     if not known_hosts.is_file():
         return {"ok": False, "reason": "host_unpinned"}
+    missing = identity_file_block(entry)
+    if missing:
+        return {"ok": False, "reason": missing}
     args = ssh_args(entry, known_hosts)
     host = args[-1].split("@", 1)[-1]
     if host != entry["ip"] or "StrictHostKeyChecking=yes" not in args:
@@ -868,8 +884,8 @@ def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=No
     known = root / f"known_hosts_{args.label}"
     gpg = copies / "ledger.txt.gpg"
     run = runner or _ssh
-    enc = encrypt or _encrypt
     config = load_config(config_path)
+    enc = encrypt or _encryptor(config)
 
     def copied_after_write(written: bool) -> dict:
         # 장부에 줄을 쓴 뒤에는 언제나 암호화 사본과 지문 표식을 갱신한다.
@@ -911,6 +927,9 @@ def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=No
             entry = _entry(config, args.label)
         except ValueError as exc:
             return _print({"ok": False, "reason": str(exc)})
+        missing = identity_file_block(entry)
+        if missing:
+            return _print({"ok": False, "reason": missing})
         # 호스트 키가 고정되지 않았으면 ssh(StrictHostKeyChecking=yes)가 실패한다 → 건마다 remote_unreadable → 막힘.
         gate = {"entry": entry, "args": ssh_args(entry, known)}
 
@@ -1019,10 +1038,24 @@ def _gpg_path(path: Path) -> str:
     return f"/{drive}{rest}"
 
 
-def _encrypt(raw: bytes, dest: Path) -> None:
+def _encryptor(config: dict):
+    """gpg_path가 없으면 _encrypt 그대로(PATH의 gpg). 있으면 그 실행 파일로. 못 쓰면 암호화 실패(copy_failed)."""
+    program = config.get("gpg_path")
+    if program is None:
+        return _encrypt
+
+    def encrypt(raw: bytes, dest: Path) -> None:
+        if not isinstance(program, str) or not Path(program).is_absolute() or not Path(program).is_file():
+            raise OSError("gpg_path")
+        _encrypt(raw, dest, program)
+
+    return encrypt
+
+
+def _encrypt(raw: bytes, dest: Path, program: str = "gpg") -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        ["gpg", "--batch", "--yes", "-e", "-r", "ch2-platform-backup-2026", "--output", _gpg_path(dest)],
+        [program, "--batch", "--yes", "-e", "-r", "ch2-platform-backup-2026", "--output", _gpg_path(dest)],
         input=raw, check=True,
     )
 

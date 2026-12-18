@@ -1014,6 +1014,147 @@ def test_settle_does_not_overwrite_a_close_made_while_asking(box):
     assert W.stages_for(box.ledger, "R1", 7)[-1] == "완료"
 
 
+# ---------------------------------------------------------------- P6C 보충. wrapper.json 선택 칸(identity_file·gpg_path)
+
+def _configure(box, *, gpg_path=None, **prod):
+    path = box.ledger.parent / "wrapper.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["labels"]["prod"].update(prod)
+    config["gpg_path"] = gpg_path
+    if gpg_path is None:
+        del config["gpg_path"]
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+
+def _key_file(tmp_path):
+    key = tmp_path / "접속 키" / "my key.pem"  # 공백·한글이 든 경로. 내용은 가짜다
+    key.parent.mkdir()
+    key.write_text("SECRET-identity-marker", encoding="utf-8")
+    return key
+
+
+def _plain_args(box):
+    return ["ssh", "-o", "StrictHostKeyChecking=yes", "-o",
+            f"UserKnownHostsFile={box.ledger.parent / 'known_hosts_prod'}", f"ubuntu@{IP}"]
+
+
+_REMOTE_STEPS = (  # 원격을 부르는 명령 전부와 그 답(반영은 앞 미리보기까지 둘)
+    (("stop-preview",), [_server("stop")]),
+    (("stop", "--confirm", "x"), [_server("stop", reason="stopped")]),
+    (("release-preview",), [_server("release-stuck")]),
+    (("release", "--confirm", "x"), [_server("release-stuck", reason="released", released=1, committed=True)]),
+    (("dry-run",), [_server("delete")]),
+    (("execute", "--confirm", "x", "--post-fp", FP_A, "--comment-fp", FP_B),
+     [_server("delete", confirm="x"), _server("delete", reason="state_changed", ok=False)]),
+    (("execute", "--confirm", "x", "--post-fp", FP_A, "--comment-fp", FP_B), [_server("delete", confirm="x"), ""]),
+    (("settle-open",), [_server("delete", ok=False, reason="absent")]),
+    (("reapply",), [_server("delete", confirm="x", post_fp=FP_A, comment_fp=FP_B),
+                    _server("delete", reason="deleted", committed=True)]),
+)
+
+
+@pytest.mark.parametrize("with_key", [False, True])
+def test_identity_file_goes_to_every_ssh_call_and_nowhere_else(box, tmp_path, with_key):
+    key = _key_file(tmp_path)
+    expected = _plain_args(box)
+    if with_key:
+        _configure(box, identity_file=str(key))
+        expected[-1:-1] = ["-i", str(key), "-o", "IdentitiesOnly=yes"]
+    box.ready()
+    shown = ""
+    for argv, answers in _REMOTE_STEPS:
+        fake = Fake(box.ledger, *answers)
+        shown += json.dumps(box.run(*argv, runner=fake)[1], ensure_ascii=False)
+        assert len(fake.calls) == len(answers), argv
+        assert all(call[:-1] == expected for call in fake.calls), argv
+        assert all("key.pem" not in remote for remote in fake.remotes)
+    shown += json.dumps(box.run("status")[1], ensure_ascii=False)
+    files = [p for p in [*box.ledger.parent.iterdir(), *box.gpg.parent.iterdir()] if p.name != "wrapper.json"]
+    assert any(p.name.startswith("reapply_") for p in files)
+    for text_out in (shown, *(p.read_text(encoding="utf-8") for p in files)):
+        assert "key.pem" not in text_out and "접속 키" not in text_out and "SECRET-identity" not in text_out
+
+
+@pytest.mark.parametrize("kind", ["missing", "relative", "folder", "empty", "number"])
+def test_unusable_identity_file_stops_before_any_remote_call(box, tmp_path, monkeypatch, kind):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "key.pem").write_text("x", encoding="utf-8")
+    value = {"missing": str(tmp_path / "none.pem"), "relative": "key.pem", "folder": str(tmp_path),
+             "empty": "", "number": 3}[kind]
+    box.ready()
+    _configure(box, identity_file=value)
+    before = box.ledger.read_bytes()
+    for argv, _answers in _REMOTE_STEPS:
+        if argv[0] != "settle-open":
+            assert box.run(*argv)[1]["reason"] == "identity_missing_file"
+    assert box.ledger.read_bytes() == before
+    _opened(box)
+    assert box.run("settle-open")[1]["reason"] == "identity_missing_file"
+    assert not list(box.ledger.parent.glob("reapply_*"))
+
+
+def test_identity_file_keeps_the_host_and_server_checks(box, tmp_path):
+    _configure(box, identity_file=str(_key_file(tmp_path)))
+    box.ready()
+    wrong = _server("delete", server_id="otherserver1")
+    assert box.run("dry-run", runner=Fake(box.ledger, wrong))[1]["reason"] == "machine_id_mismatch"
+    known = box.ledger.parent / "known_hosts_prod"
+    known.rename(known.with_name("moved"))
+    assert box.run("dry-run")[1]["reason"] == "host_unpinned"
+
+
+def test_key_and_gpg_paths_are_not_taken_from_the_command_line(box, tmp_path):
+    key = str(_key_file(tmp_path))
+    box.ready()
+    for extra in (["--identity-file", key], [f"--identity-file={key}"], ["-i", key], [f"-i{key}"],
+                  ["--identity_file", key], ["--gpg-path", key], ["--gpg_path", key]):
+        for command in ("dry-run", "settle-open", "reapply", "recopy"):
+            assert box.run(command, *extra)[1]["reason"] == "bad_arguments"
+
+
+@pytest.mark.parametrize("with_path", [False, True])
+def test_gpg_path_changes_only_the_program(box, tmp_path, monkeypatch, with_path):
+    program = tmp_path / "g p g" / "gpg.exe"
+    program.parent.mkdir()
+    program.write_bytes(b"")
+    if with_path:
+        _configure(box, gpg_path=str(program))
+    else:
+        _configure(box)
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs))
+        box.gpg.write_bytes(b"cipher")
+
+    monkeypatch.setattr(W.subprocess, "run", fake_run)
+    code, body = box.run("confirm-identity", encrypt=None)
+    assert code == 0 and body["copied"] is True and "g p g" not in json.dumps(body, ensure_ascii=False)
+    assert calls == [([str(program) if with_path else "gpg", "--batch", "--yes", "-e", "-r",
+                       "ch2-platform-backup-2026", "--output", W._gpg_path(box.gpg)],
+                      {"input": box.ledger.read_bytes(), "check": True})]
+    assert "g p g" not in box.ledger.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("value", ["missing", "relative", "empty"])
+def test_unusable_gpg_path_is_an_ordinary_copy_failure(box, tmp_path, monkeypatch, value):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "gpg.exe").write_bytes(b"")
+    _configure(box, gpg_path={"missing": str(tmp_path / "none.exe"), "relative": "gpg.exe", "empty": ""}[value])
+    monkeypatch.setattr(W.subprocess, "run", lambda *a, **k: pytest.fail("gpg를 불렀다"))
+    code, body = box.run("confirm-identity", encrypt=None)
+    assert code == 2 and body["reason"] == "copy_failed" and body["copied"] is False
+    assert W.stages_for(box.ledger, "R1", 7) == ["본인확인완료"] and not box.marker.exists()
+    assert box.run("recopy", receipt=None, user=None, encrypt=None)[1] == {"ok": False, "reason": "copy_failed"}
+
+
+def test_example_config_shows_both_optional_fields():
+    config = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    assert Path(config["gpg_path"]).name == "gpg.exe"
+    # prod에는 넣지 않는다: 이 예시를 설정으로 그대로 읽는 시험들이 있고, 없는 키 파일은 거절된다
+    assert "identity_file" in config["labels"]["restore"] and "identity_file" not in config["labels"]["prod"]
+
+
 # ---------------------------------------------------------------- 7. 끝에서 끝까지(격리 PostgreSQL)
 
 try:  # 격리 DB 픽스처를 P6A 시험에서 그대로 가져온다(같은 마이그레이션, 같은 토스 대역)
