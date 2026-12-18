@@ -234,6 +234,13 @@ export default function FreeStatsPanel() {
     return () => setAi2LandEvidence(null);
   }, [statsShown, data, buildAiContext, useUpper, upperSingle, resolvedCodes, setAi2LandEvidence]);
 
+  // 셀 모달이 열려 있는 동안 AI2에 그 칸을 알린다. 닫히거나 패널이 사라지면 비운다.
+  const setAi2LandCell = useAppStore((s) => s.setAi2LandCell);
+  useEffect(() => {
+    setAi2LandCell(trendModal);
+    return () => setAi2LandCell(null);
+  }, [trendModal, setAi2LandCell]);
+
   const closeTrend = () => {
     setTrendModal(null);
     setTrendRequest(null);

@@ -313,6 +313,13 @@ export default function PaidAnalysisPanel() {
     return () => setAi2LandEvidence(null);
   }, [status, result, aiFilteredContext, setAi2LandEvidence]);
 
+  // 셀 모달이 열려 있는 동안 AI2에 그 칸을 알린다. 닫히거나 패널이 사라지면 비운다.
+  const setAi2LandCell = useAppStore((s) => s.setAi2LandCell);
+  useEffect(() => {
+    setAi2LandCell(trendModal);
+    return () => setAi2LandCell(null);
+  }, [trendModal, setAi2LandCell]);
+
   const legendExplain = useMemo(() => buildMatrixLegendExplain(), []);
   const basicStatsExplain = useMemo(
     () =>

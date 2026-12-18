@@ -27,6 +27,7 @@ from app.ai2_screen.schemas import AnswerEvidence
 from app.ai2_screen.usage import UsageRecord
 from app.ai2_screen.verify import verify_answer
 from app.config import settings
+from app.built.db import get_built_db
 from app.db import get_db
 from app.jimok_group import JIMOK_GROUP_ORDER
 from app.routers import free_v2, paid, upper_stats
@@ -185,6 +186,7 @@ def ai2(monkeypatch):
     app.include_router(ai2_router.router, prefix="/api")
     engine = create_engine("sqlite://")
     app.dependency_overrides[get_db] = lambda: Session(engine)
+    app.dependency_overrides[get_built_db] = lambda: Session(engine)
     harness = Harness(TestClient(app), app)
 
     def call(**kwargs):

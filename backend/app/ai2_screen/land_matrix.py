@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.schemas import StatsResult
 from app.stats_utils import MIN_RELIABLE_COUNT
 
-from . import model_input
+from . import land_cell, model_input
 from .land_query import parse_query, recalculate
 from .land_text import (
     PRICE_FIELDS, SYSTEM_PROMPT, MatrixView, build_text, display_number, matrix_view, scaled_10k, unlisted_filter_counts,
@@ -57,6 +57,8 @@ class Comparison:
 class LandScreenData(ScreenData):
     view: MatrixView
     comparison: Comparison
+    # 열린 셀 모달의 거래 행. 셀 조건이 없으면 None이고 그때의 동작은 이전과 같다.
+    cell: land_cell.CellData | None = None
 
 
 def validate_query_scope(scope: dict) -> None:
@@ -64,7 +66,8 @@ def validate_query_scope(scope: dict) -> None:
 
 
 def load(db: Session, envelope: Ai2ContextEnvelope, *, gate: str = "") -> LandScreenData:
-    result = recalculate(db, parse_query(envelope.query_scope), gate=gate)
+    query = parse_query(envelope.query_scope)
+    result = recalculate(db, query, gate=gate)
     context = envelope.context.model_dump(mode="json")
     try:
         view = matrix_view(result)
@@ -72,10 +75,17 @@ def load(db: Session, envelope: Ai2ContextEnvelope, *, gate: str = "") -> LandSc
     except Exception as exc:
         log.warning("AI2 land evidence failed: %s", type(exc).__name__)
         raise ScreenLoadError(*_FAILED) from None
+    cell = None
+    if query.cell is not None:
+        # 셀 조회는 실패해도 답 전체를 막지 않는다(load_cell이 사유를 상태로 돌려준다).
+        counts = {(item.zone_type, item.land_category): item.stats.count for item in view.cells}
+        cell = land_cell.load_cell(db, result, query.cell, counts.get((query.cell.zone_type, query.cell.land_category)))
+    rows = cell.rows if cell is not None and cell.status == land_cell.ROWS else []
     return LandScreenData(
-        rows=[], total_rows=0, row_lookup={}, sensitive_values=(), evidence_context=context,
-        transaction_view=None, view=view, comparison=comparison,
-        region_label=result.region.label,
+        rows=rows, total_rows=cell.total if cell is not None else 0,
+        row_lookup=land_cell.answer_row_lookup(rows), sensitive_values=cell.lots if cell is not None else (),
+        evidence_context=context, transaction_view=None, view=view, comparison=comparison,
+        region_label=result.region.label, cell=cell,
     )
 
 
@@ -86,7 +96,7 @@ def sanitize_context(context: dict[str, Any]) -> dict[str, Any]:
 
 def evidence_text(context: dict[str, Any], data: LandScreenData) -> tuple[str, str, list[dict[str, Any]]]:
     try:
-        text, question_label, blocks = build_text(data.view, context, _comparison_line(data.comparison))
+        text, question_label, blocks = build_text(data.view, context, _comparison_line(data.comparison), data.cell)
     except Exception as exc:
         log.warning("AI2 land evidence failed: %s", type(exc).__name__)
         raise ScreenLoadError(*_FAILED) from None
@@ -136,6 +146,10 @@ def answer_evidence(data: LandScreenData) -> AnswerEvidence:
         if request.exclude_outlier:
             numbers.append(request.outlier_iqr_multiplier)
     years.update(period.year for period in periods if period is not None)
+    if data.cell is not None:
+        cell_values = land_cell.cell_numbers(data.cell)
+        numbers.extend(cell_values)
+        years.update(year for year, _ in data.cell.by_year)
     zones = {zone for group in view.zone_groups for zone in group.zones}
     zones.update(zone for cell in view.cells for zone in (cell.zone_composition or {}))
     return AnswerEvidence(
@@ -143,12 +157,13 @@ def answer_evidence(data: LandScreenData) -> AnswerEvidence:
         years=sorted(float(year) for year in years),
         category_labels=[{"rows": view.rows, "cols": view.cols, "zones": sorted(zones),
                           "regions": region.label.replace(",", " ").split()}],
-        has_transactions=False,
+        # 셀 거래 행을 보낸 화면만 날짜·행 번호와 함께 적힌 값을 행과 맞춘다.
+        has_transactions=bool(data.rows),
     )
 
 
 def verification_rows(data: LandScreenData) -> dict[int, dict[str, Any]]:
-    return {}
+    return land_cell.model_row_lookup(data.rows) if data.rows else {}
 
 
 def screen_checks(envelope: Ai2ContextEnvelope, data: LandScreenData) -> list[Ai2VerificationItem]:
@@ -167,7 +182,10 @@ def screen_checks(envelope: Ai2ContextEnvelope, data: LandScreenData) -> list[Ai
 
 
 def evidence_summary(envelope: Ai2ContextEnvelope, data: LandScreenData) -> dict[str, dict[str, int]]:
-    return {"structured": {"available": 1, "cells": len(data.view.cells)}}
+    summary = {"structured": {"available": 1, "cells": len(data.view.cells)}}
+    if data.cell is not None:
+        summary["transactions"] = {"total": data.cell.total, "sent": data.cell.sent}
+    return summary
 
 
 def _compare(facts: dict[str, Any], view: MatrixView) -> Comparison:

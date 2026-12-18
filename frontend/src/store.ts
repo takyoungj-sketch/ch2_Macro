@@ -11,7 +11,7 @@ import {
 } from "./constants/tierPickLimits";
 import { getDefaultPaidSelectedYears } from "./constants/paidFilters";
 import { landPickIsSingle } from "./regionPickMode";
-import type { Ai2LandEvidence } from "@ch2/ai2-screen/landEvidence";
+import type { Ai2LandCell, Ai2LandEvidence } from "@ch2/ai2-screen/landEvidence";
 import type {
   FreeStatsWindowYears,
   PaidAnalysisRequest,
@@ -106,6 +106,9 @@ interface AppState {
   /** 지금 보이는 매트릭스 결과의 AI2 근거. 결과가 없거나 바뀌는 중이면 null. */
   ai2LandEvidence: Ai2LandEvidence | null;
   setAi2LandEvidence: (evidence: Ai2LandEvidence | null) => void;
+  /** 열려 있는 셀 모달의 칸. 모달이 닫히거나 패널이 사라지면 null. */
+  ai2LandCell: Ai2LandCell | null;
+  setAi2LandCell: (cell: Ai2LandCell | null) => void;
 
   setViewMode: (m: ViewMode) => void;
   setRegionSegment: (idx: 0 | 1 | 2 | 3 | 4, value: string) => void;
@@ -231,6 +234,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   ai2LandEvidence: null,
   setAi2LandEvidence: (evidence) => set({ ai2LandEvidence: evidence }),
+  ai2LandCell: null,
+  setAi2LandCell: (cell) => set({ ai2LandCell: cell }),
 
   setViewMode: (_m) =>
     set({

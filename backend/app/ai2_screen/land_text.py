@@ -14,6 +14,7 @@ from app.schemas import MatrixCell, PaidAnalysisRequest, StatsResult, YearlyTrad
 from app.stats_utils import MIN_RELIABLE_COUNT
 from app.zone_group import ZONE_GROUPS
 
+from . import land_cell
 from .land_query import BasicQuery, LandResult
 from .model_input import scrub_text
 
@@ -222,7 +223,7 @@ def _stat_line(labels: list[str], stats: StatsResult | int, composition: str | N
 
 
 def build_text(
-    view: MatrixView, context: dict[str, Any], comparison_line: str
+    view: MatrixView, context: dict[str, Any], comparison_line: str, cell_data: land_cell.CellData | None = None
 ) -> tuple[str, str, list[dict[str, Any]]]:
     """근거 글, 질문 머리말, 그 글에 실제로 넣은 블록 목록."""
     response = view.result.response
@@ -312,4 +313,80 @@ def build_text(
         {"name": "totals"},
         {"name": "yearly", "count": len(view.yearly)},
     ]
+    if cell_data is None:
+        return "\n".join(lines), "사용자 질문:\n", blocks
+    # 셀 블록은 기존 근거 글 뒤에 붙인다(셀이 없으면 위 글과 바이트까지 같다).
+    lines += cell_lines(view, cell_data)
+    blocks.append({
+        "name": "cell", "status": cell_data.status, "total": cell_data.total, "sent": cell_data.sent,
+        "count": cell_data.matrix_count,
+    })
     return "\n".join(lines), "사용자 질문:\n", blocks
+
+
+_CELL_NOTES = {
+    land_cell.ABSENT: "선택한 셀이 서버가 다시 계산한 매트릭스에 없거나 거래 0건이라 거래 행을 붙이지 않음(매트릭스 통계는 그대로)",
+    land_cell.TIMEOUT: "셀 거래 조회가 시간 안에 끝나지 않아 행을 붙이지 않음(매트릭스 통계는 그대로)",
+    land_cell.FAILED: "셀 거래 조회에 실패해 행을 붙이지 않음(매트릭스 통계는 그대로)",
+    land_cell.EMPTY: "셀 거래 0건(조건·이상치 제외를 적용한 뒤 남은 거래 없음)이라 거래 행이 없음(매트릭스 통계는 그대로)",
+}
+
+
+def _cell_conditions(view: MatrixView) -> str:
+    if view.basic:
+        return "이상치 제외 안 함, 지분거래 포함, 해제 거래 제외"
+    request = view.result.response.request
+    outlier = (
+        f"이상치 제외 켬(IQR {request.outlier_iqr_multiplier:g}배, 셀 안에서 따로 제외해 전체·연도표 합과 다를 수 있음)"
+        if request.exclude_outlier else "이상치 제외 안 함"
+    )
+    return f"{outlier}, 지분거래 {'제외' if request.exclude_partial else '포함'}, 해제 거래 제외"
+
+
+def cell_lines(view: MatrixView, cell: land_cell.CellData) -> list[str]:
+    """셀 블록: 머리(사실만), 받은 행 CSV, 서버가 정렬한 표. 셀 이름은 서버 매트릭스에 있는 칸일 때만 적는다."""
+    lines = ["", "열린 셀 모달의 거래 자료(위 매트릭스 근거에 더해짐):"]
+    if cell.status == land_cell.ABSENT:
+        lines.append(_CELL_NOTES[cell.status])
+        return lines
+    name = f"{view.row_name} {scrub_text(cell.key.zone_type)} × {view.col_name} {scrub_text(cell.key.land_category)}"
+    lines.append(f"셀: {name}. 매트릭스 count {cell.matrix_count:,}건.")
+    if cell.status == land_cell.BIG:
+        lines.append(
+            f"이 셀은 거래 {cell.matrix_count:,}건이라 거래 행을 붙이지 않음(매트릭스 통계는 그대로)."
+        )
+        return lines
+    if cell.status != land_cell.ROWS:
+        lines.append(_CELL_NOTES[cell.status] + ".")
+        return lines
+    same = cell.matrix_count == cell.total
+    lines.append(
+        f"셀 거래 {cell.total:,}건" + (" — 매트릭스 count = 거래 목록 = 연도(구간) 탭 합." if same
+                                        else f"(매트릭스 count {cell.matrix_count:,}건과 다름).")
+    )
+    lines.append("적용 조건: " + _cell_conditions(view) + ".")
+    if cell.sent < cell.total:
+        extra = cell.sent - cell.recent
+        lines.append(
+            f"받은 행 {cell.sent:,}건(셀 거래 {cell.total:,}건 중): 계약 연월이 최근인 순(같은 달 안은 화면 거래 목록 순서) {cell.recent:,}건"
+            + (f"과 아래 서버 정렬 표에만 나온 거래 {extra:,}건." if extra else ".")
+        )
+    else:
+        lines.append(f"받은 행 {cell.sent:,}건(셀 거래 전부), 계약 연월이 최근인 순(같은 달 안은 화면 거래 목록 순서).")
+    lines.append("셀 전체 기준: 화면 거래 목록 안의 표 필터·정렬은 반영하지 않음. 위 「포함되지 않음」의 거래 행은 이 셀에 한해 아래에 있음.")
+    if cell.distinct_land_category <= 1 and view.matrix_mode == "group":
+        lines.append("지목 칸은 셀 안에서 모두 같아 행에서 뺌.")
+    if cell.distinct_zone_type <= 1 and view.row_axis == "zone_group":
+        lines.append("용도지역 칸은 셀 안에서 모두 같아 행에서 뺌.")
+    lines += [
+        "",
+        f"셀 계약연도별 건수(달력연도, 셀 거래 {cell.total:,}건 기준): "
+        + ", ".join(f"{year} {count:,}건" for year, count in cell.by_year),
+        "",
+        "셀 거래 행(행 번호는 1부터, 지번·원장 식별자는 뺌):",
+        land_cell.csv_text(cell),
+        "",
+        f"서버 정렬 표(셀 전체 {cell.total:,}건에서 정렬한 상위 {land_cell.SORT_TOP}건, 행 번호는 위 행 번호):",
+        *land_cell.table_text(cell),
+    ]
+    return lines

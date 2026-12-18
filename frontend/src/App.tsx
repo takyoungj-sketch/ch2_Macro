@@ -13,6 +13,7 @@ import {
   AI2_LAND_INTRO,
   AI2_LAND_PLACEHOLDER,
   ai2LandEvidenceStatus,
+  withAi2LandCell,
 } from "@ch2/ai2-screen/landEvidence";
 import { ActiveAiViewProvider, emptyAiContext } from "@ch2/ai-assistant/ActiveAiView";
 import { CH2_AI_ACTION_EVENT, type AiScreenAction } from "@ch2/ai-assistant/aiActions";
@@ -64,6 +65,7 @@ export default function App() {
   });
   const screenRegion = useMemo(() => landScreenRegion(tierSelection, regions), [tierSelection, regions]);
   const ai2LandEvidence = useAppStore((s) => s.ai2LandEvidence);
+  const ai2LandCell = useAppStore((s) => s.ai2LandCell);
   const [mapPanelMode, setMapPanelMode] = useState<MapPanelMode>("normal");
   const { contentZoom, fontPct, fontStepMin, fontStepMax, bumpUiFontScale } = useUiFontScale();
   const { isDark, toggleUiColorScheme } = useUiColorScheme();
@@ -119,7 +121,7 @@ export default function App() {
       <AiAssistantPanel />
       <Ai2ScreenButton
         context={ai2LandEvidence?.context ?? null}
-        queryScope={ai2LandEvidence?.queryScope ?? {}}
+        queryScope={withAi2LandCell(ai2LandEvidence?.queryScope ?? {}, ai2LandCell)}
         intro={AI2_LAND_INTRO}
         placeholder={AI2_LAND_PLACEHOLDER}
         evidenceStatus={ai2LandEvidenceStatus}

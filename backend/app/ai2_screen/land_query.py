@@ -47,6 +47,15 @@ _CODE_LENGTH = {"sido": 2, "sigungu": 5, "city": 5, "eupmyeondong": 8}
 BasicResponse = Union[FreeStatsV2Response, UpperStatsV2Response]
 
 
+class CellKey(BaseModel):
+    """열려 있는 셀 모달의 칸. 이름만 받고, 서버가 재계산한 매트릭스에 있는 칸인지 따로 본다."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    zone_type: Annotated[str, StringConstraints(min_length=1, max_length=60)]
+    land_category: Annotated[str, StringConstraints(min_length=1, max_length=60)]
+
+
 class BasicQuery(BaseModel):
     """기본통계: 화면이 마지막으로 받은 응답의 조건."""
 
@@ -62,6 +71,7 @@ class BasicQuery(BaseModel):
     as_of_month: date
     matrix_mode: Literal["category", "group"]
     row_axis: Literal["zone", "zone_group"] = "zone"
+    cell: Optional[CellKey] = None
 
     @model_validator(mode="after")
     def _route_matches_codes(self) -> "BasicQuery":
@@ -84,6 +94,7 @@ class FilteredQuery(BaseModel):
 
     kind: Literal["filtered"]
     request: PaidAnalysisRequest
+    cell: Optional[CellKey] = None
 
     @model_validator(mode="after")
     def _limits(self) -> "FilteredQuery":
@@ -142,6 +153,8 @@ class LandResult:
     region_count: int
     cache_hit: bool = False
     region: RegionName = RegionName()
+    # 재계산 마감(time.monotonic 기준). 셀 행 조회가 남은 시간을 셈하는 데 쓴다.
+    deadline: float = 0.0
 
 
 class _DeadlineExceeded(Exception):
@@ -173,7 +186,7 @@ def recalculate(db: Session, query: Query, *, gate: str) -> LandResult:
     try:
         with _deadline_session(db, deadline) as session:
             result = _basic(session, query) if isinstance(query, BasicQuery) else _filtered(session, query, gate)
-            result = replace(result, region=_region_name(session, query))
+            result = replace(result, region=_region_name(session, query), deadline=deadline)
         if time.monotonic() >= deadline:
             raise _DeadlineExceeded
         return result

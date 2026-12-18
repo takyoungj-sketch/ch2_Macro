@@ -145,7 +145,9 @@ export default function Ai2ScreenButton({
         <div
           role="dialog"
           aria-label="AI2 화면 분석"
-          className="fixed right-4 top-20 z-[80] max-h-[calc(100vh-6rem)] w-[min(34rem,90vw)] min-w-[480px] max-[520px]:min-w-0 overflow-y-auto rounded border border-slate-200 bg-white p-3 text-sm shadow dark:border-slate-600 dark:bg-slate-800"
+          // 셀 모달(z-130) 위에 보이고, 모달 껍데기가 이 패널 클릭을 바깥 클릭으로 보지 않게 운영 AI와 같은 표시를 단다.
+          data-ch2-ai
+          className="fixed right-4 top-20 z-[140] max-h-[calc(100vh-6rem)] w-[min(34rem,90vw)] min-w-[480px] max-[520px]:min-w-0 overflow-y-auto rounded border border-slate-200 bg-white p-3 text-sm shadow dark:border-slate-600 dark:bg-slate-800"
         >
           <div className="mb-2 flex items-center justify-between gap-2">
             <strong>AI2 화면 분석</strong>
