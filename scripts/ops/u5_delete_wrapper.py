@@ -526,9 +526,8 @@ def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
             checked = call_remote(gate, label, "delete", receipt=receipt, user_id=user_id,
                                   extra=[*options, "--apply", "--confirm", confirm], runner=runner)
             if not checked.get("ok"):
-                if checked["reason"] == "remote_unreadable":
-                    return None
-                return {"ok": False, "committed": False, "reason": checked["reason"]}
+                # 못 읽었거나 서버·DB 대조가 틀린 반영 출력: 커밋됐는지 모른다 → 실행시작에 둔다(운영자 확인).
+                return None
             return checked["payload"]
 
     try:

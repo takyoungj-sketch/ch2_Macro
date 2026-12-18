@@ -477,13 +477,17 @@ def test_execute_blocked_by_the_preview_records_a_block_and_does_not_start(box):
     assert box.records("막힘")[-1]["detail"] == "delete payment_open"
 
 
-@pytest.mark.parametrize("output", ["", "not json", "Traceback (most recent call last):"])
+@pytest.mark.parametrize("output", [
+    "", "not json", "Traceback (most recent call last):",
+    json.dumps(_server("delete", committed=True, reason="deleted", server_id="otherserver1")),
+    json.dumps(_server("delete", committed=True, reason="deleted", database="ch2_other")),
+])
 def test_execute_unreadable_leaves_the_ledger_open(box, output):
     box.ready()
     fake = Fake(box.ledger, _delete_preview(), output)
     code, body = box.run("execute", "--confirm", NASTY, "--post-fp", FP_A, "--comment-fp", FP_B, runner=fake)
     assert code == 2 and body["reason"] == "remote_unreadable" and body["stage"] == "실행시작"
-    assert body["committed"] is None and body["copied"] is True
+    assert body["committed"] is None and "완료" not in W.stages_for(box.ledger, "R1", 7) and body["copied"] is True
     assert W.stages_for(box.ledger, "R1", 7)[-1] == "실행시작"
     assert W.copy_matches(box.ledger, box.marker)
     assert box.run("dry-run")[1]["reason"] == "ledger_open"
@@ -539,7 +543,8 @@ def test_reapply_collects_only_removed_fingerprints_last_wins(box):
           ("청구중단", True, "stopped 12:removed:bbbbbbbbbbbb,13:none"),
           ("청구중단", False, "stopped 11:none,12:none"),
           ("청구중단", False, "remote_unreadable"),
-          ("청구중단", True, "stopped 11:removed:cccccccccccc"))
+          ("청구중단", True, "stopped 11:removed:cccccccccccc"),
+          ("청구중단", True, "key_not_removed 13:failed:ffffffffffff,14:unknown:999999999999"))  # removed만 쓴다
     W.append_stage(box.ledger, "R2", 8, "본인확인완료", False)
     W.append_record(box.ledger, "R2", 8, "청구중단", True, "stopped 14:removed:dddddddddddd")
     W.append_record(box.ledger, "R9", 7, "청구중단", True, "stopped 15:removed:eeeeeeeeeeee")  # 다른 접수
