@@ -1,4 +1,5 @@
 {
+  "gpg_path": "C:\\example\\gpg\\gpg.exe",
   "labels": {
     "prod": {
       "ip": "203.0.113.10",
@@ -11,6 +12,7 @@
       "ip": "203.0.113.20",
       "host_key_fingerprint": "SHA256:example-restore-fingerprint",
       "ssh_user": "ubuntu",
+      "identity_file": "C:\\example\\keys\\restore-key.pem",
       "machine_id_hash12": "examplerest1",
       "database_name": "ch2_platform"
     }
