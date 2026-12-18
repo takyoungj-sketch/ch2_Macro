@@ -162,7 +162,8 @@ def test_wrapper_writes_start_before_the_script_and_blocks_a_bad_copy(tmp_path):
     called = {"n": 0}
 
     def runner(args):
-        return {"ip": "203.0.113.10", "machine_id_hash12": "exampleprod01", "database": "ch2_platform"}
+        body = {"ok": True, "reason": "ready", "server_id": "exampleprod01", "database": "ch2_platform"}
+        return {"ip": "203.0.113.10", "stdout": json.dumps(body)}
 
     blocked = wrapper.execute_delete(
         config, "prod", receipt="R9", user_id=9, ledger=ledger, marker=marker,
@@ -378,6 +379,7 @@ def _run_reapply(wrapper, tmp_path, monkeypatch, lines, responses, encrypt=None)
         payload = pending.pop(0)
         if isinstance(payload, dict) and "stdout" in payload and "ok" not in payload:
             return payload
+        payload = {"server_id": "exampleprod01", "database": "ch2_platform", **payload}
         return {"stdout": json.dumps(payload)}
 
     buf = io.StringIO()
@@ -404,9 +406,10 @@ def test_reapply_opens_only_after_the_delete_commits(tmp_path, monkeypatch):
     assert done["code"] == 0
     assert done["body"]["open_service"] is True
     assert done["body"]["rows"][0]["class"] == "커밋 확인"
-    assert "--execute" not in done["calls"][0] and "--execute" in done["calls"][1]
+    assert "--apply" not in done["calls"][0] and "--apply" in done["calls"][1]
+    assert "--reapply" in done["calls"][0] and "--reapply" in done["calls"][1]
     assert done["same_ledger"] is True
-    assert "R1\t7\t커밋 확인\ttrue" in done["report"]
+    assert "R1\t7\t커밋 확인\ttrue\tdeleted" in done["report"]
     assert (tmp_path / (next(tmp_path.glob("reapply_*.txt")).name + ".sha")).is_file()
 
 
@@ -428,7 +431,7 @@ def test_reapply_skips_execute_when_the_user_is_already_gone(tmp_path, monkeypat
     ])
     assert done["code"] == 0
     assert done["body"]["open_service"] is True
-    assert done["calls"] and "--execute" not in done["calls"][0]
+    assert done["calls"] and "--apply" not in done["calls"][0]
     assert done["body"]["rows"][0]["class"] == "재적용 불필요(삭제 유지)"
 
 

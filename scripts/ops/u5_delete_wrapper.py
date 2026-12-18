@@ -1,8 +1,24 @@
-"""PC에서만 도는 무료 삭제 래퍼. 목적지는 라벨 매핑으로만 고른다.
+"""PC에서만 도는 계정 삭제 래퍼(PAY-P6B). 목적지는 라벨 매핑으로만 고른다.
 
-python scripts/ops/u5_delete_wrapper.py <confirm-identity|approve|withdraw|pin-host|dry-run|execute|recover|reapply> --label <라벨> --receipt <접수번호> --user <번호>
+python scripts/ops/u5_delete_wrapper.py <명령> --label <라벨> --receipt <접수번호> --user <번호> [...]
 
-IP, 호스트, DB URL을 받는 인자는 없다. 서버에서 S1을 래퍼 없이 실행하는 것은 런북에서 금지한다.
+명령
+  confirm-identity [--received YYYY-MM-DD]   본인 확인 + 접수일(생략하면 오늘, KST)
+  approve | withdraw | pin-host              삭제 승인 / 철회 / 호스트 키 고정
+  status                                     원격 없음. 접수일·기한·마지막 단계·청구중단·마지막 막힘
+  stop-preview | stop --confirm <문구>        청구 끊기(platform_paid_delete.py stop)
+  release-preview | release --confirm <문구> [--service-started-at <시각>]   멈춘 AI 예약 풀기
+  dry-run [--refund-from D] [--leave-open-ledger] [--post-fp F --comment-fp F]   삭제 미리보기
+  execute --confirm <문구> --post-fp F --comment-fp F [--refund-from D] [--leave-open-ledger]
+  reapply                                    복원 뒤 재적용(delete --reapply --expect)
+
+서버에서는 backend/scripts/platform_paid_delete.py만 부른다. 확인 문구는 래퍼가 만들지 않는다:
+미리보기 출력의 confirm을 운영자가 --confirm으로 그대로 넘기고, 래퍼는 고치지 않고 --apply --confirm으로 전달한다.
+IP, 호스트, DB URL을 받는 인자는 없다. 서버에서 스크립트를 래퍼 없이 실행하는 것은 런북에서 금지한다.
+
+삭제 장부 한 줄: 접수 \\t 회원 \\t 시각 \\t 단계 \\t committed \\t detail
+  단계 줄(전이 규칙 대상): 본인확인완료·삭제승인·철회·실행시작·완료·실패
+  기록 줄(전이 규칙 밖, 단계 판정에서 건너뛴다): 청구중단·예약풀기·막힘
 """
 
 from __future__ import annotations
@@ -12,13 +28,15 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 STAGES = ("본인확인완료", "삭제승인", "철회", "실행시작", "완료", "실패")
+RECORDS = ("청구중단", "예약풀기", "막힘")
 TRANSITIONS = {
     None: {"본인확인완료"},
     "본인확인완료": {"삭제승인", "철회"},
@@ -27,11 +45,21 @@ TRANSITIONS = {
     "실패": {"실행시작"},
 }
 REMOTE_ROOT = "/opt/ch2_Macro/backend"
+# 병합 요청서(PAY-P6A) §5의 서버 확인 명령과 같은 인터프리터. 옛 래퍼의 `python -m`은 서버 PATH의 python에 기대었다.
+REMOTE_PYTHON = ".venv/bin/python"
+REMOTE_SCRIPT = "scripts/platform_paid_delete.py"
+REMOTE_MACHINE_ID = "/etc/machine-id"
+SSH_TIMEOUT = 300  # stop은 토스를 부른다. 옛 값 120초 이상.
 LEDGER_DIR = Path(r"D:\CH2_backup\deletion_ledger")
 COPY_DIR = Path(r"G:\CH2_backup\deletion_ledger")
 KST = timezone(timedelta(hours=9))
+DUE_DAYS = 10
 OPEN_OK = {"재적용 불필요(삭제 유지)", "커밋 확인"}
 _DESTINATION_FLAGS = ("--database-url", "--database", "--ip", "--host", "--destination")
+_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,40}")
+_DETAIL_BAD = re.compile(r"[^A-Za-z0-9 _:.,=\-가-힣]")
+_FP64 = re.compile(r"[0-9a-f]{64}")
+_KEY_FP = re.compile(r"[0-9a-f]{12}")
 
 
 def load_config(path: Path) -> dict:
@@ -67,29 +95,26 @@ def ssh_args(entry: dict, known_hosts: Path) -> list[str]:
     ]
 
 
-def remote_command(entry: dict, label: str, *, receipt: str, user_id: int, execute: bool,
-                   release: bool, post_fp: str = "", comment_fp: str = "",
-                   service_started_at: str = "") -> str:
-    phrase = f"삭제 {receipt} {user_id} {label} {entry['database_name']}"
+def remote_command(label: str, command: str, *, receipt: str, user_id: int, extra: list[str] | None = None) -> str:
+    """서버에서 돌 한 줄. 인자는 하나씩 shlex.quote. 접속 인자는 넣지 않는다."""
+    if command not in ("stop", "delete", "release-stuck"):
+        raise ValueError("bad_command")
+    extra = [str(part) for part in (extra or [])]
+    if any(part.split("=", 1)[0] in _DESTINATION_FLAGS for part in extra):
+        raise ValueError("destination_argument")
     cmd = [
-        "python", "-m", "scripts.u5_free_delete",
+        REMOTE_PYTHON, REMOTE_SCRIPT, command,
         "--user", str(user_id),
         "--receipt", receipt,
         "--label", label,
-        "--phrase", phrase,
-        "--machine-id-file", "/etc/machine-id",
-        "--post-fp", post_fp,
-        "--comment-fp", comment_fp,
+        "--machine-id-file", REMOTE_MACHINE_ID,
+        *extra,
     ]
-    if release:
-        cmd.append("--release-stuck")
-        if service_started_at:
-            cmd.extend(["--service-started-at", service_started_at])
-    if execute:
-        cmd.append("--execute")
     quoted = " ".join(shlex.quote(part) for part in cmd)
     return f"cd {REMOTE_ROOT} && {quoted}"
 
+
+# ---------------------------------------------------------------- 장부
 
 def _lines(path: Path) -> list[str]:
     if not path.exists():
@@ -97,21 +122,43 @@ def _lines(path: Path) -> list[str]:
     return [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def parse_line(line: str) -> dict | None:
+    """장부 한 줄. 다섯 칸(옛 줄)이면 detail은 빈 값."""
+    parts = line.split("\t")
+    if len(parts) < 5:
+        return None
+    return {
+        "receipt": parts[0], "user_id": parts[1], "stamp": parts[2], "stage": parts[3],
+        "committed": parts[4], "detail": parts[5] if len(parts) > 5 else "",
+    }
+
+
+def _rows(path: Path) -> list[dict]:
+    return [row for row in (parse_line(line) for line in _lines(path)) if row is not None]
+
+
+def _mine(path: Path, receipt: str, user_id: int) -> list[dict]:
+    return [r for r in _rows(path) if r["receipt"] == receipt and r["user_id"] == str(user_id)]
+
+
 def stages_for(path: Path, receipt: str, user_id: int) -> list[str]:
-    found = []
-    for line in _lines(path):
-        parts = line.split("\t")
-        if len(parts) > 3 and parts[0] == receipt and parts[1] == str(user_id):
-            found.append(parts[3])
-    return found
+    """그 접수·회원의 단계 줄만(기록 줄은 건너뛴다)."""
+    return [r["stage"] for r in _mine(path, receipt, user_id) if r["stage"] in STAGES]
 
 
 def last_stage(path: Path) -> str | None:
-    lines = _lines(path)
-    if not lines:
-        return None
-    parts = lines[-1].split("\t")
-    return parts[3] if len(parts) > 3 else None
+    """장부 전체에서 마지막 단계 줄(기록 줄은 건너뛴다)."""
+    stages = [r["stage"] for r in _rows(path) if r["stage"] in STAGES]
+    return stages[-1] if stages else None
+
+
+def open_entries(path: Path) -> list[tuple[str, str]]:
+    """마지막 단계 줄이 실행시작인 (접수, 회원). 하나라도 있으면 원격을 부르지 않는다."""
+    latest: dict[tuple[str, str], str] = {}
+    for row in _rows(path):
+        if row["stage"] in STAGES:
+            latest[(row["receipt"], row["user_id"])] = row["stage"]
+    return [key for key, stage in latest.items() if stage == "실행시작"]
 
 
 def approval_block(stages: list[str]) -> str | None:
@@ -124,17 +171,50 @@ def approval_block(stages: list[str]) -> str | None:
     return None
 
 
-def append_stage(path: Path, receipt: str, user_id: int, stage: str, committed: bool) -> None:
+def identity_block(stages: list[str]) -> str | None:
+    """stop·release의 조건: 본인확인완료가 있고 철회가 없다(삭제승인은 요구하지 않는다)."""
+    if "철회" in stages:
+        return "withdrawn"
+    if "본인확인완료" not in stages:
+        return "identity_missing"
+    return None
+
+
+def clean_detail(raw: str) -> str:
+    """탭·줄바꿈 없이, 정한 글자(영숫자, 한글, 공백 _ : . , = -)만. 그 밖은 _로."""
+    return _DETAIL_BAD.sub("_", " ".join(str(raw or "").split()))[:300]
+
+
+def _write_line(path: Path, receipt: str, user_id: int, stage: str, committed, detail: str) -> None:
+    if not _TOKEN.fullmatch(str(receipt)) or int(user_id) <= 0:
+        raise ValueError("bad_arguments")
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    flag = committed if isinstance(committed, str) else str(bool(committed)).lower()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(f"{receipt}\t{user_id}\t{stamp}\t{stage}\t{flag}\t{clean_detail(detail)}\n")
+
+
+def append_stage(path: Path, receipt: str, user_id: int, stage: str, committed: bool, detail: str = "") -> None:
     if stage not in STAGES:
         raise ValueError("bad_stage")
     prior = stages_for(path, receipt, user_id)
     current = prior[-1] if prior else None
     if stage not in TRANSITIONS.get(current, set()):
         raise ValueError("bad_transition")
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(f"{receipt}\t{user_id}\t{stamp}\t{stage}\t{str(committed).lower()}\n")
+    _write_line(path, receipt, user_id, stage, committed, detail)
+
+
+def append_record(path: Path, receipt: str, user_id: int, kind: str, committed, detail: str) -> bool:
+    """기록 줄. 막힘은 같은 접수·회원의 직전 막힘과 내용이 같으면 쓰지 않는다(False)."""
+    if kind not in RECORDS:
+        raise ValueError("bad_record")
+    if kind == "막힘":
+        prior = [r for r in _mine(path, receipt, user_id) if r["stage"] == "막힘"]
+        if prior and prior[-1]["detail"] == clean_detail(detail):
+            return False
+    _write_line(path, receipt, user_id, kind, committed, detail)
+    return True
 
 
 def ledger_digest(path: Path) -> str:
@@ -173,6 +253,38 @@ def write_copy(source: Path, marker: Path, encrypt, dest: Path, *, ledger_gpg: P
     return True
 
 
+# ---------------------------------------------------------------- 접수일·기한
+
+def received_for(path: Path, receipt: str, user_id: int) -> date | None:
+    found = None
+    for row in _mine(path, receipt, user_id):
+        if row["stage"] != "본인확인완료":
+            continue
+        match = re.fullmatch(r"접수일=([0-9]{4}-[0-9]{2}-[0-9]{2})", row["detail"])
+        if match:
+            try:
+                found = date.fromisoformat(match.group(1))
+            except ValueError:
+                pass
+    return found
+
+
+def due_date(received: date | None) -> date | None:
+    return received + timedelta(days=DUE_DAYS) if received else None
+
+
+def _dates(path: Path, receipt: str, user_id: int) -> dict:
+    received = received_for(path, receipt, user_id)
+    due = due_date(received)
+    return {"received": received.isoformat() if received else None, "due": due.isoformat() if due else None}
+
+
+def today_kst(now: datetime | None = None) -> date:
+    return (now or datetime.now(timezone.utc)).astimezone(KST).date()
+
+
+# ---------------------------------------------------------------- 호스트
+
 def fingerprint_sha256(key_b64: str) -> str:
     digest = hashlib.sha256(base64.b64decode(key_b64)).digest()
     return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
@@ -204,37 +316,59 @@ def pin_host(entry: dict, known_hosts: Path, *, keyscan) -> dict:
     return {"ok": True, "reason": "pinned"}
 
 
-def _payload(raw: dict, entry: dict) -> dict:
+# ---------------------------------------------------------------- 원격 출력
+
+def _payload(raw, entry: dict, *, user_id: int | None = None, receipt: str | None = None) -> dict:
+    """원격 출력 한 줄 JSON을 읽고 서버 식별·DB 이름을 대조한다.
+
+    출력이 비었거나 JSON 한 줄(객체)이 아니면 remote_unreadable.
+    서버가 DB에 닿기 전에 거절하면(ok: false) server_id·database가 없다: 그 거절은 그대로 넘기되 verified: false.
+    성공(ok: true) 출력은 반드시 server_id·database가 맞아야 한다.
+    """
+    if not isinstance(raw, dict):
+        return {"ok": False, "reason": "remote_unreadable"}
     if raw.get("ip") and raw.get("ip") != entry["ip"]:
         return {"ok": False, "reason": "destination_mismatch"}
-    payload = {}
-    if raw.get("stdout"):
-        try:
-            payload = json.loads(raw["stdout"])
-        except json.JSONDecodeError:
-            return {"ok": False, "reason": "remote_unreadable"}
-    server = payload.get("server_id", raw.get("machine_id_hash12"))
-    database = payload.get("database", raw.get("database"))
-    if server != entry["machine_id_hash12"]:
+    text = raw.get("stdout")
+    if text is None or not str(text).strip():
+        return {"ok": False, "reason": "remote_unreadable"}
+    lines = str(text).strip().splitlines()
+    if len(lines) != 1:
+        return {"ok": False, "reason": "remote_unreadable"}
+    try:
+        payload = json.loads(lines[0])
+    except (json.JSONDecodeError, ValueError):
+        return {"ok": False, "reason": "remote_unreadable"}
+    if not isinstance(payload, dict) or "ok" not in payload or "reason" not in payload:
+        return {"ok": False, "reason": "remote_unreadable"}
+    has_server = "server_id" in payload
+    has_database = "database" in payload
+    if has_server and payload["server_id"] != entry["machine_id_hash12"]:
         return {"ok": False, "reason": "machine_id_mismatch"}
-    if database != entry["database_name"]:
+    if has_database and payload["database"] != entry["database_name"]:
         return {"ok": False, "reason": "database_mismatch"}
-    return {"ok": True, "reason": "ready", "payload": payload}
+    if payload.get("ok") and not (has_server and has_database):
+        return {"ok": False, "reason": "machine_id_mismatch" if not has_server else "database_mismatch"}
+    if user_id is not None and "user_id" in payload and payload["user_id"] != user_id:
+        return {"ok": False, "reason": "remote_mismatch"}
+    if receipt is not None and "receipt" in payload and payload["receipt"] != receipt:
+        return {"ok": False, "reason": "remote_mismatch"}
+    return {"ok": True, "reason": "ready", "payload": payload, "verified": has_server and has_database}
 
 
-def prepare_delete(config: dict, label: str, *, receipt: str, user_id: int, ledger: Path,
-                   marker: Path, known_hosts: Path, runner, encrypt=None) -> dict:
+def _gate(config: dict, label: str, *, ledger: Path, marker: Path, known_hosts: Path,
+          block: str | None) -> dict:
+    """원격을 부르기 전 공통 조건. 통과하면 {"ok": True, "entry": ..., "args": ...}."""
     if "destination" in config:
         return {"ok": False, "reason": "operator_destination"}
     try:
         entry = _entry(config, label)
     except ValueError as exc:
         return {"ok": False, "reason": str(exc)}
-    if last_stage(ledger) == "실행시작":
+    if open_entries(ledger):
         return {"ok": False, "reason": "ledger_open"}
-    blocked = approval_block(stages_for(ledger, receipt, user_id))
-    if blocked:
-        return {"ok": False, "reason": blocked}
+    if block:
+        return {"ok": False, "reason": block}
     if ledger.exists() and not copy_matches(ledger, marker):
         return {"ok": False, "reason": "copy_mismatch"}
     if not known_hosts.is_file():
@@ -243,25 +377,160 @@ def prepare_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
     host = args[-1].split("@", 1)[-1]
     if host != entry["ip"] or "StrictHostKeyChecking=yes" not in args:
         return {"ok": False, "reason": "destination_mismatch"}
-    remote = remote_command(entry, label, receipt=receipt, user_id=user_id, execute=False, release=False)
-    if "--database-url" in remote or "--database " in remote:
-        return {"ok": False, "reason": "destination_argument"}
-    observed = runner(args + [remote])
-    checked = _payload(observed, entry)
+    return {"ok": True, "entry": entry, "args": args}
+
+
+def call_remote(gate: dict, label: str, command: str, *, receipt: str, user_id: int, extra: list[str],
+                runner) -> dict:
+    """원격 한 번. {"ok": True, "payload": ...} 또는 래퍼의 거절({"ok": False, "reason": ...})."""
+    try:
+        remote = remote_command(label, command, receipt=receipt, user_id=user_id, extra=extra)
+    except ValueError as exc:
+        return {"ok": False, "reason": str(exc)}
+    try:
+        observed = runner(gate["args"] + [remote])
+    except Exception:  # noqa: BLE001 - ssh 시간 초과 등. traceback 대신 사유 코드
+        return {"ok": False, "reason": "remote_unreadable"}
+    return _payload(observed, gate["entry"], user_id=user_id, receipt=receipt)
+
+
+def _public(payload: dict, extra: dict | None = None) -> dict:
+    body = {k: v for k, v in payload.items() if k != "entry"}
+    body.update(extra or {})
+    return body
+
+
+# ---------------------------------------------------------------- 미리보기·반영
+
+def _block_record(ledger: Path, receipt: str, user_id: int, command: str, reason: str) -> bool:
+    return append_record(ledger, receipt, user_id, "막힘", False, f"{command} {reason}")
+
+
+def preview(config: dict, label: str, command: str, *, receipt: str, user_id: int, ledger: Path, marker: Path,
+            known_hosts: Path, runner, extra: list[str], block: str | None) -> dict:
+    """미리보기 한 번. 원격이 거절하면 막힘 기록(written: 장부에 줄을 썼는가)."""
+    gate = _gate(config, label, ledger=ledger, marker=marker, known_hosts=known_hosts, block=block)
+    if not gate.get("ok"):
+        return {**gate, "written": False}
+    checked = call_remote(gate, label, command, receipt=receipt, user_id=user_id, extra=extra, runner=runner)
     if not checked.get("ok"):
-        return checked
-    return {"ok": True, "reason": "ready", "entry": {"ip": entry["ip"]}, "payload": checked.get("payload")}
+        written = _block_record(ledger, receipt, user_id, command, checked["reason"])
+        return {**checked, "written": written}
+    payload = checked["payload"]
+    written = False
+    if not payload.get("ok"):
+        written = _block_record(ledger, receipt, user_id, command, str(payload.get("reason")))
+    return {"ok": bool(payload.get("ok")), "reason": payload.get("reason"), "payload": payload,
+            "written": written, "gate": gate}
+
+
+def prepare_delete(config: dict, label: str, *, receipt: str, user_id: int, ledger: Path,
+                   marker: Path, known_hosts: Path, runner, encrypt=None, extra: list[str] | None = None) -> dict:
+    """delete 미리보기(dry-run). 조건은 승인·사본·호스트 고정."""
+    result = preview(
+        config, label, "delete", receipt=receipt, user_id=user_id, ledger=ledger, marker=marker,
+        known_hosts=known_hosts, runner=runner, extra=list(extra or []),
+        block=approval_block(stages_for(ledger, receipt, user_id)),
+    )
+    if result.get("payload") is not None:
+        return {**_public(result["payload"]), "written": result["written"], "gate": result.get("gate")}
+    return result
+
+
+def stop_detail(payload: dict) -> str:
+    """청구중단 detail: <reason> <구독>:<result>[:<key_fp>],..."""
+    parts = []
+    for row in payload.get("results") or []:
+        try:
+            sub = int(row.get("sub"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        result = clean_detail(str(row.get("result"))).replace(" ", "_").replace(",", "_").replace(":", "_")
+        item = f"{sub}:{result}"
+        fp = str(row.get("key_fp") or "")
+        if row.get("result") == "removed" and _KEY_FP.fullmatch(fp):
+            item += f":{fp}"
+        parts.append(item)
+    reason = str(payload.get("reason") or "")
+    return f"{reason} {','.join(parts)}" if parts else reason
+
+
+def apply_stop(config: dict, label: str, *, receipt: str, user_id: int, confirm: str, ledger: Path, marker: Path,
+               known_hosts: Path, runner) -> dict:
+    block = identity_block(stages_for(ledger, receipt, user_id))
+    gate = _gate(config, label, ledger=ledger, marker=marker, known_hosts=known_hosts, block=block)
+    if not gate.get("ok"):
+        return {**gate, "written": False, "called": False}
+    checked = call_remote(gate, label, "stop", receipt=receipt, user_id=user_id,
+                          extra=["--apply", "--confirm", confirm], runner=runner)
+    if not checked.get("ok"):
+        # 토스를 불렀는지 모른다. 결과를 못 읽었다는 것만 남긴다(키 지문 없음 → 재적용 때 막힘).
+        append_record(ledger, receipt, user_id, "청구중단", False, checked["reason"])
+        return {**checked, "written": True, "called": True}
+    payload = checked["payload"]
+    if payload.get("ok") or payload.get("results") or payload.get("committed"):
+        append_record(ledger, receipt, user_id, "청구중단", bool(payload.get("committed")), stop_detail(payload))
+        written = True
+    else:
+        written = _block_record(ledger, receipt, user_id, "stop", str(payload.get("reason")))
+    return {"ok": bool(payload.get("ok")), "reason": payload.get("reason"), "payload": payload,
+            "written": written, "called": True}
+
+
+def apply_release(config: dict, label: str, *, receipt: str, user_id: int, confirm: str, ledger: Path,
+                  marker: Path, known_hosts: Path, runner, extra: list[str]) -> dict:
+    block = identity_block(stages_for(ledger, receipt, user_id))
+    gate = _gate(config, label, ledger=ledger, marker=marker, known_hosts=known_hosts, block=block)
+    if not gate.get("ok"):
+        return {**gate, "written": False, "called": False}
+    checked = call_remote(gate, label, "release-stuck", receipt=receipt, user_id=user_id,
+                          extra=[*extra, "--apply", "--confirm", confirm], runner=runner)
+    if not checked.get("ok"):
+        append_record(ledger, receipt, user_id, "예약풀기", False, checked["reason"])
+        return {**checked, "written": True, "called": True}
+    payload = checked["payload"]
+    released = payload.get("released")
+    if payload.get("ok") or payload.get("committed") or released:
+        count = int(released) if isinstance(released, int) else 0
+        append_record(ledger, receipt, user_id, "예약풀기", bool(payload.get("committed")),
+                      f"{payload.get('reason')} {count}")
+        written = True
+    else:
+        written = _block_record(ledger, receipt, user_id, "release-stuck", str(payload.get("reason")))
+    return {"ok": bool(payload.get("ok")), "reason": payload.get("reason"), "payload": payload,
+            "written": written, "called": True}
 
 
 def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledger: Path,
-                   marker: Path, known_hosts: Path, runner, encrypt, script,
-                   gpg_path: Path | None = None) -> dict:
+                   marker: Path, known_hosts: Path, runner, encrypt, script=None,
+                   gpg_path: Path | None = None, confirm: str = "", options: list[str] | None = None,
+                   leave_open: bool = False) -> dict:
+    """미리보기(목적지·문구 확인) → 실행시작 → delete --apply → 완료/실패 → 사본.
+
+    script()는 읽은 출력(dict) 또는 None(못 읽음)을 돌려준다. 못 읽으면 장부를 실행시작에 둔다.
+    """
+    options = list(options or [])
     prepared = prepare_delete(
         config, label, receipt=receipt, user_id=user_id, ledger=ledger, marker=marker,
-        known_hosts=known_hosts, runner=runner, encrypt=encrypt,
+        known_hosts=known_hosts, runner=runner, encrypt=encrypt, extra=options,
     )
     if not prepared.get("ok"):
-        return {**prepared, "called": False, "committed": False}
+        return {"ok": False, "reason": prepared.get("reason"), "called": False, "committed": False,
+                "written": bool(prepared.get("written"))}
+    if script is None:
+        if prepared.get("confirm") != confirm:
+            return {"ok": False, "reason": "confirm_mismatch", "called": False, "committed": False}
+        gate = prepared["gate"]
+
+        def script():
+            checked = call_remote(gate, label, "delete", receipt=receipt, user_id=user_id,
+                                  extra=[*options, "--apply", "--confirm", confirm], runner=runner)
+            if not checked.get("ok"):
+                if checked["reason"] == "remote_unreadable":
+                    return None
+                return {"ok": False, "committed": False, "reason": checked["reason"]}
+            return checked["payload"]
+
     try:
         append_stage(ledger, receipt, user_id, "실행시작", False)
     except OSError:
@@ -269,9 +538,16 @@ def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
     except ValueError:
         return {"ok": False, "reason": "bad_transition", "called": False, "committed": False}
     result = script()
+    if result is None:
+        copied = write_copy(ledger, marker, encrypt, gpg_path or (COPY_DIR / "ledger.txt.gpg"))
+        return {"ok": False, "reason": "remote_unreadable", "called": True, "committed": None,
+                "copied": copied, "stage": "실행시작"}
     committed = bool(result.get("committed"))
     stage = "완료" if result.get("ok") and committed else "실패"
-    append_stage(ledger, receipt, user_id, stage, committed)
+    detail = str(result.get("reason") or "")
+    if stage == "완료" and leave_open:
+        detail += " 원장남김"
+    append_stage(ledger, receipt, user_id, stage, committed, detail)
     copied = write_copy(ledger, marker, encrypt, gpg_path or (COPY_DIR / "ledger.txt.gpg"))
     return {
         "ok": bool(result.get("ok")),
@@ -279,10 +555,14 @@ def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
         "called": True,
         "committed": committed,
         "copied": copied,
+        "stage": stage,
     }
 
 
+# ---------------------------------------------------------------- 재적용
+
 def _payload_dict(observed) -> dict | None:
+    """invoke가 준 것을 dict로. 이미 읽은 dict면 그대로, {"stdout": ...}면 읽는다."""
     if not isinstance(observed, dict):
         return None
     raw = observed.get("stdout")
@@ -297,42 +577,29 @@ def _payload_dict(observed) -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def reapply_accounts(ledger: Path, *, invoke, write_report) -> dict:
-    """복원 재적용. 장부 단계는 바꾸지 않는다."""
-    rows = []
-    for item in reapply_targets(ledger):
-        if item["stage"] == "실행시작":
-            rows.append({**item, "class": "운영자 확인 필요", "committed": False})
+def removed_keys(ledger: Path, receipt: str, user_id: int) -> dict[int, str]:
+    """그 접수·회원의 청구중단 기록에서 removed로 적힌 구독:key_fp. 같은 구독은 마지막 removed가 이긴다."""
+    found: dict[int, str] = {}
+    for row in _mine(ledger, receipt, user_id):
+        if row["stage"] != "청구중단":
             continue
-        dry = _payload_dict(invoke(item, False))
-        if dry is None:
-            rows.append({**item, "class": "막힘", "committed": False})
+        tokens = row["detail"].split(" ", 1)
+        if len(tokens) < 2:
             continue
-        if dry.get("reason") == "absent":
-            rows.append({**item, "class": "재적용 불필요(삭제 유지)", "committed": False})
-            continue
-        if not (dry.get("ok") and dry.get("reason") == "ready"):
-            rows.append({**item, "class": "막힘", "committed": False})
-            continue
-        done = _payload_dict(invoke(item, True))
-        committed = bool(done and done.get("committed") is True)
-        if done and done.get("ok") and committed:
-            rows.append({**item, "class": "커밋 확인", "committed": True})
-        else:
-            rows.append({**item, "class": "막힘", "committed": committed})
-    try:
-        copied = bool(write_report(rows))
-    except Exception:
-        copied = False
-    open_service = copied and all(row["class"] in OPEN_OK for row in rows)
-    return {"open_service": open_service, "rows": rows, "copied": copied, "ok": open_service}
+        for item in tokens[1].split(","):
+            bits = item.split(":")
+            if len(bits) == 3 and bits[1] == "removed" and bits[0].isdigit() and _KEY_FP.fullmatch(bits[2]):
+                found[int(bits[0])] = bits[2]
+    return found
 
 
 def reapply_targets(ledger: Path) -> list[dict]:
+    """마지막 단계 줄(기록 줄은 건너뛴다)이 완료·실행시작인 회원. 철회는 뺀다."""
     latest: dict[str, dict] = {}
-    for line in _lines(ledger):
-        receipt, user_id, _stamp, stage, _committed = line.split("\t")
-        latest[user_id] = {"receipt": receipt, "user_id": int(user_id), "stage": stage}
+    for row in _rows(ledger):
+        if row["stage"] not in STAGES:
+            continue
+        latest[row["user_id"]] = {"receipt": row["receipt"], "user_id": int(row["user_id"]), "stage": row["stage"]}
     chosen = []
     for item in latest.values():
         if item["stage"] == "철회":
@@ -342,6 +609,78 @@ def reapply_targets(ledger: Path) -> list[dict]:
     return chosen
 
 
+def reapply_accounts(ledger: Path, *, invoke, write_report) -> dict:
+    """복원 재적용. 장부 단계는 바꾸지 않는다.
+
+    invoke(item, None) = 미리보기, invoke(item, 미리보기 출력) = 반영. 각각 읽은 dict 또는 None.
+    """
+    rows = []
+    for item in reapply_targets(ledger):
+        if item["stage"] == "실행시작":
+            rows.append({**item, "class": "운영자 확인 필요", "committed": False, "reason": "ledger_open"})
+            continue
+        item = {**item, "expect": removed_keys(ledger, item["receipt"], item["user_id"])}
+        dry = _payload_dict(invoke(item, None))
+        if dry is None:
+            rows.append({**item, "class": "막힘", "committed": False, "reason": "remote_unreadable"})
+            continue
+        if dry.get("reason") == "absent":
+            rows.append({**item, "class": "재적용 불필요(삭제 유지)", "committed": False, "reason": "absent"})
+            continue
+        if not (dry.get("ok") and dry.get("reason") == "ready"):
+            rows.append({**item, "class": "막힘", "committed": False, "reason": str(dry.get("reason"))})
+            continue
+        done = _payload_dict(invoke(item, dry))
+        committed = bool(done and done.get("committed") is True)
+        reason = str(done.get("reason")) if done else "remote_unreadable"
+        if done and done.get("ok") and committed:
+            rows.append({**item, "class": "커밋 확인", "committed": True, "reason": reason})
+        else:
+            rows.append({**item, "class": "막힘", "committed": committed, "reason": reason})
+    try:
+        copied = bool(write_report(rows))
+    except Exception:
+        copied = False
+    open_service = copied and all(row["class"] in OPEN_OK for row in rows)
+    public = [{k: v for k, v in row.items() if k != "expect"} for row in rows]
+    return {"open_service": open_service, "rows": public, "copied": copied, "ok": open_service}
+
+
+def reapply_extra(item: dict, dry: dict | None) -> list[str]:
+    """delete --reapply 인자. --leave-open-ledger는 붙이지 않는다(원장이 열려 있으면 막힘 → 사람이 본다)."""
+    extra = ["--reapply"]
+    expect = item.get("expect") or {}
+    if expect:
+        extra.append("--expect")
+        extra.extend(f"{sid}:{fp}" for sid, fp in sorted(expect.items()))
+    if dry is not None:
+        extra.extend(["--post-fp", str(dry.get("post_fp") or ""), "--comment-fp", str(dry.get("comment_fp") or ""),
+                      "--apply", "--confirm", str(dry.get("confirm") or "")])
+    return extra
+
+
+# ---------------------------------------------------------------- status
+
+def status_of(ledger: Path, receipt: str, user_id: int, *, now: datetime | None = None) -> dict:
+    mine = _mine(ledger, receipt, user_id)
+    stages = [r["stage"] for r in mine if r["stage"] in STAGES]
+    stops = [r for r in mine if r["stage"] == "청구중단"]
+    blocks = [r for r in mine if r["stage"] == "막힘"]
+    dates = _dates(ledger, receipt, user_id)
+    due = date.fromisoformat(dates["due"]) if dates["due"] else None
+    return {
+        "ok": True, "reason": "status", "receipt": receipt, "user_id": user_id, **dates,
+        "overdue": bool(due and today_kst(now) > due),
+        "stage": stages[-1] if stages else None,
+        "stop": ({"detail": stops[-1]["detail"], "committed": stops[-1]["committed"], "at": stops[-1]["stamp"]}
+                 if stops else None),
+        "removed_keys": len(removed_keys(ledger, receipt, user_id)),
+        "blocked": {"detail": blocks[-1]["detail"], "at": blocks[-1]["stamp"]} if blocks else None,
+    }
+
+
+# ---------------------------------------------------------------- CLI
+
 def _refuse_destination(argv: list[str]) -> bool:
     for arg in argv:
         if arg.split("=", 1)[0] in _DESTINATION_FLAGS:
@@ -350,56 +689,160 @@ def _refuse_destination(argv: list[str]) -> bool:
 
 
 def _print(result: dict) -> int:
-    print(json.dumps({k: v for k, v in result.items() if k != "entry"}, ensure_ascii=False))
+    print(json.dumps({k: v for k, v in result.items() if k not in ("entry", "gate", "args")}, ensure_ascii=False))
     return 0 if result.get("ok") else 2
 
 
-def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=None,
-         copy_root: Path | None = None) -> int:
-    raw = list(sys.argv[1:] if argv is None else argv)
-    if _refuse_destination(raw):
-        return _print({"ok": False, "reason": "destination_argument", "committed": False})
-    parser = argparse.ArgumentParser(description="무료 삭제 PC 래퍼")
-    parser.add_argument("command", choices=(
-        "confirm-identity", "approve", "withdraw", "pin-host", "dry-run", "execute", "recover", "reapply",
-    ))
+class _BadArguments(Exception):
+    pass
+
+
+class _QuietParser(argparse.ArgumentParser):
+    def error(self, message: str):  # noqa: ARG002
+        raise _BadArguments()
+
+
+COMMANDS = (
+    "confirm-identity", "approve", "withdraw", "pin-host", "status",
+    "stop-preview", "stop", "release-preview", "release", "dry-run", "execute", "reapply",
+)
+
+
+def _parse(raw: list[str]) -> argparse.Namespace:
+    parser = _QuietParser(description="계정 삭제 PC 래퍼", add_help=False, allow_abbrev=False)
+    parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--label", required=True)
     parser.add_argument("--receipt", default="")
     parser.add_argument("--user", type=int, default=0)
+    parser.add_argument("--received", default=None)
+    parser.add_argument("--confirm", default=None)
     parser.add_argument("--post-fp", default="")
     parser.add_argument("--comment-fp", default="")
-    parser.add_argument("--service-started-at", default="")
-    args = parser.parse_args(raw)
+    parser.add_argument("--refund-from", default=None)
+    parser.add_argument("--leave-open-ledger", action="store_true")
+    parser.add_argument("--service-started-at", default=None)
+    return parser.parse_args(raw)
+
+
+def _valid_day(raw: str) -> bool:
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw or ""):
+        return False
+    try:
+        date.fromisoformat(raw)
+    except ValueError:
+        return False
+    return True
+
+
+def _check_args(args: argparse.Namespace) -> str | None:
+    """원격에 넘기기 전에 래퍼가 거절할 인자. 서버도 같은 것을 거절한다."""
+    if args.command in ("pin-host", "reapply"):
+        return None
+    if not _TOKEN.fullmatch(args.receipt or "") or args.user <= 0:
+        return "bad_arguments"
+    if args.received is not None and (args.command != "confirm-identity" or not _valid_day(args.received)):
+        return "bad_arguments"
+    if args.refund_from is not None and (args.command not in ("dry-run", "execute") or not _valid_day(args.refund_from)):
+        return "bad_arguments"
+    if args.leave_open_ledger and args.command not in ("dry-run", "execute"):
+        return "bad_arguments"
+    if (args.post_fp or args.comment_fp) and (
+        args.command not in ("dry-run", "execute")
+        or not (_FP64.fullmatch(args.post_fp) and _FP64.fullmatch(args.comment_fp))
+    ):
+        return "bad_arguments"
+    if args.service_started_at is not None and (
+        args.command not in ("release-preview", "release") or not args.service_started_at.strip()
+    ):
+        return "bad_arguments"
+    needs_confirm = args.command in ("stop", "release", "execute")
+    if needs_confirm and not (args.confirm or "").strip():
+        return "confirm_required"
+    if not needs_confirm and args.confirm is not None:
+        return "bad_arguments"
+    if args.command == "execute" and not (args.post_fp and args.comment_fp):
+        return "fp_required"
+    return None
+
+
+def _delete_options(args: argparse.Namespace) -> list[str]:
+    extra = []
+    if args.refund_from:
+        extra += ["--refund-from", args.refund_from]
+    if args.post_fp:
+        extra += ["--post-fp", args.post_fp, "--comment-fp", args.comment_fp]
+    if args.leave_open_ledger:
+        extra.append("--leave-open-ledger")
+    return extra
+
+
+def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=None,
+         copy_root: Path | None = None, now: datetime | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if _refuse_destination(raw):
+        return _print({"ok": False, "reason": "destination_argument", "committed": False})
+    try:
+        args = _parse(raw)
+    except _BadArguments:
+        return _print({"ok": False, "reason": "bad_arguments", "committed": False})
+    refused = _check_args(args)
+    if refused:
+        return _print({"ok": False, "reason": refused, "committed": False})
     root = ledger_dir()
     copies = Path(copy_root) if copy_root is not None else COPY_DIR
     config_path = Path(os.environ.get("U5_WRAPPER_CONFIG", "").strip() or (root / "wrapper.json"))
     ledger = root / "ledger.txt"
     marker = root / "ledger.sha"
     known = root / f"known_hosts_{args.label}"
+    gpg = copies / "ledger.txt.gpg"
+    run = runner or _ssh
+    enc = encrypt or _encrypt
     config = load_config(config_path)
-    try:
-        if args.command == "pin-host":
-            return _print(pin_host(_entry(config, args.label), known, keyscan=keyscan or _keyscan))
-        if args.command == "confirm-identity":
-            append_stage(ledger, args.receipt, args.user, "본인확인완료", False)
-            return _print({"ok": True, "reason": "본인확인완료"})
-        if args.command == "approve":
-            append_stage(ledger, args.receipt, args.user, "삭제승인", False)
-            return _print({"ok": True, "reason": "삭제승인"})
-        if args.command == "withdraw":
-            append_stage(ledger, args.receipt, args.user, "철회", False)
-            return _print({"ok": True, "reason": "철회"})
-    except ValueError:
-        return _print({"ok": False, "reason": "bad_transition"})
-    if args.command == "reapply":
-        entry = _entry(config, args.label)
 
-        def invoke(item, execute):
-            remote = remote_command(
-                entry, args.label, receipt=item["receipt"], user_id=item["user_id"],
-                execute=execute, release=False, post_fp=args.post_fp, comment_fp=args.comment_fp,
-            )
-            return (runner or _ssh)(ssh_args(entry, known) + [remote])
+    def copied_after_write(written: bool) -> dict:
+        # 장부에 줄을 쓴 뒤에는 언제나 암호화 사본과 지문 표식을 갱신한다.
+        if not written:
+            return {}
+        return {"copied": write_copy(ledger, marker, enc, gpg)}
+
+    if args.command == "pin-host":
+        try:
+            return _print(pin_host(_entry(config, args.label), known, keyscan=keyscan or _keyscan))
+        except ValueError as exc:
+            return _print({"ok": False, "reason": str(exc)})
+    if args.command == "status":
+        return _print(status_of(ledger, args.receipt, args.user, now=now))
+    local = {"confirm-identity": "본인확인완료", "approve": "삭제승인", "withdraw": "철회"}
+    if args.command in local:
+        stage = local[args.command]
+        detail = ""
+        if stage == "본인확인완료":
+            detail = f"접수일={args.received or today_kst(now).isoformat()}"
+        try:
+            append_stage(ledger, args.receipt, args.user, stage, False, detail)
+        except ValueError:
+            return _print({"ok": False, "reason": "bad_transition"})
+        copied = copied_after_write(True)
+        body = {"ok": copied["copied"], "reason": stage if copied["copied"] else "copy_failed", "stage": stage,
+                **copied, **_dates(ledger, args.receipt, args.user)}
+        return _print(body)
+
+    if args.command == "reapply":
+        if "destination" in config:
+            return _print({"ok": False, "reason": "operator_destination"})
+        try:
+            entry = _entry(config, args.label)
+        except ValueError as exc:
+            return _print({"ok": False, "reason": str(exc)})
+        # 호스트 키가 고정되지 않았으면 ssh(StrictHostKeyChecking=yes)가 실패한다 → 건마다 remote_unreadable → 막힘.
+        gate = {"entry": entry, "args": ssh_args(entry, known)}
+
+        def invoke(item, dry):
+            checked = call_remote(gate, args.label, "delete", receipt=item["receipt"], user_id=item["user_id"],
+                                  extra=reapply_extra(item, dry), runner=run)
+            if not checked.get("ok"):
+                return {"ok": False, "committed": False, "reason": checked["reason"]}
+            return checked["payload"]
 
         def write_report(rows):
             stamp = datetime.now(KST).strftime("%Y%m%dT%H%M%S")
@@ -410,58 +853,75 @@ def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=No
                 report = root / f"reapply_{stamp}_{suffix}.txt"
             lines = [
                 f"{row['receipt']}\t{row['user_id']}\t{row['class']}\t{str(bool(row['committed'])).lower()}"
+                f"\t{clean_detail(row.get('reason', ''))}"
                 for row in rows
             ]
             report.write_bytes(("\n".join(lines) + ("\n" if lines else "")).encode("utf-8"))
             return write_copy(
-                report, report.with_name(report.name + ".sha"), encrypt or _encrypt,
-                copies / f"{report.name}.gpg", ledger_gpg=copies / "ledger.txt.gpg",
+                report, report.with_name(report.name + ".sha"), enc,
+                copies / f"{report.name}.gpg", ledger_gpg=gpg,
             )
 
         return _print(reapply_accounts(ledger, invoke=invoke, write_report=write_report))
+
+    common = dict(receipt=args.receipt, user_id=args.user, ledger=ledger, marker=marker, known_hosts=known,
+                  runner=run)
+    if args.command == "stop-preview":
+        result = preview(config, args.label, "stop", extra=[],
+                         block=identity_block(stages_for(ledger, args.receipt, args.user)), **common)
+        return _print(_preview_body(result, ledger, args, copied_after_write))
+    if args.command == "release-preview":
+        extra = ["--service-started-at", args.service_started_at] if args.service_started_at else []
+        result = preview(config, args.label, "release-stuck", extra=extra,
+                         block=identity_block(stages_for(ledger, args.receipt, args.user)), **common)
+        return _print(_preview_body(result, ledger, args, copied_after_write, dated=False))
     if args.command == "dry-run":
-        return _print(prepare_delete(
-            config, args.label, receipt=args.receipt, user_id=args.user, ledger=ledger,
-            marker=marker, known_hosts=known, runner=runner or _ssh,
-        ))
-    if args.command == "recover":
-        prepared = prepare_delete(
-            config, args.label, receipt=args.receipt, user_id=args.user, ledger=ledger,
-            marker=marker, known_hosts=known, runner=runner or _ssh,
-        )
-        if not prepared.get("ok"):
-            return _print(prepared)
-        entry = _entry(config, args.label)
-        remote = remote_command(
-            entry, args.label, receipt=args.receipt, user_id=args.user, execute=True,
-            release=True, service_started_at=args.service_started_at,
-        )
-        observed = (runner or _ssh)(ssh_args(entry, known) + [remote])
-        payload = json.loads(observed["stdout"]) if observed.get("stdout") else observed
-        return _print(payload)
+        result = prepare_delete(config, args.label, extra=_delete_options(args), **common)
+        return _print(_preview_body(result, ledger, args, copied_after_write))
+    if args.command == "stop":
+        result = apply_stop(config, args.label, confirm=args.confirm, **common)
+        return _print(_apply_body(result, copied_after_write))
+    if args.command == "release":
+        extra = ["--service-started-at", args.service_started_at] if args.service_started_at else []
+        result = apply_release(config, args.label, confirm=args.confirm, extra=extra, **common)
+        return _print(_apply_body(result, copied_after_write))
     if args.command == "execute":
-        entry = _entry(config, args.label)
-        remote = remote_command(
-            entry, args.label, receipt=args.receipt, user_id=args.user, execute=True, release=False,
-            post_fp=args.post_fp, comment_fp=args.comment_fp,
+        result = execute_delete(
+            config, args.label, encrypt=enc, gpg_path=gpg, confirm=args.confirm,
+            options=_delete_options(args), leave_open=args.leave_open_ledger, **common,
         )
-
-        def script():
-            observed = (runner or _ssh)(ssh_args(entry, known) + [remote])
-            if observed.get("stdout"):
-                return json.loads(observed["stdout"])
-            return observed
-
-        return _print(execute_delete(
-            config, args.label, receipt=args.receipt, user_id=args.user, ledger=ledger,
-            marker=marker, known_hosts=known, runner=runner or _ssh,
-            encrypt=encrypt or _encrypt, script=script, gpg_path=copies / "ledger.txt.gpg",
-        ))
+        if result.pop("written", False) and "copied" not in result:
+            result.update(copied_after_write(True))
+        return _print(result)
     return _print({"ok": False, "reason": "unknown_command"})
 
 
+def _preview_body(result: dict, ledger: Path, args, copied_after_write, *, dated: bool = True) -> dict:
+    if result.get("payload") is not None:
+        body = _public(result["payload"])
+    else:
+        body = {k: v for k, v in result.items() if k not in ("written", "gate")}
+    if dated:
+        body.update(_dates(ledger, args.receipt, args.user))
+    body.update(copied_after_write(bool(result.get("written"))))
+    return body
+
+
+def _apply_body(result: dict, copied_after_write) -> dict:
+    if result.get("payload") is not None:
+        body = _public(result["payload"])
+    else:
+        body = {k: v for k, v in result.items() if k not in ("written", "gate", "called")}
+    body.update(copied_after_write(bool(result.get("written"))))
+    return body
+
+
 def _ssh(args: list[str]) -> dict:
-    proc = subprocess.run(args, capture_output=True, text=True, timeout=120, check=False)
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=SSH_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired:
+        return {"stdout": "", "returncode": None}
     return {"stdout": proc.stdout, "returncode": proc.returncode}
 
 
