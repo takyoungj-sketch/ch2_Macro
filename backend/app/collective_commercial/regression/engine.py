@@ -82,13 +82,43 @@ def _add_cat_dummies(
         return pd.DataFrame(index=work.index), {}, [], None
     series = normalize_categories(work[col])
     cats = sorted(c for c in series.unique() if c != UNKNOWN)
-    if not cats:
+    if len(cats) < 2:
+        # 실제 범주가 하나뿐이면 전처럼 변수를 뺀다(빈칸 더미는 도로 조건이 아니라 신고 차이를 잡는다).
         return pd.DataFrame(index=work.index), {}, [], None
     dummies, _levels, _ref = categorical_dummies(series, prefix, reference=cats[0])
     if dummies.empty:
         return pd.DataFrame(index=work.index), {}, [], None
     labels = {c: label_fn(c) for c in dummies.columns}
     return dummies, labels, cats, cats[0]
+
+
+_UNKNOWN_COL_PREFIXES = ("zone_", "use_", "roadw_")
+
+
+def _drop_redundant_unknown_columns(X: pd.DataFrame, y: pd.Series) -> tuple[pd.DataFrame, list[str]]:
+    """「미상」 더미가 다른 열로 완전히 설명되면(넣어도 rank가 안 늘면) 그 열만 뺀다.
+
+    적합에 실제로 쓰이는 행(X·y가 모두 유한한 행)에서 잰다. 그렇지 않으면 예측점이 식별되지 않는다.
+    """
+    unknown = [c for c in X.columns if c.startswith(_UNKNOWN_COL_PREFIXES) and c.endswith(f"_{UNKNOWN}")]
+    if not unknown:
+        return X, []
+    ok = np.isfinite(X.to_numpy(dtype=float)).all(axis=1) & np.isfinite(y.to_numpy(dtype=float))
+    if not ok.any():
+        return X, []
+    redundant: list[str] = []
+    keep = [c for c in X.columns]
+    for col in unknown:
+        rest = [c for c in keep if c != col]
+        base = np.column_stack([np.ones(int(ok.sum())), X.loc[ok, rest].to_numpy(dtype=float)])
+        if np.linalg.matrix_rank(base) == np.linalg.matrix_rank(
+            np.column_stack([np.ones(int(ok.sum())), X.loc[ok, keep].to_numpy(dtype=float)])
+        ):
+            redundant.append(col)
+            keep = rest
+    if not redundant:
+        return X, []
+    return X[keep], redundant
 
 
 def _continuous_range(work: pd.DataFrame, col: str) -> tuple[float, float] | None:
@@ -494,14 +524,16 @@ def _run_regression_core(
         )
         return None, pd.DataFrame(), meta, resp
 
-    X_const = sm.add_constant(X, has_constant="add")
-
     warnings = [*prep_warnings, *base_warnings]
     model_type = req.model_type
     if model_type == "log" and (y <= 0).any():
         warnings.append("price≤0 거래가 있어 선형모델로 대체")
         model_type = "linear"
     y_fit = np.log(y) if model_type == "log" else y
+    X, dropped_unknown = _drop_redundant_unknown_columns(X, y_fit)
+    if dropped_unknown:
+        warnings.append("「미상」 열이 다른 열로 모두 설명돼 식에서 뺐습니다: " + ", ".join(dropped_unknown))
+    X_const = sm.add_constant(X, has_constant="add")
     try:
         model = sm.OLS(y_fit, X_const, missing="drop").fit()
     except Exception as exc:
