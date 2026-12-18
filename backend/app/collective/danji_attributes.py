@@ -658,7 +658,7 @@ def _attach_list_attr_fields(conn: Connection, items: list[BuildingStatsRow]) ->
                    builder_is_joint, attr_quality_flags, match_tier, match_rule
             FROM {ATTRIBUTES_TABLE}
             WHERE snapshot_ym = :snap
-              AND building_key = ANY(:keys)
+              AND building_key = ANY(CAST(:keys AS char(64)[]))
             """
         ),
         {"snap": snap, "keys": keys},
@@ -705,7 +705,7 @@ def _attach_list_land_prices(conn: Connection, items: list[BuildingStatsRow]) ->
             SELECT DISTINCT ON (building_key, asset_type)
                    building_key, asset_type, assessed_land_price, assessed_land_price_year
             FROM {LAND_PRICE_TABLE}
-            WHERE building_key = ANY(:keys)
+            WHERE building_key = ANY(CAST(:keys AS char(64)[]))
             ORDER BY building_key, asset_type, assessed_land_price_year DESC NULLS LAST
             """
         ),

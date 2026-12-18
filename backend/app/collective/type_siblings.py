@@ -143,7 +143,7 @@ def _fetch_mart_lot_stats(
               FROM collective_building_stats
               WHERE as_of_month = :as_of
                 AND window_years = :wy
-                AND building_key = ANY(:keys)
+                AND building_key = ANY(CAST(:keys AS char(64)[]))
                 AND asset_type IN ('apartment', 'officetel')
                 AND beopjungri_code IS NOT NULL
                 AND lot_number IS NOT NULL
@@ -197,7 +197,7 @@ def _fetch_live_lot_stats(
                      btrim(beopjungri_code::text) AS bj,
                      btrim(lot_number) AS lot
               FROM collective_transactions
-              WHERE building_key = ANY(:keys)
+              WHERE building_key = ANY(CAST(:keys AS char(64)[]))
                 AND asset_type IN ('apartment', 'officetel')
                 AND is_valid = true
                 AND beopjungri_code IS NOT NULL

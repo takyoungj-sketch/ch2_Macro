@@ -222,7 +222,7 @@ def _fetch_annual_years(conn: Connection, building_keys: list[str]) -> dict[str,
             """
             SELECT building_key, contract_year, count
             FROM collective_building_annual_stats
-            WHERE building_key = ANY(:keys)
+            WHERE building_key = ANY(CAST(:keys AS char(64)[]))
             """
         ),
         {"keys": building_keys},
@@ -633,7 +633,7 @@ def _presale_road_lot(
                 FROM collective_transactions
                 WHERE is_valid = true
                   AND asset_type = 'presale'
-                  AND building_key = ANY(:keys)
+                  AND building_key = ANY(CAST(:keys AS char(64)[]))
             ),
             roads AS (
                 SELECT DISTINCT ON (building_key)
