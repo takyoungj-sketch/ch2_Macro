@@ -22,6 +22,12 @@ from app.collective.regression.engine import (
     row_max_floors,
     _set_floor_reference_option,
 )
+from app.regression_missing import (
+    UNKNOWN,
+    categorical_dummies,
+    normalize_categories,
+    rare_unknown_warning,
+)
 from app.collective.regression.presentation import enrich_regression_response
 from app.collective.schemas import ContinuousRange
 from app.collective_commercial.schemas import (
@@ -67,14 +73,20 @@ def _add_cat_dummies(
     prefix: str,
     label_fn,
 ) -> tuple[pd.DataFrame, dict[str, str], list[str], str | None]:
-    if col not in work.columns or not work[col].notna().any():
+    """범주 더미. 빈 값은 「미상」 범주로 따로 두고 기준이 되지 않는다.
+
+    기준 범주는 이름순 첫 실제 범주(기존 규칙 유지). 반환 범주 목록은 실제 범주만이라
+    예측 선택지에 「미상」이 나오지 않는다.
+    """
+    if col not in work.columns:
         return pd.DataFrame(index=work.index), {}, [], None
-    series = work[col].astype(str).str.strip()
-    series = series.replace({"nan": pd.NA, "None": pd.NA, "": pd.NA})
-    cats = sorted(c for c in series.dropna().unique() if c and c not in ("nan", "None"))
-    if len(cats) < 2:
+    series = normalize_categories(work[col])
+    cats = sorted(c for c in series.unique() if c != UNKNOWN)
+    if not cats:
         return pd.DataFrame(index=work.index), {}, [], None
-    dummies = pd.get_dummies(series, prefix=prefix, drop_first=True)
+    dummies, _levels, _ref = categorical_dummies(series, prefix, reference=cats[0])
+    if dummies.empty:
+        return pd.DataFrame(index=work.index), {}, [], None
     labels = {c: label_fn(c) for c in dummies.columns}
     return dummies, labels, cats, cats[0]
 
@@ -229,6 +241,7 @@ def _build_design_matrix(
             parts.append(period_part)
             labels.update(period_labels)
 
+    unknown_cols: list[tuple[str, str]] = []
     if req.variables.zone_type:
         zone_part, zone_labels, zone_cats, zone_ref = _add_cat_dummies(
             work, "zone_type", "zone", lambda c: f"용도지역 {c.replace('zone_', '')} (기준 대비)"
@@ -238,6 +251,7 @@ def _build_design_matrix(
             labels.update(zone_labels)
             meta.zone_categories = zone_cats
             meta.zone_reference = zone_ref
+            unknown_cols.append(("zone_type", "용도지역"))
 
     if req.variables.building_use:
         use_part, use_labels, use_cats, use_ref = _add_cat_dummies(
@@ -248,6 +262,7 @@ def _build_design_matrix(
             labels.update(use_labels)
             meta.building_use_categories = use_cats
             meta.building_use_reference = use_ref
+            unknown_cols.append(("building_use", "건축물용도"))
 
     if req.variables.road_width and is_shop:
         rw_part, rw_labels, rw_cats, rw_ref = _add_cat_dummies(
@@ -261,6 +276,11 @@ def _build_design_matrix(
             labels.update(rw_labels)
             meta.road_width_categories = rw_cats
             meta.road_width_reference = rw_ref
+            unknown_cols.append(("road_width_label", "도로조건"))
+
+    rare_note = rare_unknown_warning(work, unknown_cols, unit="건")
+    if rare_note:
+        warnings.append(rare_note)
 
     meta.column_labels = labels
     meta.floor_dummy_cols = floor_dummy_cols

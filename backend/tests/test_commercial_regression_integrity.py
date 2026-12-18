@@ -262,3 +262,77 @@ def test_date_filter_uses_exact_bounds():
 @pytest.mark.parametrize("name", ["time_2024H2", "shop_high", "fac_3p", "clu_road"])
 def test_category_effect_is_reference_comparison(name):
     assert "기준 대비" in interpret_coefficient(name, name, 200, model_type="linear")
+
+
+# ---- IMP-033: 빈 도로조건은 「미상」 범주 ----
+
+def _road_df(blank_n=0, cats=("25m미만", "8m미만", "12m미만"), counts=(10, 40, 20)):
+    rng = np.random.default_rng(33)
+    labels = [c for c, k in zip(cats, counts) for _ in range(k)]
+    labels += [None] * blank_n
+    n = len(labels)
+    df = sample().iloc[:1].copy()
+    df = pd.concat([df] * n, ignore_index=True)
+    area = rng.uniform(50, 120, n)
+    df["transaction_id"] = np.arange(n)
+    df["gross_area"] = area
+    df["price"] = 10000 + 400 * area + rng.normal(0, 100, n)
+    df["unit_price"] = df["price"] / area
+    df["building_age"] = rng.integers(1, 30, n)
+    df["road_width_label"] = labels
+    return df
+
+
+def _road_req():
+    return CommercialRegressionRequest(variables=CommercialRegressionSpec(
+        floor=False, zone_type=False, building_use=False, road_width=True,
+        contract_period=False))
+
+
+def test_blank_road_width_becomes_unknown_dummy_with_same_reference():
+    df = _road_df(blank_n=7)
+    part, labels, cats, ref = engine._add_cat_dummies(
+        df, "road_width_label", "roadw", lambda c: f"도로폭 {c.replace('roadw_', '')} (기준 대비)")
+    assert ref == sorted(cats)[0] == "12m미만"          # 이름순 첫째, 최다(8m미만) 아님
+    assert "미상" not in cats
+    assert "roadw_미상" in part.columns and part["roadw_미상"].sum() == 7
+    assert "roadw_12m미만" not in part.columns
+    assert labels["roadw_미상"] == "도로폭 미상 (기준 대비)"
+    assert part.to_numpy().dtype == float
+
+
+def test_no_blank_design_matrix_unchanged():
+    df = _road_df(blank_n=0)
+    part, _, cats, ref = engine._add_cat_dummies(df, "road_width_label", "roadw", lambda c: c)
+    old = pd.get_dummies(df["road_width_label"], prefix="roadw", drop_first=True).astype(float)
+    assert list(part.columns) == list(old.columns)
+    pd.testing.assert_frame_equal(part, old, check_dtype=False)
+    assert ref == "12m미만" and cats == sorted(cats)
+
+
+def test_single_real_category_with_blank_gets_unknown_dummy():
+    df = _road_df(blank_n=6, cats=("25m미만",), counts=(30,))
+    part, _, cats, ref = engine._add_cat_dummies(df, "road_width_label", "roadw", lambda c: c)
+    assert list(part.columns) == ["roadw_미상"] and cats == ["25m미만"] and ref == "25m미만"
+    none_blank = _road_df(blank_n=0, cats=("25m미만",), counts=(30,))
+    assert engine._add_cat_dummies(none_blank, "road_width_label", "roadw", lambda c: c)[0].empty
+    all_blank = none_blank.assign(road_width_label=None)
+    assert engine._add_cat_dummies(all_blank, "road_width_label", "roadw", lambda c: c)[0].empty
+
+
+def test_rare_unknown_warning_and_no_unknown_in_predict_options():
+    df, req = _road_df(blank_n=3), _road_req()
+    _, X, meta, resp = engine._run_regression_core(df, req, is_shop=True)
+    assert any("미상 범주가 적습니다" in w and "도로조건 3건" in w for w in resp.warnings)
+    assert "roadw_미상" in X.columns
+    assert "미상" not in meta.road_width_categories
+    assert "미상" not in (engine._meta_to_predict_options(meta, req).road_width_labels or [])
+    with pytest.raises(ValueError, match="도로조건"):
+        engine._inputs_to_x_row(X, meta, req, CommercialRegressionPredictInputs(
+            gross_area=85, building_age=10, road_width_label="미상"))
+    row = engine._inputs_to_x_row(X, meta, req, CommercialRegressionPredictInputs(
+        gross_area=85, building_age=10, road_width_label="8m미만"))
+    assert row["roadw_미상"] == 0.0 and row["roadw_8m미만"] == 1.0
+    many = _road_df(blank_n=9)
+    _, _, _, resp2 = engine._run_regression_core(many, req, is_shop=True)
+    assert not any("미상 범주가 적습니다" in w for w in resp2.warnings)
