@@ -11,6 +11,7 @@ python scripts/ops/u5_delete_wrapper.py <명령> --label <라벨> --receipt <접
   dry-run [--refund-from D] [--leave-open-ledger] [--post-fp F --comment-fp F]   삭제 미리보기
   execute --confirm <문구> --post-fp F --comment-fp F [--refund-from D] [--leave-open-ledger]
   reapply                                    복원 뒤 재적용(delete --reapply --expect)
+  recopy                                     원격 없음. 지금 장부로 암호화 사본과 ledger.sha만 다시 만든다
 
 서버에서는 backend/scripts/platform_paid_delete.py만 부른다. 확인 문구는 래퍼가 만들지 않는다:
 미리보기 출력의 confirm을 운영자가 --confirm으로 그대로 넘기고, 래퍼는 고치지 않고 --apply --confirm으로 전달한다.
@@ -54,6 +55,7 @@ LEDGER_DIR = Path(r"D:\CH2_backup\deletion_ledger")
 COPY_DIR = Path(r"G:\CH2_backup\deletion_ledger")
 KST = timezone(timedelta(hours=9))
 DUE_DAYS = 10
+UNVERIFIED = "미확인"  # 서버 식별(server_id·database) 대조를 통과하지 못한 출력의 막힘 사유에 붙인다
 OPEN_OK = {"재적용 불필요(삭제 유지)", "커밋 확인"}
 _DESTINATION_FLAGS = ("--database-url", "--database", "--ip", "--host", "--destination")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{1,40}")
@@ -323,6 +325,7 @@ def _payload(raw, entry: dict, *, user_id: int | None = None, receipt: str | Non
 
     출력이 비었거나 JSON 한 줄(객체)이 아니면 remote_unreadable.
     서버가 DB에 닿기 전에 거절하면(ok: false) server_id·database가 없다: 그 거절은 그대로 넘기되 verified: false.
+    verified가 아닌 출력은 사유를 보여 주는 데까지만 쓴다. 장부의 결과 기록·재적용 분류에는 쓰지 않는다.
     성공(ok: true) 출력은 반드시 server_id·database가 맞아야 한다.
     """
     if not isinstance(raw, dict):
@@ -421,7 +424,7 @@ def preview(config: dict, label: str, command: str, *, receipt: str, user_id: in
     if not payload.get("ok"):
         written = _block_record(ledger, receipt, user_id, command, str(payload.get("reason")))
     return {"ok": bool(payload.get("ok")), "reason": payload.get("reason"), "payload": payload,
-            "written": written, "gate": gate}
+            "verified": checked["verified"], "written": written, "gate": gate}
 
 
 def prepare_delete(config: dict, label: str, *, receipt: str, user_id: int, ledger: Path,
@@ -433,7 +436,8 @@ def prepare_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
         block=approval_block(stages_for(ledger, receipt, user_id)),
     )
     if result.get("payload") is not None:
-        return {**_public(result["payload"]), "written": result["written"], "gate": result.get("gate")}
+        return {**_public(result["payload"]), "verified": result["verified"], "written": result["written"],
+                "gate": result.get("gate")}
     return result
 
 
@@ -464,11 +468,17 @@ def apply_stop(config: dict, label: str, *, receipt: str, user_id: int, confirm:
     checked = call_remote(gate, label, "stop", receipt=receipt, user_id=user_id,
                           extra=["--apply", "--confirm", confirm], runner=runner)
     if not checked.get("ok"):
-        # 토스를 불렀는지 모른다. 결과를 못 읽었다는 것만 남긴다(키 지문 없음 → 재적용 때 막힘).
-        append_record(ledger, receipt, user_id, "청구중단", False, checked["reason"])
-        return {**checked, "written": True, "called": True}
+        if checked["reason"] == "remote_unreadable":
+            # 토스를 불렀는지 모른다. 결과를 못 읽었다는 것만 남긴다(키 지문 없음 → 재적용 때 막힘).
+            append_record(ledger, receipt, user_id, "청구중단", False, checked["reason"])
+            return {**checked, "written": True, "called": True}
+        written = _block_record(ledger, receipt, user_id, "stop", f"{checked['reason']} {UNVERIFIED}")
+        return {**checked, "written": written, "called": True}
     payload = checked["payload"]
-    if payload.get("ok") or payload.get("results") or payload.get("committed"):
+    if not checked["verified"]:
+        # 서버 식별이 없는 출력의 results·committed·key_fp는 장부에 옮기지 않는다.
+        written = _block_record(ledger, receipt, user_id, "stop", f"{payload.get('reason')} {UNVERIFIED}")
+    elif payload.get("ok") or payload.get("results") or payload.get("committed"):
         append_record(ledger, receipt, user_id, "청구중단", bool(payload.get("committed")), stop_detail(payload))
         written = True
     else:
@@ -486,11 +496,16 @@ def apply_release(config: dict, label: str, *, receipt: str, user_id: int, confi
     checked = call_remote(gate, label, "release-stuck", receipt=receipt, user_id=user_id,
                           extra=[*extra, "--apply", "--confirm", confirm], runner=runner)
     if not checked.get("ok"):
-        append_record(ledger, receipt, user_id, "예약풀기", False, checked["reason"])
-        return {**checked, "written": True, "called": True}
+        if checked["reason"] == "remote_unreadable":
+            append_record(ledger, receipt, user_id, "예약풀기", False, checked["reason"])
+            return {**checked, "written": True, "called": True}
+        written = _block_record(ledger, receipt, user_id, "release-stuck", f"{checked['reason']} {UNVERIFIED}")
+        return {**checked, "written": written, "called": True}
     payload = checked["payload"]
     released = payload.get("released")
-    if payload.get("ok") or payload.get("committed") or released:
+    if not checked["verified"]:
+        written = _block_record(ledger, receipt, user_id, "release-stuck", f"{payload.get('reason')} {UNVERIFIED}")
+    elif payload.get("ok") or payload.get("committed") or released:
         count = int(released) if isinstance(released, int) else 0
         append_record(ledger, receipt, user_id, "예약풀기", bool(payload.get("committed")),
                       f"{payload.get('reason')} {count}")
@@ -507,7 +522,7 @@ def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
                    leave_open: bool = False) -> dict:
     """미리보기(목적지·문구 확인) → 실행시작 → delete --apply → 완료/실패 → 사본.
 
-    script()는 읽은 출력(dict) 또는 None(못 읽음)을 돌려준다. 못 읽으면 장부를 실행시작에 둔다.
+    script()는 읽은 출력(dict) 또는 None(커밋됐는지 모름)을 돌려준다. 모르면 장부를 실행시작에 둔다.
     """
     options = list(options or [])
     prepared = prepare_delete(
@@ -517,6 +532,9 @@ def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
     if not prepared.get("ok"):
         return {"ok": False, "reason": prepared.get("reason"), "called": False, "committed": False,
                 "written": bool(prepared.get("written"))}
+    if prepared.get("verified") is not True:  # _payload가 ok: true에는 식별을 요구한다. 시작 줄 앞에서 한 번 더 본다
+        return {"ok": False, "reason": "preview_unverified", "called": False, "committed": False}
+    unknown = {"reason": "remote_unreadable"}
     if script is None:
         if prepared.get("confirm") != confirm:
             return {"ok": False, "reason": "confirm_mismatch", "called": False, "committed": False}
@@ -527,8 +545,14 @@ def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
                                   extra=[*options, "--apply", "--confirm", confirm], runner=runner)
             if not checked.get("ok"):
                 # 못 읽었거나 서버·DB 대조가 틀린 반영 출력: 커밋됐는지 모른다 → 실행시작에 둔다(운영자 확인).
+                unknown["reason"] = checked["reason"]
                 return None
-            return checked["payload"]
+            payload = checked["payload"]
+            if not checked["verified"] and payload.get("committed") is not False:
+                # 식별 없는 출력은 "커밋 안 함"이라고 분명히 적힌 거절만 실패로 적는다. 그 밖은 모르는 것이다.
+                unknown["reason"] = str(payload.get("reason"))
+                return None
+            return payload
 
     try:
         append_stage(ledger, receipt, user_id, "실행시작", False)
@@ -539,7 +563,7 @@ def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
     result = script()
     if result is None:
         copied = write_copy(ledger, marker, encrypt, gpg_path or (COPY_DIR / "ledger.txt.gpg"))
-        return {"ok": False, "reason": "remote_unreadable", "called": True, "committed": None,
+        return {"ok": False, "reason": unknown["reason"], "called": True, "committed": None,
                 "copied": copied, "stage": "실행시작"}
     committed = bool(result.get("committed"))
     stage = "완료" if result.get("ok") and committed else "실패"
@@ -560,20 +584,17 @@ def execute_delete(config: dict, label: str, *, receipt: str, user_id: int, ledg
 
 # ---------------------------------------------------------------- 재적용
 
-def _payload_dict(observed) -> dict | None:
-    """invoke가 준 것을 dict로. 이미 읽은 dict면 그대로, {"stdout": ...}면 읽는다."""
-    if not isinstance(observed, dict):
-        return None
-    raw = observed.get("stdout")
-    if raw is None and ("ok" in observed or "reason" in observed or "committed" in observed):
-        return observed
-    if raw is None or not str(raw).strip():
-        return None
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
+def _verified_payload(checked) -> tuple[dict | None, str]:
+    """call_remote의 결과에서 믿어도 되는 출력과 사유. 서버 식별 대조를 통과하지 못했으면 출력은 None."""
+    if not isinstance(checked, dict):
+        return None, "remote_unreadable"
+    payload = checked.get("payload")
+    if not checked.get("ok") or not isinstance(payload, dict):
+        return None, str(checked.get("reason") or "remote_unreadable")
+    reason = str(payload.get("reason"))
+    if checked.get("verified") is not True:
+        return None, f"{reason} {UNVERIFIED}"
+    return payload, reason
 
 
 def removed_keys(ledger: Path, receipt: str, user_id: int) -> dict[int, str]:
@@ -611,7 +632,8 @@ def reapply_targets(ledger: Path) -> list[dict]:
 def reapply_accounts(ledger: Path, *, invoke, write_report) -> dict:
     """복원 재적용. 장부 단계는 바꾸지 않는다.
 
-    invoke(item, None) = 미리보기, invoke(item, 미리보기 출력) = 반영. 각각 읽은 dict 또는 None.
+    invoke(item, None) = 미리보기, invoke(item, 미리보기 출력) = 반영. 각각 call_remote의 결과.
+    absent·ready·committed는 서버 식별 대조를 통과한 출력에서만 믿는다. 그 밖은 막힘.
     """
     rows = []
     for item in reapply_targets(ledger):
@@ -619,19 +641,18 @@ def reapply_accounts(ledger: Path, *, invoke, write_report) -> dict:
             rows.append({**item, "class": "운영자 확인 필요", "committed": False, "reason": "ledger_open"})
             continue
         item = {**item, "expect": removed_keys(ledger, item["receipt"], item["user_id"])}
-        dry = _payload_dict(invoke(item, None))
+        dry, reason = _verified_payload(invoke(item, None))
         if dry is None:
-            rows.append({**item, "class": "막힘", "committed": False, "reason": "remote_unreadable"})
+            rows.append({**item, "class": "막힘", "committed": False, "reason": reason})
             continue
         if dry.get("reason") == "absent":
             rows.append({**item, "class": "재적용 불필요(삭제 유지)", "committed": False, "reason": "absent"})
             continue
         if not (dry.get("ok") and dry.get("reason") == "ready"):
-            rows.append({**item, "class": "막힘", "committed": False, "reason": str(dry.get("reason"))})
+            rows.append({**item, "class": "막힘", "committed": False, "reason": reason})
             continue
-        done = _payload_dict(invoke(item, dry))
+        done, reason = _verified_payload(invoke(item, dry))
         committed = bool(done and done.get("committed") is True)
-        reason = str(done.get("reason")) if done else "remote_unreadable"
         if done and done.get("ok") and committed:
             rows.append({**item, "class": "커밋 확인", "committed": True, "reason": reason})
         else:
@@ -704,6 +725,7 @@ class _QuietParser(argparse.ArgumentParser):
 COMMANDS = (
     "confirm-identity", "approve", "withdraw", "pin-host", "status",
     "stop-preview", "stop", "release-preview", "release", "dry-run", "execute", "reapply",
+    "recopy",
 )
 
 
@@ -735,7 +757,7 @@ def _valid_day(raw: str) -> bool:
 
 def _check_args(args: argparse.Namespace) -> str | None:
     """원격에 넘기기 전에 래퍼가 거절할 인자. 서버도 같은 것을 거절한다."""
-    if args.command in ("pin-host", "reapply"):
+    if args.command in ("pin-host", "reapply", "recopy"):
         return None
     if not _TOKEN.fullmatch(args.receipt or "") or args.user <= 0:
         return "bad_arguments"
@@ -809,6 +831,11 @@ def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=No
             return _print(pin_host(_entry(config, args.label), known, keyscan=keyscan or _keyscan))
         except ValueError as exc:
             return _print({"ok": False, "reason": str(exc)})
+    if args.command == "recopy":
+        if not ledger.is_file() or ledger.stat().st_size == 0:
+            return _print({"ok": False, "reason": "nothing_to_copy"})
+        done = write_copy(ledger, marker, enc, gpg)
+        return _print({"ok": done, "reason": "recopied" if done else "copy_failed"})
     if args.command == "status":
         return _print(status_of(ledger, args.receipt, args.user, now=now))
     local = {"confirm-identity": "본인확인완료", "approve": "삭제승인", "withdraw": "철회"}
@@ -837,11 +864,8 @@ def main(argv: list[str] | None = None, *, runner=None, keyscan=None, encrypt=No
         gate = {"entry": entry, "args": ssh_args(entry, known)}
 
         def invoke(item, dry):
-            checked = call_remote(gate, args.label, "delete", receipt=item["receipt"], user_id=item["user_id"],
-                                  extra=reapply_extra(item, dry), runner=run)
-            if not checked.get("ok"):
-                return {"ok": False, "committed": False, "reason": checked["reason"]}
-            return checked["payload"]
+            return call_remote(gate, args.label, "delete", receipt=item["receipt"], user_id=item["user_id"],
+                               extra=reapply_extra(item, dry), runner=run)
 
         def write_report(rows):
             stamp = datetime.now(KST).strftime("%Y%m%dT%H%M%S")
@@ -899,7 +923,7 @@ def _preview_body(result: dict, ledger: Path, args, copied_after_write, *, dated
     if result.get("payload") is not None:
         body = _public(result["payload"])
     else:
-        body = {k: v for k, v in result.items() if k not in ("written", "gate")}
+        body = {k: v for k, v in result.items() if k not in ("written", "gate", "verified")}
     if dated:
         body.update(_dates(ledger, args.receipt, args.user))
     body.update(copied_after_write(bool(result.get("written"))))

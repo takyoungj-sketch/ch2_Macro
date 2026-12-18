@@ -304,7 +304,7 @@ def test_stop_refused_before_toss_is_a_block_not_a_stop(box):
     code, body = box.run("stop", "--confirm", PHRASE, runner=fake)
     assert body["reason"] == "confirm_mismatch"
     assert box.records("청구중단") == []
-    assert box.records("막힘")[-1]["detail"] == "stop confirm_mismatch"
+    assert box.records("막힘")[-1]["detail"] == "stop confirm_mismatch 미확인"
 
 
 def test_release_records_and_does_not_send_operator_or_reason(box):
@@ -477,16 +477,25 @@ def test_execute_blocked_by_the_preview_records_a_block_and_does_not_start(box):
     assert box.records("막힘")[-1]["detail"] == "delete payment_open"
 
 
-@pytest.mark.parametrize("output", [
-    "", "not json", "Traceback (most recent call last):",
-    json.dumps(_server("delete", committed=True, reason="deleted", server_id="otherserver1")),
-    json.dumps(_server("delete", committed=True, reason="deleted", database="ch2_other")),
+_NO_ID = {"ok": False, "command": "delete"}
+
+
+@pytest.mark.parametrize("output,reason", [
+    ("", "remote_unreadable"),
+    ("not json", "remote_unreadable"),
+    ("Traceback (most recent call last):", "remote_unreadable"),
+    (json.dumps(_server("delete", committed=True, reason="deleted", server_id="otherserver1")), "machine_id_mismatch"),
+    (json.dumps(_server("delete", committed=True, reason="deleted", database="ch2_other")), "database_mismatch"),
+    # 식별 없는 성공 / 커밋됐다는 거절 / 커밋 여부를 안 적은 거절(서버가 커밋 중에 죽은 꼴)
+    (json.dumps({"ok": True, "committed": True, "reason": "deleted"}), "machine_id_mismatch"),
+    (json.dumps({**_NO_ID, "committed": True, "reason": "internal_error"}), "internal_error"),
+    (json.dumps({**_NO_ID, "reason": "internal_error type=OperationalError"}), "internal_error type=OperationalError"),
 ])
-def test_execute_unreadable_leaves_the_ledger_open(box, output):
+def test_execute_unreadable_leaves_the_ledger_open(box, output, reason):
     box.ready()
     fake = Fake(box.ledger, _delete_preview(), output)
     code, body = box.run("execute", "--confirm", NASTY, "--post-fp", FP_A, "--comment-fp", FP_B, runner=fake)
-    assert code == 2 and body["reason"] == "remote_unreadable" and body["stage"] == "실행시작"
+    assert code == 2 and body["reason"] == reason and body["stage"] == "실행시작"
     assert body["committed"] is None and "완료" not in W.stages_for(box.ledger, "R1", 7) and body["copied"] is True
     assert W.stages_for(box.ledger, "R1", 7)[-1] == "실행시작"
     assert W.copy_matches(box.ledger, box.marker)
@@ -700,6 +709,138 @@ def test_preview_output_is_the_script_output_plus_dates(box):
     code, body = box.run("dry-run", runner=Fake(box.ledger, preview))
     assert {k: v for k, v in body.items() if k not in ("received", "due")} == preview
     assert body["received"] == "2026-12-10" and body["due"] == "2026-12-20"
+
+
+# ---------------------------------------------------------------- FIX1. 서버 식별 없는 출력·recopy
+
+def _only_server(**body):
+    return {**body, "server_id": SERVER}  # database가 없다 → 대조를 통과하지 못한다
+
+
+@pytest.mark.parametrize("shape", [dict, _only_server])
+def test_stop_without_server_identity_is_never_a_result(box, shape):
+    """검수 재현 1: 식별 없는 removed를 청구중단으로 적고 지문을 재적용에 썼다."""
+    box.ready(approve=False)
+    output = shape(ok=False, reason="key_not_removed", committed=True,
+                   results=[{"sub": 11, "result": "removed", "key_fp": "0123456789ab"}])
+    code, body = box.run("stop", "--confirm", PHRASE, runner=Fake(box.ledger, output))
+    assert code == 2 and body["reason"] == "key_not_removed" and body["copied"] is True
+    assert box.records("청구중단") == []
+    assert box.records("막힘")[-1]["detail"] == "stop key_not_removed 미확인"
+    assert W.removed_keys(box.ledger, "R1", 7) == {}
+    assert "0123456789ab" not in box.ledger.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("output,reason", [
+    (_server("stop", server_id="otherserver1", committed=True, reason="stopped",
+             results=[{"sub": 11, "result": "removed", "key_fp": "0123456789ab"}]), "machine_id_mismatch"),
+    ({"ok": True, "committed": True, "reason": "stopped",
+      "results": [{"sub": 11, "result": "removed", "key_fp": "0123456789ab"}]}, "machine_id_mismatch"),
+    (_only_server(ok=True, committed=True, reason="stopped"), "database_mismatch"),
+])
+def test_stop_from_a_foreign_server_is_a_block(box, output, reason):
+    box.ready(approve=False)
+    assert box.run("stop", "--confirm", PHRASE, runner=Fake(box.ledger, output))[1]["reason"] == reason
+    assert box.records("청구중단") == [] and W.removed_keys(box.ledger, "R1", 7) == {}
+    assert box.records("막힘")[-1]["detail"] == f"stop {reason} 미확인"
+
+
+@pytest.mark.parametrize("output,shown", [
+    ({"ok": True, "committed": True, "released": 1, "reason": "released"}, "machine_id_mismatch"),
+    ({"ok": False, "committed": True, "released": 1, "reason": "state_changed"}, "state_changed"),
+    (_only_server(ok=False, committed=True, released=1, reason="state_changed"), "state_changed"),
+])
+def test_release_without_server_identity_is_a_block(box, output, shown):
+    box.ready(approve=False)
+    code, body = box.run("release", "--confirm", "x", runner=Fake(box.ledger, output))
+    assert code == 2 and body["reason"] == shown
+    assert box.records("예약풀기") == []
+    assert box.records("막힘")[-1]["detail"] == f"release-stuck {shown} 미확인"
+
+
+def test_release_unverified_ok_without_a_reason_is_unreadable(box):
+    """지시서의 꼴 그대로(reason 없음): 결과로 읽지 않는다."""
+    box.ready(approve=False)
+    code, body = box.run("release", "--confirm", "x",
+                         runner=Fake(box.ledger, {"ok": True, "committed": True, "released": 1}))
+    assert code == 2 and body["reason"] == "remote_unreadable"
+    row = box.records("예약풀기")[-1]
+    assert row["detail"] == "remote_unreadable" and row["committed"] == "false"
+
+
+@pytest.mark.parametrize("output,reason", [
+    ({"ok": False, "reason": "absent", "committed": False}, "absent 미확인"),  # 검수 재현 2
+    (_only_server(ok=False, reason="absent", committed=False), "absent 미확인"),
+    ({"ok": False, "reason": "ready", "committed": True}, "ready 미확인"),
+    ({"ok": True, "reason": "ready", "confirm": "x", "post_fp": FP_A, "comment_fp": FP_B}, "machine_id_mismatch"),
+])
+def test_reapply_preview_without_server_identity_never_opens_the_service(box, output, reason):
+    _done(box.ledger, "R1", 7)
+    code, body, fake, report = _reapply(box, output)
+    assert code == 2 and body["open_service"] is False and len(fake.remotes) == 1  # 반영 호출 없음
+    assert body["rows"][0]["class"] == "막힘" and body["rows"][0]["reason"] == reason
+    assert f"R1\t7\t막힘\tfalse\t{reason}" in report
+
+
+@pytest.mark.parametrize("output,reason", [
+    ({"ok": True, "reason": "deleted", "committed": True}, "machine_id_mismatch"),
+    (_only_server(ok=True, reason="deleted", committed=True), "database_mismatch"),
+    ({"ok": False, "reason": "internal_error", "committed": True}, "internal_error 미확인"),
+])
+def test_reapply_apply_without_server_identity_is_a_block(box, output, reason):
+    _done(box.ledger, "R1", 7)
+    ready = _reapply_server(7, "R1", confirm="문구", post_fp=FP_A, comment_fp=FP_B)
+    code, body, fake, report = _reapply(box, ready, output)
+    assert code == 2 and body["open_service"] is False and len(fake.remotes) == 2
+    row = body["rows"][0]
+    assert row["class"] == "막힘" and row["committed"] is False and row["reason"] == reason
+
+
+def test_execute_unverified_ok_preview_stops_before_the_start_line(box):
+    box.ready()
+    for output in ({"ok": True, "reason": "ready", "confirm": NASTY}, _only_server(ok=True, reason="ready", confirm=NASTY)):
+        fake = Fake(box.ledger, output)
+        code, body = box.run("execute", "--confirm", NASTY, "--post-fp", FP_A, "--comment-fp", FP_B, runner=fake)
+        assert code == 2 and body["called"] is False and len(fake.remotes) == 1
+        assert "실행시작" not in W.stages_for(box.ledger, "R1", 7)
+
+
+def test_verified_flag_is_not_taken_from_the_remote_or_shown(box):
+    """원격이 verified: true를 스스로 적어도 믿지 않는다. 화면 출력에 래퍼 안의 값이 새지 않는다."""
+    box.ready(approve=False)
+    output = {"ok": False, "reason": "stopped", "committed": True, "verified": True,
+              "results": [{"sub": 11, "result": "removed", "key_fp": "0123456789ab"}]}
+    box.run("stop", "--confirm", PHRASE, runner=Fake(box.ledger, output))
+    assert box.records("청구중단") == []
+    box.run("approve")
+    body = box.run("dry-run", runner=Fake(box.ledger, _delete_preview()))[1]
+    assert "verified" not in body and "gate" not in body
+
+
+def test_recopy_repairs_a_failed_copy_without_touching_the_ledger(box):
+    assert box.run("recopy", receipt=None, user=None)[1]["reason"] == "nothing_to_copy"
+    assert not box.ledger.exists() and not box.marker.exists()
+    box.ready(approve=False)
+    old_marker = box.marker.read_bytes()
+    assert box.run("approve", encrypt=_refuse)[1]["reason"] == "copy_failed"
+    assert box.run("dry-run")[1]["reason"] == "copy_mismatch"
+    before = box.ledger.read_bytes()
+    code, body = box.run("recopy", receipt=None, user=None, encrypt=_refuse)
+    assert code == 2 and body == {"ok": False, "reason": "copy_failed"}
+    assert box.marker.read_bytes() == old_marker
+    code, body = box.run("recopy", receipt=None, user=None)
+    assert code == 0 and body == {"ok": True, "reason": "recopied"}
+    assert box.ledger.read_bytes() == before == box.gpg.read_bytes()
+    assert box.run("dry-run", runner=Fake(box.ledger, _delete_preview()))[0] == 0
+
+
+def test_recopy_works_while_the_ledger_is_open_and_keeps_it_open(box):
+    box.ready()
+    W.append_stage(box.ledger, "R1", 7, "실행시작", False)
+    before = box.ledger.read_bytes()
+    assert box.run("recopy", receipt=None, user=None)[0] == 0
+    assert box.ledger.read_bytes() == before and W.copy_matches(box.ledger, box.marker)
+    assert box.run("dry-run")[1]["reason"] == "ledger_open"
 
 
 # ---------------------------------------------------------------- 7. 끝에서 끝까지(격리 PostgreSQL)
