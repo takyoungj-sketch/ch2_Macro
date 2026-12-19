@@ -220,15 +220,16 @@ def test_cell_larger_than_the_limit_never_calls_the_row_query(ai2, basic, monkey
     fetch = Fetch(monkeypatch, _rows(5))
     result = ai2.ask(_browser(response), _cell_scope())
     assert result.status_code == 200 and not fetch.calls
-    assert "이 셀은 거래 4,001건이라 거래 행을 붙이지 않음(매트릭스 통계는 그대로)." in ai2.evidence
+    assert land_cell.CELL_BIG == 3_000
+    assert "이 셀은 거래 3,001건이라 거래 행을 붙이지 않음(매트릭스 통계는 그대로)." in ai2.evidence
     assert "셀 거래 행" not in ai2.evidence
     assert {b["name"]: b for b in result.json()["evidence"]["blocks"]}["cell"]["status"] == "big"
-    # 정확히 4,000건은 가져온다.
+    # 정확히 3,000건은 가져온다.
     response = _big_response(land_cell.CELL_BIG)
     basic(response)
-    Fetch(monkeypatch, _rows(40))
+    fetch = Fetch(monkeypatch, _rows(40))
     assert ai2.ask(_browser(response), _cell_scope()).status_code == 200
-    assert "이 셀은 거래" not in ai2.evidence
+    assert len(fetch.calls) == 1 and "이 셀은 거래" not in ai2.evidence
 
 
 @pytest.mark.parametrize("error, status, line", [
@@ -250,7 +251,7 @@ def test_row_query_trouble_never_fails_the_answer(ai2, basic, monkeypatch, error
     assert len(ai2.section("매트릭스 셀")) == 2
 
 
-def test_cell_deadline_is_the_smaller_of_left_time_and_30_seconds(monkeypatch):
+def test_cell_deadline_is_all_the_time_left_of_the_recalculation(monkeypatch):
     seen = []
 
     class _Session:
@@ -265,15 +266,19 @@ def test_cell_deadline_is_the_smaller_of_left_time_and_30_seconds(monkeypatch):
     monkeypatch.setattr(paid, "_fetch_matrix_cell_filtered_transactions", lambda *args, **kwargs: _rows(3))
     key = land_query.CellKey(zone_type="2주", land_category="대")
     now = land_cell.time.monotonic()
-    result = land_query.LandResult(None, None, 1, deadline=now + 100)
+    # 남은 시간이 40초면 40초를 그대로 쓴다(30초로 자르지 않는다).
+    result = land_query.LandResult(None, None, 1, deadline=now + 40)
     assert land_cell.load_cell(None, result, key, 3).status == land_cell.ROWS
-    assert 29.0 < seen[-1] - now <= 30.5
+    assert 39.0 < seen[-1] - now <= 40.5
     result = land_query.LandResult(None, None, 1, deadline=now + 12)
     land_cell.load_cell(None, result, key, 3)
     assert 10.5 < seen[-1] - now <= 12.5
     result = land_query.LandResult(None, None, 1, deadline=now - 1)
     assert land_cell.load_cell(None, result, key, 3).status == land_cell.TIMEOUT
     assert len(seen) == 2
+    # 마감이 없는 경로는 30초를 대신 쓴다.
+    assert land_cell.load_cell(None, land_query.LandResult(None, None, 1), key, 3).status == land_cell.ROWS
+    assert 29.0 < seen[-1] - now <= 30.5
 
 
 def test_cell_missing_from_the_server_matrix_is_a_fact_not_an_error(ai2, basic, monkeypatch):

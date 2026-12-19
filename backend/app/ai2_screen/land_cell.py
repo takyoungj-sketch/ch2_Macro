@@ -25,12 +25,12 @@ from .land_query import BasicQuery, CellKey, LandResult
 
 log = logging.getLogger(__name__)
 
-# 매트릭스 count가 이보다 크면 행을 가져오지 않는다(행당 약 8.3ms, 4,000건 약 34초).
-CELL_BIG = 4_000
+# 매트릭스 count가 이보다 크면 행을 가져오지 않는다(행당 약 8~10ms, 3,000건 약 25~30초).
+CELL_BIG = 3_000
 # 모델이 받는 행의 상한(복합 회귀와 같다).
 CELL_ROW_LIMIT = 1_800
-# 셀 조회 마감: 재계산의 남은 시간과 이 값 중 작은 쪽.
-CELL_SECONDS = 30.0
+# 셀 조회 마감은 재계산 마감(LandResult.deadline)의 남은 시간이다. 마감이 없는 경로에서만 이 값을 쓴다.
+CELL_SECONDS_WITHOUT_DEADLINE = 30.0
 SORT_TOP = 10
 
 # 상태: rows(행 있음) | absent(서버 매트릭스에 셀 없음·0건) | big | timeout | empty(셀 거래 0건) | failed
@@ -137,9 +137,8 @@ def load_cell(db: Session, result: LandResult, key: CellKey, matrix_count: int |
         return CellData(key, ABSENT)
     if matrix_count > CELL_BIG:
         return CellData(key, BIG, matrix_count=matrix_count)
-    # 재계산이 쓰고 남은 시간과 30초 중 작은 쪽.
-    left = (result.deadline - time.monotonic()) if result.deadline else CELL_SECONDS
-    seconds = min(CELL_SECONDS, left)
+    # 재계산이 쓰고 남은 시간 전부.
+    seconds = (result.deadline - time.monotonic()) if result.deadline else CELL_SECONDS_WITHOUT_DEADLINE
     if seconds <= 0:
         return CellData(key, TIMEOUT, matrix_count=matrix_count)
     started = time.monotonic()
