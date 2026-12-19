@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import pandas as pd
 import psycopg2
@@ -104,6 +104,9 @@ def text_of(value: Any) -> str:
 
 
 # ---------------------------------------------------------------- 접속
+FETCH_SIZE = 10000
+
+
 def connect(dbname: str, *, read_only: bool) -> psycopg2.extensions.connection:
     if os.environ.get("PGHOSTADDR") or os.environ.get("PGSERVICE"):
         raise RuntimeError("refusing PGHOSTADDR/PGSERVICE environment overrides")
@@ -116,7 +119,8 @@ def connect(dbname: str, *, read_only: bool) -> psycopg2.extensions.connection:
         host=host, port=int(os.environ.get("CH2_REG004_DB_PORT", "5432")), dbname=dbname, user=user,
         connect_timeout=10, application_name="reg004_ro" if read_only else "reg004_apply",
         options=f"-c default_transaction_read_only={'on' if read_only else 'off'} "
-                "-c statement_timeout=900000 -c work_mem=256MB -c client_encoding=UTF8",
+                "-c statement_timeout=900000 -c work_mem=64MB -c client_encoding=UTF8 "
+                "-c max_parallel_workers_per_gather=0 -c cursor_tuple_fraction=1",
     )
     conn.set_session(readonly=read_only, autocommit=False)
     return conn
@@ -127,6 +131,17 @@ def query(conn, statement, params=None) -> list[dict[str, Any]]:
         cur.execute(statement, params)
         names = [c.name for c in cur.description]
         return [dict(zip(names, row)) for row in cur.fetchall()]
+
+
+def stream(conn, statement, params=None) -> Iterator[dict[str, Any]]:
+    """많은 행을 받는 SELECT. 서버 커서로 FETCH_SIZE행씩 가져온다."""
+    with conn.cursor(name="reg004_stream") as cur:
+        cur.itersize = FETCH_SIZE
+        cur.execute(statement, params)
+        names = None
+        for row in cur:
+            names = names or [c.name for c in cur.description]
+            yield dict(zip(names, row))
 
 
 def execute(conn, statement, params=None) -> int:
@@ -458,12 +473,12 @@ def classify_links(items: Iterable[Item], priced: Mapping[str, bool]) -> list[tu
 
 # ---------------------------------------------------------------- DB 읽기
 def fetch_empty(conn, ledger: Ledger) -> list[dict]:
-    rows = query(conn, f"SELECT * FROM {ledger.table} WHERE beopjungri_code IS NULL OR beopjungri_code = '' "
-                       "ORDER BY id")
+    rows = list(stream(conn, f"SELECT * FROM {ledger.table} WHERE beopjungri_code IS NULL OR beopjungri_code = '' "
+                             "ORDER BY id"))
     if ledger.name == "land":
         ids = [r["raw_id"] for r in rows if r["raw_id"] is not None]
         raw = {r["id"]: r["raw_data"]
-               for r in query(conn, f"SELECT id, raw_data FROM {RAW_TABLE} WHERE id = ANY(%s)", (ids,))}
+               for r in stream(conn, f"SELECT id, raw_data FROM {RAW_TABLE} WHERE id = ANY(%s)", (ids,))}
         for r in rows:
             r["_raw"] = raw.get(r["raw_id"])
     return rows
@@ -473,19 +488,25 @@ def fetch_twins(conn, ledger: Ledger, rows: Sequence[dict], resolved: Sequence[t
                 fields: Sequence[str], money: str, *, column: str = "",
                 values_by_id: dict[str, str] | None = None) -> dict[tuple, list[str]]:
     """column을 주면 코드 행 id → 그 칸 값을 values_by_id에 채운다."""
-    sidos = sorted({sido_of(c) for _, c in resolved if c})
-    dates = sorted({r["contract_date"] for r in rows if r.get("contract_date") is not None})
-    values = sorted({r[money] for r in rows if r.get(money) is not None})
-    if not (sidos and dates and values):
+    # 빈 행에 실제로 있는 (계약일, 금액, 시도) 조합만 DB 안에서 맞춰 받는다.
+    keys = sorted({(r["contract_date"], r[money], sido_of(c)) for r, (_, c) in zip(rows, resolved)
+                   if c and r.get("contract_date") is not None and r.get(money) is not None})
+    if not keys:
         return {}
     extra = f", {column}" if column else ""
-    found = query(
+    found = stream(
         conn, f"SELECT id, beopjungri_code, mapping_notes, {', '.join(fields)}{extra} FROM {ledger.table} "
-              f"WHERE contract_date = ANY(%s) AND {money} = ANY(%s) AND left(beopjungri_code, 2) = ANY(%s) "
-              "ORDER BY id", (dates, values, sidos))
-    if column:
-        values_by_id.update({str(r["id"]): text_of(r[column]) for r in found})
-    return twin_index(found, fields)
+              f"WHERE (contract_date, {money}, left(beopjungri_code, 2)) IN "
+              "(SELECT * FROM unnest(%s::date[], %s::numeric[], %s::text[])) "
+              "ORDER BY id", tuple(list(c) for c in zip(*keys)))
+
+    def collect():
+        for r in found:
+            if column:
+                values_by_id[str(r["id"])] = text_of(r[column])
+            yield r
+
+    return twin_index(collect(), fields)
 
 
 def build_plan(conn, ledger: Ledger, region: Region, *, keep_duplicates: bool) -> Plan:
