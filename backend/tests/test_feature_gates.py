@@ -13,6 +13,7 @@ from app.feature_gates import (
     HIDDEN_DETAIL,
     LAND_LEDGER_LINK,
     LAND_REGRESSION,
+    PROFILE_CITY,
     RENT_REGRESSION,
     feature_mode,
     gated_feature_for_path,
@@ -39,7 +40,8 @@ def _clean_env(monkeypatch):
 
     for name in FEATURES:
         monkeypatch.delenv(f"FEATURE_{name.upper()}", raising=False)
-        monkeypatch.setattr(settings, f"feature_{name}", "")
+        source = settings if hasattr(settings, f"feature_{name}") else feature_gates.late_switches
+        monkeypatch.setattr(source, f"feature_{name}", "")
     monkeypatch.setattr(admin_auth, "_token_ok", lambda _r: False)
     yield
     from app.main import app
@@ -98,10 +100,12 @@ def test_registry_defaults_are_admin():
         LAND_LEDGER_LINK: "admin",
         COLLECTIVE_NEXT: "admin",
         AI2_SCREEN: "off",
+        PROFILE_CITY: "off",
     }
     for name in (RENT_REGRESSION, LAND_REGRESSION, LAND_LEDGER_LINK, COLLECTIVE_NEXT):
         assert feature_mode(name) == "admin"
     assert feature_mode(AI2_SCREEN) == "off"
+    assert feature_mode(PROFILE_CITY) == "off"
 
 
 @pytest.mark.parametrize("raw,expected", [("public", "public"), ("OFF", "off"), (" admin ", "admin"), ("yes", "admin"), ("", "admin")])
@@ -193,7 +197,7 @@ def test_features_for_admin_lists_private(monkeypatch):
     _as_role(monkeypatch, "admin")
     r = _client_with_probes().get("/api/features")
     body = r.json()
-    enabled = set(FEATURES) - {AI2_SCREEN}
+    enabled = set(FEATURES) - {AI2_SCREEN, PROFILE_CITY}
     assert set(body["features"]) == enabled
     assert set(body["private"]) == enabled
 

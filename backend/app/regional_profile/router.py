@@ -6,7 +6,7 @@ from datetime import date
 from typing import Any, Optional
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -14,10 +14,13 @@ from sqlalchemy.orm import Session
 
 from app.collective.db import get_collective_db
 from app.db import get_db
+from app.feature_gates import PROFILE_CITY, feature_enabled
 from app.region_canonical import resolve_to_canonical
 from app.regional_profile.national_ranks import is_legal_dong_without_ri_code
 
 router = APIRouter(prefix="/regional-profile", tags=["regional-profile"])
+
+CITY_CLOSED_DETAIL = "시 전체 보기는 잠시 닫혀 있습니다. 구를 골라 주세요."
 
 
 def _canonical_profile_code(land_db, *, region_level: str, region_code: str) -> str:
@@ -175,6 +178,7 @@ def get_national_ranks(
 
 @router.get("", response_model=RegionalProfileResponse)
 def get_regional_profile(
+    request: Request,
     region_level: str = Query(..., pattern="^(sido|sigungu|eupmyeondong|beopjungri|city)$"),
     region_code: str = Query(..., min_length=2, max_length=10),
     profile_version: str = Query("v2.1-national"),
@@ -183,6 +187,8 @@ def get_regional_profile(
     db: Session = Depends(get_collective_db),
     land_db: Session = Depends(get_db),
 ):
+    if region_level == "city" and not feature_enabled(request, PROFILE_CITY):
+        raise HTTPException(404, CITY_CLOSED_DETAIL)
     if db is None:
         raise HTTPException(503, "collective_stats DB 미연결")
     if not _table_exists(db, "regional_profile"):
@@ -759,6 +765,7 @@ def get_twins_v2(
 
 @router.get("/lab/market-size")
 def get_market_size_lab(
+    request: Request,
     region_level: str = Query(..., pattern="^(sigungu|eupmyeondong|beopjungri)$"),
     profile_version: str = Query("v2.1-national"),
     window_years: int = Query(3, ge=1, le=5),
@@ -784,6 +791,7 @@ def get_market_size_lab(
             scatter_a=scatter_a,
             scatter_b=scatter_b,
             scatter_metric=scatter_metric,
+            include_city=feature_enabled(request, PROFILE_CITY),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

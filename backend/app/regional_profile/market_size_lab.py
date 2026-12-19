@@ -316,6 +316,7 @@ def _load_bundle(
     profile_version: str,
     window_years: int,
     region_level: str,
+    include_city: bool,
 ) -> dict[str, Any]:
     latest = db.execute(
         text(
@@ -415,7 +416,7 @@ def _load_bundle(
                 gu_parents.add(parent)
         append_row(r)
 
-    if region_level == "sigungu" and gu_parents:
+    if include_city and region_level == "sigungu" and gu_parents:
         have = set(codes)
         need = [p for p in sorted(gu_parents) if p not in have]
         if need:
@@ -476,16 +477,21 @@ def get_bundle(
     profile_version: str,
     window_years: int,
     region_level: str,
+    include_city: bool = True,
 ) -> dict[str, Any]:
     lv = region_level.strip().lower()
     if lv not in _LEVELS:
         raise ValueError("region_level은 sigungu / eupmyeondong / beopjungri")
-    key = (profile_version, window_years, lv, "exp14")
+    key = (profile_version, window_years, lv, "exp14", include_city)
     cached = _BUNDLE.get(key)
     if cached is not None:
         return cached
     bundle = _load_bundle(
-        db, profile_version=profile_version, window_years=window_years, region_level=lv
+        db,
+        profile_version=profile_version,
+        window_years=window_years,
+        region_level=lv,
+        include_city=include_city,
     )
     _BUNDLE[key] = bundle
     return bundle
@@ -532,12 +538,15 @@ def compute_market_size(
     scatter_a: str | None = None,
     scatter_b: str | None = None,
     scatter_metric: str = "amount",
+    include_city: bool = True,
 ) -> dict[str, Any]:
+    """``include_city`` 는 랩 라우터가 ``profile_city`` 스위치로 정한다(IMP-037)."""
     bundle = get_bundle(
         db,
         profile_version=profile_version,
         window_years=window_years,
         region_level=region_level,
+        include_city=include_city,
     )
     amounts: dict[str, list[float]] = bundle["amounts"]
     counts: dict[str, list[float]] = bundle["counts"]

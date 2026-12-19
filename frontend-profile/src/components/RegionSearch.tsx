@@ -16,7 +16,7 @@ import {
   type RegionNameInfo,
   type RegionSearchResult,
 } from "@ch2/region-picker";
-import { fetchRegions, searchRegions } from "../api/profile";
+import { CITY_CLOSED_MESSAGE, fetchRegions, profileCityQuery, searchRegions } from "../api/profile";
 
 export type { RegionSearchResult };
 
@@ -49,6 +49,7 @@ export default function RegionSearch({ onSelect, displayQuery }: Props) {
   const [localError, setLocalError] = useState<string | null>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
+  const { data: cityOpen = false } = useQuery(profileCityQuery);
 
   useEffect(() => {
     if (displayQuery != null) setQuery(displayQuery);
@@ -88,7 +89,7 @@ export default function RegionSearch({ onSelect, displayQuery }: Props) {
     return resolveBeopjungriFromLooseAddressLine(catalog, debouncedSearch);
   }, [debouncedSearch, catalog]);
 
-  const flatSuggestions = useMemo((): RegionSearchFlatEntry[] => {
+  const allSuggestions = useMemo((): RegionSearchFlatEntry[] => {
     if (looseResolve != null) {
       if (looseResolve.codes.length === 0) return [];
       return remapDongOnlyBeopSuggestions(
@@ -108,6 +109,12 @@ export default function RegionSearch({ onSelect, displayQuery }: Props) {
       }),
     );
   }, [looseResolve, searchHits, debouncedSearch, searchEnabled]);
+
+  // IMP-037: 「시 전체」가 닫혀 있으면 후보에서 뺀다. 구 후보는 그대로 남는다.
+  const flatSuggestions = useMemo(
+    () => (cityOpen ? allSuggestions : allSuggestions.filter((e) => e.kind !== "city_aggregate")),
+    [allSuggestions, cityOpen],
+  );
 
   useEffect(() => {
     setHighlightIdx(flatSuggestions.length > 0 ? 0 : -1);
@@ -232,6 +239,10 @@ export default function RegionSearch({ onSelect, displayQuery }: Props) {
     }
 
     const resolved = tryResolveUniqueRegionSearch(catalog, qLive, "paid");
+    if (resolved?.kind === "city_aggregate" && !cityOpen) {
+      setLocalError(CITY_CLOSED_MESSAGE);
+      return;
+    }
     if (resolved) {
       const row = resolved.kind === "beopjungri" ? resolved.row : null;
       pickResult(uniquePickToSearchResult(resolved), row);
