@@ -1,0 +1,179 @@
+"""REG-004 빈 지역 코드 다시 붙이기. DB 없이 돈다."""
+
+from __future__ import annotations
+
+from collections import Counter
+from contextlib import contextmanager
+from datetime import date
+from pathlib import Path
+import sys
+
+import pandas as pd
+import pytest
+
+PIPELINE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PIPELINE))
+sys.path.insert(0, str(PIPELINE / "oneoff"))
+
+import clean  # noqa: E402
+import reg004_backfill_region_codes as reg  # noqa: E402
+
+# (시도, 시군구, 읍면동, 리, 법정동, 시도코드, 시군구코드)
+REGION = [
+    ("경상북도", "경산시", "진량읍", "평사리(平沙)", "4729025332", "47", "47290"),
+    ("경상북도", "경산시", "진량읍", "평사리(坪沙)", "4729025331", "47", "47290"),
+    ("경상북도", "경산시", "진량읍", "신상리", "4729025321", "47", "47290"),
+    ("경기도", "화성시 동탄구", "여울동", "여울동", "4159710100", "41", "41597"),
+    ("경기도", "화성시 만세구", "우정읍", "조암리", "4159125021", "41", "41591"),
+]
+
+
+class FakeEngine:
+    @contextmanager
+    def connect(self):
+        class Conn:
+            def execute(self, _statement):
+                class Result:
+                    def fetchall(self):
+                        return REGION
+
+                return Result()
+
+        yield Conn()
+
+
+def region() -> reg.Region:
+    keys = ("sido_name", "sigungu_name", "eupmyeondong_name", "beopjungri_name", "beopjungri_code",
+            "sido_code", "sigungu_code")
+    rows = [dict(zip(keys, r), eupmyeondong_code=r[4][:8]) for r in REGION]
+    return reg.Region(clean.build_region_lookup(FakeEngine()), rows)
+
+
+def land_row(row_id=1, code="", **over):
+    row = {"id": row_id, "raw_id": row_id + 100, "beopjungri_code": "", "sido_code": None, "sigungu_code": None,
+           "contract_year": 2024, "contract_month": 3, "contract_date": date(2024, 3, 5), "lot_display": "1*",
+           "area_sqm": 100, "total_price_10k": 5000, "is_cancelled": False, "is_valid": False,
+           "transaction_hash": f"old{row_id}"}
+    row.update(over)
+    if code:
+        row["transaction_hash"] = reg.hash_from_series({**row, "beopjungri_code": code})
+    return row
+
+
+def codes(address: str) -> str:
+    frame = pd.DataFrame({"sigungu_name": [address]})
+    return clean.map_beopjungri_codes(frame, region().lookup)["beopjungri_code"].iloc[0]
+
+
+@pytest.mark.parametrize("address", ["경상북도 경산시 진량읍 평사리(平沙)", "경상북도 경산시 진량읍 평사리 (平沙)",
+                                     "경상북도 경산시 진량읍 평사리 （平沙）"])
+def test_loader_matches_paren_name_with_space(address):
+    assert codes(address) == "4729025332"
+
+
+def test_upper_codes_fill_sigungu_and_eup_when_ri_missing():
+    index = reg.upper_index(region().rows)
+    assert reg.upper_codes("경상북도 경산시 진량읍", index) == {
+        "sido_code": "47", "sigungu_code": "47290", "eupmyeondong_code": "47290253"}
+    assert reg.upper_codes("경상북도 없는시 진량읍", index) == {}
+
+
+def test_attach_duplicate_unresolved():
+    new = "4729025321"
+    rows = [land_row(1), land_row(2, area_sqm=200), land_row(3)]
+    resolved = [("경상북도 경산시 진량읍 신상리", {"beopjungri_code": new, "sigungu_code": "47290"})] * 2 + [("", {})]
+    existing = {reg.hash_from_series({**rows[0], "beopjungri_code": new})}
+    items = reg.plan_land(rows, resolved, region(), existing, keep_duplicates=False)
+    assert [x.action for x in items] == ["delete_duplicate", "attach", "unresolved"]
+    assert items[1].is_valid is True and items[1].new_hash != items[1].old_hash
+    kept = reg.plan_land(rows, resolved, region(), existing, keep_duplicates=True)
+    assert kept[0].action == "keep_duplicate"
+
+
+def test_two_empty_rows_becoming_same_hash_keep_only_one():
+    rows = [land_row(1), land_row(2)]
+    resolved = [("a", {"beopjungri_code": "4729025321"})] * 2
+    items = reg.plan_land(rows, resolved, region(), set(), keep_duplicates=False)
+    assert [x.action for x in items] == ["attach", "delete_duplicate"]
+
+
+def test_partial_land_keeps_hash_and_validity_then_second_run_is_zero():
+    partial = {"sido_code": "47", "sigungu_code": "47290"}
+    resolved = [("경상북도 경산시 진량읍", partial)]
+    first = reg.plan_land([land_row(1)], resolved, region(), set(), keep_duplicates=False)[0]
+    assert (first.action, first.level, first.new_hash, first.is_valid) == ("attach", "sigungu", "old1", None)
+    again = reg.plan_land([land_row(1, **partial)], resolved, region(), set(), keep_duplicates=False)[0]
+    assert again.action == "unresolved"
+
+
+def test_hwaseong_old_address_is_not_guessed():
+    # 적재기에는 구 없는 옛 「화성시」를 새 구로 옮기는 규칙이 없다. 새 규칙을 만들지 않고 못 붙임으로 둔다.
+    assert codes("경기도 화성시 우정읍 조암리") == ""
+    assert reg.upper_codes("경기도 화성시 우정읍 조암리", reg.upper_index(region().rows)) == {}
+    assert codes("경기도 화성시 동탄구 여울동") == "4159710100"
+
+
+def test_other_ledger_matches_one_coded_row_per_empty_row():
+    fields = ("price",)
+    rows = [{"id": 1, "price": 10}, {"id": 2, "price": 10}]
+    resolved = [("x", {"beopjungri_code": "4159710100"})] * 2
+    coded = Counter({("4159710100", "10"): 1})
+    items = reg.plan_other(rows, resolved, region(), coded, fields, keep_duplicates=False)
+    assert [x.action for x in items] == ["delete_duplicate", "attach"]
+
+
+def test_links_follow_price():
+    def item(old, new, action="attach"):
+        return reg.Item(1, action, {}, "beopjungri", "", "", old, new)
+
+    assert reg.classify_links([item("a", "b")], {"a": False}) == [("a", "b", "move")]
+    assert reg.classify_links([item("a", "b", "delete_duplicate")], {"a": False, "b": True}) == [("a", "b", "delete")]
+    assert reg.classify_links([item("a", "b", "delete_duplicate")], {"a": True, "b": False}) == [
+        ("b", "b", "delete"), ("a", "b", "move")]
+    assert reg.classify_links([item("a", "a")], {"a": True}) == []
+
+
+class Conn:
+    def __init__(self):
+        self.calls = []
+
+    def commit(self):
+        self.calls.append("commit")
+
+    def rollback(self):
+        self.calls.append("rollback")
+
+    def close(self):
+        pass
+
+
+def test_failed_recheck_rolls_back(monkeypatch, tmp_path):
+    conn = Conn()
+    ledger = reg.LEDGERS[0]
+    plan = reg.Plan(ledger, 1, [reg.Item(1, "attach", {"beopjungri_code": "x"}, "beopjungri", "", "")])
+    monkeypatch.setattr(reg, "connect", lambda *_a, **_k: conn)
+    monkeypatch.setattr(reg, "build_plan", lambda *_a, **_k: plan)  # 2회차에도 같은 계획 → 재검사 실패
+    monkeypatch.setattr(reg, "apply_plan", lambda *_a: None)
+    with pytest.raises(RuntimeError, match="남은 빈 행"):
+        reg.run_db("land_stats", [ledger], {"land_stats": region()}, apply=True, keep_duplicates=False,
+                   expected=1, out_dir=tmp_path)
+    assert "commit" not in conn.calls and "rollback" in conn.calls
+
+
+def test_dry_run_never_commits_and_expect_mismatch_stops(monkeypatch, tmp_path):
+    conn = Conn()
+    ledger = reg.LEDGERS[0]
+    monkeypatch.setattr(reg, "connect", lambda *_a, **_k: conn)
+    monkeypatch.setattr(reg, "build_plan", lambda *_a, **_k: reg.Plan(ledger, 0))
+    reg.run_db("land_stats", [ledger], {"land_stats": None}, apply=False, keep_duplicates=False,
+               expected=None, out_dir=tmp_path)
+    assert conn.calls == ["rollback"]
+    with pytest.raises(RuntimeError, match="--expect"):
+        reg.run_db("land_stats", [ledger], {"land_stats": None}, apply=True, keep_duplicates=False,
+                   expected=3, out_dir=tmp_path)
+    assert "commit" not in conn.calls
+
+
+def test_apply_requires_expect_and_manifest():
+    with pytest.raises(SystemExit):
+        reg.main(["--apply"])
