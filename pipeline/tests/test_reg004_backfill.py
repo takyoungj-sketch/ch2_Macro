@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
@@ -113,13 +112,61 @@ def test_hwaseong_old_address_is_not_guessed():
     assert codes("경기도 화성시 동탄구 여울동") == "4159710100"
 
 
+def coded_row(row_id, code, price=10, notes=None):
+    return {"id": row_id, "beopjungri_code": code, "price": price, "mapping_notes": notes}
+
+
+def plan_prices(resolved_codes, coded, keep=False):
+    rows = [{"id": i + 1, "price": 10} for i in range(len(resolved_codes))]
+    resolved = [("x", c) for c in resolved_codes]
+    return reg.plan_other(rows, resolved, region(), reg.twin_index(coded, ("price",)), ("price",),
+                          keep_duplicates=keep)
+
+
 def test_other_ledger_matches_one_coded_row_per_empty_row():
-    fields = ("price",)
-    rows = [{"id": 1, "price": 10}, {"id": 2, "price": 10}]
-    resolved = [("x", {"beopjungri_code": "4159710100"})] * 2
-    coded = Counter({("4159710100", "10"): 1})
-    items = reg.plan_other(rows, resolved, region(), coded, fields, keep_duplicates=False)
+    same = {"beopjungri_code": "4159710100"}
+    items = plan_prices([same, same], [coded_row(9, "4159710100")])
     assert [x.action for x in items] == ["delete_duplicate", "attach"]
+
+
+def test_same_trade_under_other_code_in_same_sido_is_duplicate():
+    items = plan_prices([{"beopjungri_code": "4159710100"}], [coded_row(9, "4122025000")])
+    assert (items[0].action, items[0].twin) == ("delete_duplicate", "9:4122025000")
+    # 법정동을 못 붙이고 시군구만 채우는 행도 같은 판정
+    partial = {"sido_code": "41", "sigungu_code": "41220"}
+    assert plan_prices([partial], [coded_row(9, "4122025000")])[0].action == "delete_duplicate"
+    assert plan_prices([partial], [coded_row(9, "4122025000")], keep=True)[0].action == "keep_duplicate"
+
+
+def test_other_sido_or_other_field_is_not_duplicate():
+    same = {"beopjungri_code": "4159710100"}
+    assert plan_prices([same], [coded_row(9, "4729025321")])[0].action == "attach"
+    assert plan_prices([same], [coded_row(9, "4159710100", price=11)])[0].action == "attach"
+
+
+def test_rows_attached_by_reg004_are_not_twins_so_second_run_is_zero():
+    partial = {"sido_code": "41", "sigungu_code": "41220"}
+    attached = coded_row(9, "4122025000", notes="x; reg004")
+    items = reg.plan_other([{"id": 1, "price": 10, "sido_code": "41", "sigungu_code": "41220"}], [("x", partial)],
+                           region(), reg.twin_index([attached], ("price",)), ("price",), keep_duplicates=False)
+    assert items[0].action == "unresolved"
+
+
+def test_same_code_twin_is_used_before_other_code():
+    items = plan_prices([{"beopjungri_code": "4122025000"}, {"beopjungri_code": "4159710100"}],
+                        [coded_row(8, "4159710100"), coded_row(9, "4122025000")])
+    assert [x.twin for x in items] == ["9:4122025000", "8:4159710100"]
+
+
+def test_land_broad_match_is_reported_but_not_deleted():
+    new = "4729025321"
+    rows = [land_row(1), land_row(2, area_sqm=200)]
+    resolved = [("a", {"beopjungri_code": new, "sido_code": "47"})] * 2
+    existing = {reg.hash_from_series({**rows[0], "beopjungri_code": new})}
+    items = reg.plan_land(rows, resolved, region(), existing, keep_duplicates=False)
+    coded = [dict(land_row(50), beopjungri_code=new), dict(land_row(51, area_sqm=200), beopjungri_code="4729025322")]
+    reg.mark_land_broad(rows, items, reg.twin_index(coded, reg.LAND_FIELDS))
+    assert [(x.action, x.twin) for x in items] == [("delete_duplicate", ""), ("attach", "51:4729025322")]
 
 
 def test_links_follow_price():

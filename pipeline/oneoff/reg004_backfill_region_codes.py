@@ -4,6 +4,9 @@
 코드 찾기는 각 원장의 적재기와 같은 함수를 쓴다(토지 clean.py, 그 밖 region_mapping).
 법정동·리를 못 찾으면 이름이 하나로 정해지는 시군구(·읍면동) 코드까지만 채운다.
 붙였을 때 같은 거래가 이미 있으면 붙이지 않고 보관 표에 복사한 뒤 지운다.
+「같은 거래」: 토지는 새 코드의 hash가 있는 행. 그 밖의 원장은 붙일 법정동이 달라도 같은 시도 안에
+거래 칸(Ledger.dup_fields)이 모두 같은 코드 행(REG-004가 붙인 행 제외)이 있는 것.
+토지에 같은 칸 판정을 해 보면 더 걸리는 행은 요약(broad_only)과 CSV(twin)에만 적고 지우지 않는다.
 
 모드
   (기본) --dry-run    READ ONLY + ROLLBACK. 요약과 행별 CSV만 만든다.
@@ -60,6 +63,12 @@ class Ledger:
     table: str
     region_db: str  # 적재기가 코드를 찾는 region_codes가 있는 DB
     dup_fields: tuple[str, ...] = ()  # 토지는 transaction_hash를 다시 계산하므로 비움
+    money: str = "price"  # 코드 있는 행을 좁혀 읽는 금액 칸
+
+
+# 토지는 지우는 판정에 쓰지 않고 차이를 세는 데만 쓴다(hash 재료에서 지역만 뺀 칸).
+LAND_FIELDS = ("contract_year", "contract_month", "contract_date", "lot_display", "area_sqm",
+               "total_price_10k", "is_cancelled")
 
 
 LEDGERS = (
@@ -77,7 +86,7 @@ LEDGERS = (
     Ledger("rent", "rent_stats", "rent_transactions", "land_stats",
            ("asset_type", "molit_lease_kind", "contract_date", "lot_number", "lot_bun", "lot_ji",
             "building_name", "exclusive_area", "contract_area", "floor", "deposit_manwon",
-            "monthly_rent_manwon")),
+            "monthly_rent_manwon"), "deposit_manwon"),
 )
 DB_CHOICES = {"land": ("land",), "built": ("built",), "collective": ("collective", "commercial"),
               "rent": ("rent",), "all": tuple(x.name for x in LEDGERS)}
@@ -274,6 +283,7 @@ class Item:
     new_hash: str = ""
     raw_id: int | None = None
     is_valid: bool | None = None
+    twin: str = ""  # 같은 거래 칸을 가진 코드 행 "id:법정동"
 
 
 @dataclass
@@ -335,28 +345,66 @@ def plan_land(rows: Sequence[dict], resolved: Sequence[tuple[str, dict]], region
     return items
 
 
-def dup_key(row: Mapping[str, Any], fields: Sequence[str], code: str) -> tuple:
-    return (code, *(text_of(row.get(f)) for f in fields))
+def dup_key(row: Mapping[str, Any], fields: Sequence[str], sido: str) -> tuple:
+    return (sido, *(text_of(row.get(f)) for f in fields))
+
+
+def sido_of(codes: Mapping[str, str]) -> str:
+    return (codes.get("sido_code") or codes.get("beopjungri_code") or "")[:2]
+
+
+def twin_index(coded: Iterable[Mapping[str, Any]], fields: Sequence[str]) -> dict[tuple, list[str]]:
+    """(시도, 거래 칸) → 코드 행 "id:법정동" 목록. REG-004가 붙인 행은 뺀다.
+
+    빼지 않으면 같은 실행에서 붙인 행이 2회차에 남은 빈 행의 짝이 되어 재검사가 실패한다.
+    """
+    out: dict[tuple, list[str]] = {}
+    for r in coded:
+        code = text_of(r["beopjungri_code"])
+        if code and MARKER not in text_of(r.get("mapping_notes")):
+            out.setdefault(dup_key(r, fields, code[:2]), []).append(f"{r['id']}:{code}")
+    return out
 
 
 def plan_other(rows: Sequence[dict], resolved: Sequence[tuple[str, dict]], region: Region,
-               coded: Counter, fields: Sequence[str], *, keep_duplicates: bool) -> list[Item]:
-    """coded: 코드가 있는 원장 행의 dup_key 개수. 같은 거래 한 줄에 빈 행 한 줄만 짝짓는다."""
-    items: list[Item] = []
-    left = Counter(coded)
-    for row, (address, codes) in zip(rows, resolved):
-        item = Item(int(row["id"]), "unresolved", codes, level_of(codes), reason_of(address, codes, region), address)
-        items.append(item)
-        if not codes or (not codes.get("beopjungri_code") and already_applied(row, codes)):
-            continue
-        item.action = "attach"
-        code = codes.get("beopjungri_code")
-        if code:
-            key = dup_key(row, fields, code)
-            if left[key] > 0:
-                left[key] -= 1
-                item.action = "keep_duplicate" if keep_duplicates else "delete_duplicate"
+               twins: Mapping[tuple, Sequence[str]], fields: Sequence[str], *, keep_duplicates: bool) -> list[Item]:
+    """코드 행 한 줄에 빈 행 한 줄만 짝짓는다. 붙일 법정동이 같은 짝을 먼저 쓴다."""
+    items = [Item(int(row["id"]), "unresolved", codes, level_of(codes), reason_of(address, codes, region), address)
+             for row, (address, codes) in zip(rows, resolved)]
+    left = {k: list(v) for k, v in twins.items()}
+    for same_code_only in (True, False):
+        for row, item in zip(rows, items):
+            if item.twin or not item.codes:
+                continue
+            found = left.get(dup_key(row, fields, sido_of(item.codes)), [])
+            code = item.codes.get("beopjungri_code")
+            for i, twin in enumerate(found):
+                if not same_code_only or (code and twin.split(":")[1] == code):
+                    item.twin = found.pop(i)
+                    break
+    for row, item in zip(rows, items):
+        if item.twin:
+            item.action = "keep_duplicate" if keep_duplicates else "delete_duplicate"
+        elif item.codes and (item.codes.get("beopjungri_code") or not already_applied(row, item.codes)):
+            item.action = "attach"
     return items
+
+
+def mark_land_broad(rows: Sequence[dict], items: Sequence[Item], twins: Mapping[tuple, Sequence[str]]) -> None:
+    """hash로는 안 걸리고 거래 칸으로만 걸리는 토지 행에 twin을 적는다. action은 바꾸지 않는다."""
+    left = {k: list(v) for k, v in twins.items()}
+    pairs = list(zip(rows, items))
+    # hash로 이미 짝지어진 행이 쓴 코드 행은 다시 쓰지 않는다.
+    for row, item in pairs:
+        if item.action in ("delete_duplicate", "keep_duplicate"):
+            found = left.get(dup_key(row, LAND_FIELDS, sido_of(item.codes)))
+            if found:
+                found.pop(0)
+    for row, item in pairs:
+        if item.action == "attach":
+            found = left.get(dup_key(row, LAND_FIELDS, sido_of(item.codes)))
+            if found:
+                item.twin = found.pop(0)
 
 
 def classify_links(items: Iterable[Item], priced: Mapping[str, bool]) -> list[tuple[str, str, str]]:
@@ -394,6 +442,19 @@ def fetch_empty(conn, ledger: Ledger) -> list[dict]:
     return rows
 
 
+def fetch_twins(conn, ledger: Ledger, rows: Sequence[dict], resolved: Sequence[tuple[str, dict]],
+                fields: Sequence[str], money: str) -> dict[tuple, list[str]]:
+    sidos = sorted({sido_of(c) for _, c in resolved if c})
+    dates = sorted({r["contract_date"] for r in rows if r.get("contract_date") is not None})
+    values = sorted({r[money] for r in rows if r.get(money) is not None})
+    if not (sidos and dates and values):
+        return {}
+    return twin_index(query(
+        conn, f"SELECT id, beopjungri_code, mapping_notes, {', '.join(fields)} FROM {ledger.table} "
+              f"WHERE contract_date = ANY(%s) AND {money} = ANY(%s) AND left(beopjungri_code, 2) = ANY(%s) "
+              "ORDER BY id", (dates, values, sidos)), fields)
+
+
 def build_plan(conn, ledger: Ledger, region: Region, *, keep_duplicates: bool) -> Plan:
     rows = fetch_empty(conn, ledger)
     plan = Plan(ledger, len(rows))
@@ -405,6 +466,8 @@ def build_plan(conn, ledger: Ledger, region: Region, *, keep_duplicates: bool) -
             conn, "SELECT transaction_hash AS h FROM land_transactions "
                   "WHERE transaction_hash = ANY(%s::char(64)[])", (wanted,))}
         plan.items = plan_land(rows, resolved, region, existing, keep_duplicates=keep_duplicates)
+        mark_land_broad(rows, plan.items,
+                        fetch_twins(conn, ledger, rows, resolved, LAND_FIELDS, "total_price_10k"))
         hashes = sorted({h for x in plan.items for h in (x.old_hash, x.new_hash)})
         priced = {text_of(r["h"]): r["p"] for r in query(
             conn, f"SELECT transaction_hash AS h, official_price_won IS NOT NULL AS p FROM {LINK_TABLE} "
@@ -412,14 +475,8 @@ def build_plan(conn, ledger: Ledger, region: Region, *, keep_duplicates: bool) -
         plan.links = classify_links(plan.items, priced)
         return plan
     resolved = resolve_addr(rows, region)
-    codes = sorted({c["beopjungri_code"] for _, c in resolved if c.get("beopjungri_code")})
-    dates = sorted({r["contract_date"] for r in rows if r.get("contract_date") is not None})
-    coded: Counter = Counter()
-    if codes and dates:
-        for r in query(conn, f"SELECT beopjungri_code, {', '.join(ledger.dup_fields)} FROM {ledger.table} "
-                             "WHERE contract_date = ANY(%s) AND beopjungri_code = ANY(%s::text[])", (dates, codes)):
-            coded[dup_key(r, ledger.dup_fields, text_of(r["beopjungri_code"]))] += 1
-    plan.items = plan_other(rows, resolved, region, coded, ledger.dup_fields, keep_duplicates=keep_duplicates)
+    twins = fetch_twins(conn, ledger, rows, resolved, ledger.dup_fields, ledger.money)
+    plan.items = plan_other(rows, resolved, region, twins, ledger.dup_fields, keep_duplicates=keep_duplicates)
     return plan
 
 
@@ -436,7 +493,12 @@ def summarize(plan: Plan) -> dict[str, Any]:
         "hwaseong_old_level": dict(sorted(Counter(
             x.level for x in attach if " 화성시 " in f" {x.address} " and "구 " not in x.address).items())),
     }
+    others = [x for x in plan.of("delete_duplicate", "keep_duplicate") if x.twin
+              and x.twin.split(":")[1] != x.codes.get("beopjungri_code")]
+    out["duplicate_other_code"] = dict(sorted(Counter(" ".join(x.address.split()[:3]) for x in others).items()))
     if plan.ledger.name == "land":
+        out["broad_only"] = dict(sorted(Counter(
+            " ".join(x.address.split()[:3]) for x in attach if x.twin).items()))
         out["attach_becomes_valid"] = sum(bool(x.is_valid) for x in attach)
         out["links"] = dict(sorted(Counter(a for *_, a in plan.links).items()))
     return out
@@ -447,9 +509,9 @@ def write_csv(plan: Plan, out_dir: Path) -> Path:
     path = out_dir / f"reg004_{plan.ledger.name}.csv"
     with path.open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["id", "action", "level", "reason", *CODE_WIDTHS, "address"])
+        writer.writerow(["id", "action", "level", "reason", *CODE_WIDTHS, "twin", "address"])
         for x in plan.items:
-            writer.writerow([x.id, x.action, x.level, x.reason, *(x.codes.get(k, "") for k in CODE_WIDTHS), x.address])
+            writer.writerow([x.id, x.action, x.level, x.reason, *(x.codes.get(k, "") for k in CODE_WIDTHS), x.twin, x.address])
     return path
 
 
