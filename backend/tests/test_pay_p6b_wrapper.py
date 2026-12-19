@@ -1155,6 +1155,179 @@ def test_example_config_shows_both_optional_fields():
     assert "identity_file" in config["labels"]["restore"] and "identity_file" not in config["labels"]["prod"]
 
 
+# ---------------------------------------------------------------- P6D. wrapper.json 선택 칸(gnupg_home)
+
+GIT_GPG = Path(r"C:\Program Files\Git\usr\bin\gpg.exe")
+
+
+def _set_top(box, **values):
+    """설정 맨 위 칸을 바꾼다. None이면 그 칸을 뺀다."""
+    path = box.ledger.parent / "wrapper.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config.update(values)
+    path.write_text(json.dumps({k: v for k, v in config.items() if v is not None}), encoding="utf-8")
+
+
+def _home_dir(tmp_path):
+    home = tmp_path / "장부 키링" / "ring dir"  # 공백·한글이 든 경로
+    home.mkdir(parents=True)
+    return home
+
+
+class FakeGpg:
+    """subprocess.run 대역. 인자와 kwargs를 적고 --output 자리에 쓴다."""
+
+    def __init__(self, stderr=b"", fail=False):
+        self.calls = []
+        self.stderr, self.fail = stderr, fail
+
+    def __call__(self, args, **kwargs):
+        self.calls.append((args, kwargs))
+        if self.fail:
+            raise subprocess.CalledProcessError(2, args, stderr=self.stderr)
+        out = args[args.index("--output") + 1]
+        Path(f"{out[1]}:{out[2:]}" if os.name == "nt" else out).write_bytes(b"cipher")
+        return subprocess.CompletedProcess(args, 0, None, self.stderr)
+
+
+_LOCAL_STEPS = ((("confirm-identity",), "R9"), (("approve",), "R9"), (("withdraw",), "R9"), (("recopy",), None))
+
+
+@pytest.mark.parametrize("with_home", [False, True])
+def test_gnupg_home_goes_to_every_gpg_call_and_nowhere_else(box, tmp_path, monkeypatch, capsys, with_home):
+    home = _home_dir(tmp_path)
+    outer = tmp_path / "outer ring"
+    outer.mkdir()
+    monkeypatch.setenv("GNUPGHOME", str(outer))
+    noise = f"gpg: keyblock resource '{W._gpg_path(home)}/pubring.kbx'\ngpg: {home}\ngpg: plain message\n"
+    gpg = FakeGpg(noise.encode("utf-8"))
+    _set_top(box, gpg_path=None, gnupg_home=str(home) if with_home else None)
+    box.ready()
+    monkeypatch.setattr(W.subprocess, "run", gpg)
+    before_env = dict(os.environ)
+    shown, writers = "", set()
+    steps = [(argv, "R1", answers) for argv, answers in _REMOTE_STEPS]
+    steps += [(("dry-run",), "R1", [_server("delete", ok=False, reason="refused_account")])]
+    steps += [(argv, receipt, []) for argv, receipt in _LOCAL_STEPS]
+    for argv, receipt, answers in steps:
+        before, count = box.ledger.read_bytes(), len(gpg.calls)
+        who = {"receipt": receipt, "user": 7 if receipt else None}
+        shown += json.dumps(box.run(*argv, runner=Fake(box.ledger, *answers), encrypt=None, **who)[1],
+                            ensure_ascii=False)
+        if box.ledger.read_bytes() != before or argv[0] in ("reapply", "recopy"):
+            assert len(gpg.calls) > count, argv
+            writers.add(argv[0])
+    assert writers >= {"confirm-identity", "approve", "withdraw", "stop", "release", "dry-run", "execute",
+                       "settle-open", "reapply", "recopy"}
+    reports = 0
+    for args, kwargs in gpg.calls:
+        out = args[-1]
+        reports += "reapply_" in out
+        assert args == ["gpg", *(["--homedir", W._gpg_path(home)] if with_home else []), "--batch", "--yes", "-e",
+                        "-r", "ch2-platform-backup-2026", "--output", out]
+        expected = {"input": kwargs["input"], "check": True}
+        if with_home:
+            expected["stderr"] = subprocess.PIPE  # 경로가 든 줄을 거르려고 받는다
+        assert kwargs == expected  # env를 따로 넘기지 않는다
+    assert reports == 1 and dict(os.environ) == before_env
+    if with_home:
+        err = capsys.readouterr().err
+        assert "gpg: plain message" in err
+        files = [p for p in [*box.ledger.parent.iterdir(), *box.gpg.parent.iterdir()] if p.name != "wrapper.json"]
+        assert any(p.name.startswith("reapply_") for p in files)
+        for text_out in (shown, err, *(p.read_text(encoding="utf-8") for p in files)):
+            assert "ring dir" not in text_out and "장부 키링" not in text_out
+
+
+def test_gnupg_home_path_is_not_shown_when_gpg_fails(box, tmp_path, monkeypatch, capsys):
+    home = _home_dir(tmp_path)
+    _set_top(box, gpg_path=None, gnupg_home=str(home))
+    noise = f"gpg: error opening '{W._gpg_path(home)}/pubring.kbx'\ngpg: skipped: No public key\n"
+    monkeypatch.setattr(W.subprocess, "run", FakeGpg(noise.encode("utf-8"), fail=True))
+    code, body = box.run("confirm-identity", encrypt=None)
+    assert code == 2 and body["reason"] == "copy_failed"
+    assert capsys.readouterr().err == "gpg: skipped: No public key\n"
+
+
+@pytest.mark.parametrize("kind", ["missing", "file", "relative", "empty", "number"])
+def test_unusable_gnupg_home_is_an_ordinary_copy_failure(box, tmp_path, monkeypatch, kind):
+    monkeypatch.chdir(tmp_path)
+    home = _home_dir(tmp_path)
+    (tmp_path / "file").write_bytes(b"")
+    (tmp_path / "ring").mkdir()
+    gpg = FakeGpg()
+    monkeypatch.setattr(W.subprocess, "run", gpg)
+    _set_top(box, gpg_path=None, gnupg_home=str(home))
+    assert box.run("confirm-identity", encrypt=None)[0] == 0
+    old = box.marker.read_bytes()
+    count = len(gpg.calls)
+    _set_top(box, gnupg_home={"missing": str(tmp_path / "none"), "file": str(tmp_path / "file"),
+                              "relative": "ring", "empty": "", "number": 3}[kind])
+    code, body = box.run("approve", encrypt=None)
+    assert code == 2 and body["reason"] == "copy_failed" and body["copied"] is False
+    assert W.stages_for(box.ledger, "R1", 7) == ["본인확인완료", "삭제승인"] and box.marker.read_bytes() == old
+    assert box.run("recopy", receipt=None, user=None, encrypt=None)[1] == {"ok": False, "reason": "copy_failed"}
+    assert len(gpg.calls) == count and box.run("dry-run")[1]["reason"] == "copy_mismatch"
+    _set_top(box, gnupg_home=str(home))
+    assert box.run("recopy", receipt=None, user=None, encrypt=None)[0] == 0
+    assert W.copy_matches(box.ledger, box.marker)
+
+
+def test_gnupg_home_is_not_taken_from_the_command_line(box, tmp_path):
+    home = str(_home_dir(tmp_path))
+    box.ready()
+    for extra in (["--gnupg-home", home], [f"--gnupg-home={home}"], ["--gnupg_home", home], ["--homedir", home],
+                  [f"--homedir={home}"]):
+        for command in ("confirm-identity", "dry-run", "settle-open", "reapply", "recopy"):
+            assert box.run(command, *extra)[1]["reason"] == "bad_arguments"
+
+
+def test_example_config_shows_gnupg_home_without_turning_it_on():
+    config = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    # 맨 위에 두면 예시를 설정으로 그대로 읽는 시험이 없는 폴더로 거절된다. 운영에서는 맨 위로 옮겨 적는다
+    assert "gnupg_home" not in config and Path(config["_move_to_top_level"]["gnupg_home"]).name == "gnupg-ledger"
+
+
+@pytest.mark.skipif(not GIT_GPG.is_file(), reason="Git의 gpg.exe 없음")
+def test_real_git_gpg(box, tmp_path_factory, monkeypatch):
+    """임시 키 쌍과 공개키만 넣은 새 키링. 진짜 사용자 키링은 열지 않는다(GNUPGHOME을 늘 임시 폴더로 준다)."""
+    root = tmp_path_factory.mktemp("g")
+    pair, ring, trap = root / "pair", root / "공개 키", root / "trap"
+    for folder in (pair, ring, trap):
+        folder.mkdir()
+    (trap / "common.conf").write_bytes(b"use-keyboxd\n")
+    monkeypatch.setenv("GNUPGHOME", W._gpg_path(trap))
+    user = "ch2-platform-backup-2026"
+
+    def gpg(home, *args, data=None):
+        done = subprocess.run([str(GIT_GPG), "--homedir", W._gpg_path(home), "--batch", *args], input=data,
+                              capture_output=True, timeout=60)
+        assert done.returncode == 0, done.stderr.decode("utf-8", "replace")[-400:]
+        return done.stdout
+
+    try:
+        gpg(pair, "--pinentry-mode", "loopback", "--passphrase", "", "--quick-gen-key", user, "rsa2048",
+            "encrypt", "0")
+        gpg(ring, "--import", data=gpg(pair, "--armor", "--export", user))
+        listed = gpg(ring, "--with-colons", "--list-keys", user).decode("utf-8")
+        fingerprint = next(line.split(":")[9] for line in listed.splitlines() if line.startswith("fpr:"))
+        gpg(ring, "--import-ownertrust", data=f"{fingerprint}:6:\n".encode())
+        assert gpg(ring, "--with-colons", "--list-secret-keys") == b""
+
+        _set_top(box, gpg_path=str(GIT_GPG), gnupg_home=None)  # 칸이 없으면 바깥 키링의 use-keyboxd에 걸린다
+        assert box.run("confirm-identity", encrypt=None)[1]["reason"] == "copy_failed"
+        _set_top(box, gnupg_home=str(ring))
+        assert box.run("recopy", receipt=None, user=None, encrypt=None)[0] == 0
+        assert box.run("approve", encrypt=None)[0] == 0
+        plain = gpg(pair, "--pinentry-mode", "loopback", "--passphrase", "", "--decrypt", W._gpg_path(box.gpg))
+        assert plain == box.ledger.read_bytes() and W.copy_matches(box.ledger, box.marker)
+        assert not (ring / "common.conf").exists()
+    finally:
+        for folder in (pair, ring, trap):  # 이 시험이 띄운 gpg-agent만 끈다
+            subprocess.run([str(GIT_GPG.with_name("gpgconf.exe")), "--homedir", W._gpg_path(folder), "--kill", "all"],
+                           capture_output=True, timeout=20)
+
+
 # ---------------------------------------------------------------- 7. 끝에서 끝까지(격리 PostgreSQL)
 
 try:  # 격리 DB 픽스처를 P6A 시험에서 그대로 가져온다(같은 마이그레이션, 같은 토스 대역)

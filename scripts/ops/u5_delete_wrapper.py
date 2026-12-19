@@ -16,7 +16,8 @@ python scripts/ops/u5_delete_wrapper.py <명령> --label <라벨> --receipt <접
 
 서버에서는 backend/scripts/platform_paid_delete.py만 부른다. 확인 문구는 래퍼가 만들지 않는다:
 미리보기 출력의 confirm을 운영자가 --confirm으로 그대로 넘기고, 래퍼는 고치지 않고 --apply --confirm으로 전달한다.
-접속 키(labels.<라벨>.identity_file)와 gpg 실행 파일(gpg_path)은 wrapper.json의 선택 칸으로만 받는다(절대 경로).
+접속 키(labels.<라벨>.identity_file)와 gpg 실행 파일(gpg_path)·키링 폴더(gnupg_home)는 wrapper.json의 선택 칸으로만
+받는다(절대 경로).
 IP, 호스트, DB URL을 받는 인자는 없다. 서버에서 스크립트를 래퍼 없이 실행하는 것은 런북에서 금지한다.
 
 삭제 장부 한 줄: 접수 \\t 회원 \\t 시각 \\t 단계 \\t committed \\t detail
@@ -1039,25 +1040,48 @@ def _gpg_path(path: Path) -> str:
 
 
 def _encryptor(config: dict):
-    """gpg_path가 없으면 _encrypt 그대로(PATH의 gpg). 있으면 그 실행 파일로. 못 쓰면 암호화 실패(copy_failed)."""
+    """gpg_path·gnupg_home이 없으면 _encrypt 그대로(PATH의 gpg, 그 gpg의 기본 키링).
+
+    있으면 그 실행 파일·그 키링 폴더로. 적혀 있는데 못 쓰는 값이면 암호화 실패(copy_failed).
+    """
     program = config.get("gpg_path")
-    if program is None:
+    home = config.get("gnupg_home")
+    if program is None and home is None:
         return _encrypt
 
     def encrypt(raw: bytes, dest: Path) -> None:
-        if not isinstance(program, str) or not Path(program).is_absolute() or not Path(program).is_file():
+        if program is not None and (
+                not isinstance(program, str) or not Path(program).is_absolute() or not Path(program).is_file()):
             raise OSError("gpg_path")
-        _encrypt(raw, dest, program)
+        if home is not None and (
+                not isinstance(home, str) or not Path(home).is_absolute() or not Path(home).is_dir()):
+            raise OSError("gnupg_home")
+        _encrypt(raw, dest, "gpg" if program is None else program, None if home is None else Path(home))
 
     return encrypt
 
 
-def _encrypt(raw: bytes, dest: Path, program: str = "gpg") -> None:
+def _encrypt(raw: bytes, dest: Path, program: str = "gpg", home: Path | None = None) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [program, "--batch", "--yes", "-e", "-r", "ch2-platform-backup-2026", "--output", _gpg_path(dest)],
-        input=raw, check=True,
-    )
+    # --homedir는 바깥 GNUPGHOME보다 앞선다. Git의 gpg는 `D:\…`를 상대 경로로 읽으므로 출력 경로와 같은 꼴로 바꾼다.
+    args = [program, *([] if home is None else ["--homedir", _gpg_path(home)]),
+            "--batch", "--yes", "-e", "-r", "ch2-platform-backup-2026", "--output", _gpg_path(dest)]
+    if home is None:
+        subprocess.run(args, input=raw, check=True)
+        return
+    try:
+        done = subprocess.run(args, input=raw, check=True, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        _show_gpg_messages(exc.stderr)
+        raise
+    _show_gpg_messages(done.stderr)
+
+
+def _show_gpg_messages(raw: bytes | None) -> None:
+    """gpg의 오류 문장은 키링 경로를 담을 수 있다. 경로가 든 줄(구분자가 있는 줄)은 빼고 나머지만 stderr로 보인다."""
+    for line in (raw or b"").decode("utf-8", "replace").splitlines():
+        if "/" not in line and "\\" not in line:
+            print(line, file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,8 @@
 {
   "gpg_path": "C:\\example\\gpg\\gpg.exe",
+  "_move_to_top_level": {
+    "gnupg_home": "C:\\example\\gnupg-ledger"
+  },
   "labels": {
     "prod": {
       "ip": "203.0.113.10",
