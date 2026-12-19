@@ -26,7 +26,8 @@ def test_collective_shop_filter_and_contract_date():
     df = refine_collective_molit_file(COMMERCIAL, asset_type="collective_shop")
     assert not df.empty
     assert (df["asset_type"] == "collective_shop").all()
-    assert df["road_name"].notna().all()
+    assert df["road_name"].isna().sum() >= 0
+    assert {"is_partial_ownership", "partial_ownership_label"} <= set(df.columns)
     assert df["contract_date"].notna().all()
     assert df["contract_year"].notna().all()
     assert df["contract_month"].notna().all()

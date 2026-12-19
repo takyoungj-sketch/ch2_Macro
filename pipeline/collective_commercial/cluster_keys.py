@@ -71,7 +71,10 @@ def make_road_cluster_key(
     addr3: str | None,
     addr4: str | None,
     road_name: str | None,
-) -> str:
+) -> str | None:
+    """도로명이 없으면 None — 「읍면동·리 하나 = 건물 하나」 묶음을 만들지 않는다(IMP-032, AUD-36)."""
+    if _norm(road_name).lower() in ("", "nan"):
+        return None
     raw = "|".join(
         [
             asset_type,

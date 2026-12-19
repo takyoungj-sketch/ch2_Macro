@@ -110,7 +110,12 @@ def _group_annual(df: pd.DataFrame, batch_id: str) -> list[dict]:
         return []
     records: list[dict] = []
     for (ck, cy), grp in df.groupby(["cluster_key", "contract_year"], dropna=True):
-        prices = grp["unit_price"].dropna().astype(float).tolist()
+        # IMP-032: 지분 거래는 단가에서 뺀다(count 는 지금처럼 단가 건수).
+        if "is_partial_ownership" in grp.columns:
+            priced = grp.loc[~grp["is_partial_ownership"].fillna(False).astype(bool)]
+        else:
+            priced = grp
+        prices = priced["unit_price"].dropna().astype(float).tolist()
         if not prices:
             continue
         st = compute_stats(prices)

@@ -22,6 +22,7 @@ from built.refine_built import (
     normalize_road_width,
     parse_contract_dates,
     parse_optional_float,
+    parse_partial_ownership,
     parse_price,
     parse_sigungu_to_addr,
     read_molit_csv,
@@ -82,6 +83,13 @@ def refine_collective_molit_dataframe(
     out["building_use"] = _get_col(work, cols["building_use"]).map(_s).replace("", None)
     out["zone_type"] = _get_col(work, cols["zone_type"]).map(_s).replace("", None)
     out["deal_type"] = _get_col(work, cols["deal_type"]).map(_s).replace("", None)
+    if "share_raw" in cols:
+        flags = _get_col(work, cols["share_raw"]).map(parse_partial_ownership)
+        out["is_partial_ownership"] = flags.map(lambda t: t[0])
+        out["partial_ownership_label"] = pd.Series([f[1] for f in flags], index=out.index, dtype=object)
+    else:
+        out["is_partial_ownership"] = False
+        out["partial_ownership_label"] = None
 
     cdate, cyear, cmonth = parse_contract_dates(
         _get_col(work, cols["contract_ym"]),
@@ -101,8 +109,12 @@ def refine_collective_molit_dataframe(
     out = out[out["gross_area"] > 0]
     out["unit_price"] = out["price"] / out["gross_area"]
 
-    road = out["road_name"].astype(str).str.strip()
-    out = out[road.notna() & (road != "") & (road.str.lower() != "nan")].copy()
+    # IMP-032: 도로명 없는 거래도 원장에 남긴다. 빈칸·nan 은 None(cluster 열쇠를 만들지 않음).
+    out["road_name"] = pd.Series(
+        [v if isinstance(v, str) and v.strip().lower() not in ("", "nan") else None for v in out["road_name"]],
+        index=out.index,
+        dtype=object,
+    )
     return out.reset_index(drop=True)
 
 

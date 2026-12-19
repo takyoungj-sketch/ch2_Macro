@@ -247,6 +247,10 @@ def main(argv: list[str] | None = None) -> int:
     write = a.apply or a.rollback
     if write:
         check_write_targets([a.collective_db], a, base_url=a.base_url or None)
+    if do_c and not a.rollback:
+        # 쓰기 가드 뒤, DB 접속 전. 되돌리기(--rollback)는 옛 해시를 쓰지 않아 그대로 둔다.
+        print("IMP-032 뒤로 상가 deal_type은 적재에서 채운다. 이 경로는 옛 해시라 쓸 수 없다. 분양권은 --presale 로 실행한다.")
+        return 2
     eng = engine_for(a.collective_db, read_only=not write, base_url=a.base_url or None)
     if a.rollback:
         with eng.begin() as conn:

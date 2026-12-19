@@ -80,7 +80,7 @@ INSERT_TX = text(
         contract_year, contract_month, contract_date,
         price, gross_area, land_area, unit_price, floor, road_code, road_width_label, building_age,
         beopjungri_code, sido_code, sigungu_code, eupmyeondong_code,
-        needs_review, mapping_notes, deal_type
+        needs_review, mapping_notes, deal_type, is_partial_ownership, partial_ownership_label
     ) VALUES (
         :transaction_hash, :cluster_id, :asset_type, :cluster_key, :resolution_mode,
         :addr1, :addr2, :addr3, :addr4, :addr5, :lot_number, :road_name,
@@ -88,7 +88,7 @@ INSERT_TX = text(
         :contract_year, :contract_month, :contract_date,
         :price, :gross_area, :land_area, :unit_price, :floor, :road_code, :road_width_label, :building_age,
         :beopjungri_code, :sido_code, :sigungu_code, :eupmyeondong_code,
-        :needs_review, :mapping_notes, :deal_type
+        :needs_review, :mapping_notes, :deal_type, :is_partial_ownership, :partial_ownership_label
     )
     """
 )
@@ -204,7 +204,7 @@ def enrich_commercial_road(df: pd.DataFrame) -> pd.DataFrame:
         )
     out["cluster_key"] = keys
     out["display_label"] = labels
-    out["resolution_mode"] = "road"
+    out["resolution_mode"] = ["road" if k else "no_road" for k in keys]
     return out
 
 
@@ -277,7 +277,8 @@ def insert_transactions(engine, df: pd.DataFrame, id_map: dict[str, int], *, sou
     with engine.begin() as conn:
         for i, row in enumerate(df.itertuples(index=False)):
             d = row._asdict()
-            ck = d["cluster_key"]
+            ck = _str(d["cluster_key"])
+            # 행 순번 i가 들어 있어 필터를 바꾸면 해시가 전부 바뀐다 — IMP-032는 지우고 다시 넣기로 처리
             th = hashlib.sha256(
                 f"{d['asset_type']}|{source}|{i}|{d['price']}|{d['gross_area']}|{d.get('contract_year')}".encode(
                     "utf-8"
@@ -285,7 +286,7 @@ def insert_transactions(engine, df: pd.DataFrame, id_map: dict[str, int], *, sou
             ).hexdigest()
             rec = {
                 "transaction_hash": th,
-                "cluster_id": id_map[ck],
+                "cluster_id": id_map[ck] if ck else None,
                 "asset_type": d["asset_type"],
                 "cluster_key": ck,
                 "resolution_mode": d.get("resolution_mode", "cluster"),
@@ -319,6 +320,8 @@ def insert_transactions(engine, df: pd.DataFrame, id_map: dict[str, int], *, sou
                 "mapping_notes": _str(d.get("mapping_notes"), None),
                 # 집합 2단계 N-2: 거래유형이 적재에서 버려지던 문제(정해진 두 값만, 나머지는 공란)
                 "deal_type": _deal_type(d.get("deal_type")),
+                "is_partial_ownership": bool(_null(d.get("is_partial_ownership")) or False),
+                "partial_ownership_label": _str(d.get("partial_ownership_label"), 32),
             }
             batch.append(rec)
             if len(batch) >= 2000:
@@ -370,6 +373,23 @@ def purge_asset_type(engine, asset_type: str) -> None:
     log.info("purged asset_type=%s", asset_type)
 
 
+def _summary_line(source: str, df: pd.DataFrame) -> str:
+    """월간 RESULT 가 옮겨 적는 고정 형식(IMP-032)."""
+    rows = len(df)
+    asset = "collective_shop" if "shop" in source else "collective_factory"
+    partial = int(df["is_partial_ownership"].fillna(False).astype(bool).sum())
+    no_road = int(df["cluster_key"].isna().sum())
+    code_missing = int(sum(_str(v) is None for v in df.get("beopjungri_code", [None] * rows)))
+
+    def pct(n: int) -> str:
+        return f"{(100.0 * n / rows) if rows else 0.0:.1f}%"
+
+    return (
+        f"IMP032_SUMMARY asset={asset} rows={rows} partial={partial}({pct(partial)}) "
+        f"no_road={no_road}({pct(no_road)}) code_missing={code_missing}"
+    )
+
+
 def ingest_asset(
     engine,
     loader,
@@ -396,6 +416,7 @@ def ingest_asset(
     id_map = upsert_clusters(engine, clusters)
     tx_n = insert_transactions(engine, df, id_map, source=source)
     log.info("%s: %d transactions, %d clusters", source, tx_n, len(clusters))
+    log.info(_summary_line(source, df))
     return tx_n, len(clusters)
 
 

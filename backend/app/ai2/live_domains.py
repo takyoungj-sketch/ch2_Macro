@@ -75,6 +75,8 @@ def _fetch_road_counts(region: str, asset: str) -> list[tuple[str, str, int]] | 
           AND unit_price > 0
           AND asset_type = :asset
           AND (addr3 = :region OR addr4 = :region)
+          AND cluster_key IS NOT NULL
+          AND is_partial_ownership IS NOT TRUE
           AND contract_date >= :d0
           AND contract_date <= :d1
         GROUP BY cluster_key
@@ -110,6 +112,7 @@ def _fetch_road_index(
         FROM collective_commercial_transactions
         WHERE cluster_key = :ck
           AND is_valid = true
+          AND is_partial_ownership IS NOT TRUE
           AND unit_price IS NOT NULL
           AND unit_price > 0
           AND asset_type = :asset
