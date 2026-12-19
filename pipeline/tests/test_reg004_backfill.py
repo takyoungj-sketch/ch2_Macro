@@ -158,15 +158,32 @@ def test_same_code_twin_is_used_before_other_code():
     assert [x.twin for x in items] == ["9:4122025000", "8:4159710100"]
 
 
-def test_land_broad_match_is_reported_but_not_deleted():
+def test_land_same_fields_under_unrelated_code_is_only_reported():
     new = "4729025321"
     rows = [land_row(1), land_row(2, area_sqm=200)]
     resolved = [("a", {"beopjungri_code": new, "sido_code": "47"})] * 2
     existing = {reg.hash_from_series({**rows[0], "beopjungri_code": new})}
     items = reg.plan_land(rows, resolved, region(), existing, keep_duplicates=False)
     coded = [dict(land_row(50), beopjungri_code=new), dict(land_row(51, area_sqm=200), beopjungri_code="4729025322")]
-    reg.mark_land_broad(rows, items, reg.twin_index(coded, reg.LAND_FIELDS))
+    reg.mark_land_broad(rows, items, reg.twin_index(coded, reg.LAND_FIELDS), set(), {}, keep_duplicates=False)
     assert [(x.action, x.twin) for x in items] == [("delete_duplicate", ""), ("attach", "51:4729025322")]
+
+
+@pytest.mark.parametrize("keep,action", [(False, "delete_duplicate"), (True, "keep_duplicate")])
+def test_land_same_fields_under_old_code_is_duplicate(keep, action):
+    new, old = "4729025321", "4729035021"
+    rows = [land_row(1), land_row(2)]
+    resolved = [("a", {"beopjungri_code": new, "sido_code": "47"})] * 2
+    items = reg.plan_land(rows, resolved, region(), set(), keep_duplicates=keep)
+    items[1].action = "attach"  # 같은 실행의 hash 겹침 판정과 떼어 옛 코드 짝만 본다
+    coded = [dict(land_row(50), beopjungri_code="4729025322"), dict(land_row(51), beopjungri_code=old)]
+    reg.mark_land_broad(rows, items, reg.twin_index(coded, reg.LAND_FIELDS), {(old, new)},
+                        {"50": "h50", "51": "h51"}, keep_duplicates=keep)
+    first = items[0]
+    assert (first.action, first.twin, first.new_hash) == (action, f"51:{old}", "h51")
+    # link는 남는 옛 코드 행의 hash로 옮긴다
+    if not keep:
+        assert reg.classify_links([first], {first.old_hash: True}) == [(first.old_hash, "h51", "move")]
 
 
 def test_links_follow_price():
@@ -224,3 +241,17 @@ def test_dry_run_never_commits_and_expect_mismatch_stops(monkeypatch, tmp_path):
 def test_apply_requires_expect_and_manifest():
     with pytest.raises(SystemExit):
         reg.main(["--apply"])
+
+
+@pytest.mark.parametrize("mine,theirs,action", [
+    ("202303~202502", "202301~202501", "attach"),
+    ("202303~202502", "202303~202502", "delete_duplicate"),
+    ("", "202301~202501", "delete_duplicate"),
+    ("202303~202502", "", "delete_duplicate"),
+])
+def test_different_lease_terms_are_different_trades(mine, theirs, action):
+    code = {"beopjungri_code": "4159710100"}
+    rows = [{"id": 1, "price": 10, "lease_term_raw": mine}]
+    items = reg.plan_other(rows, [("x", code)], region(), reg.twin_index([coded_row(9, "4122025000")], ("price",)),
+                           ("price",), keep_duplicates=False, veto="lease_term_raw", vetoes={"9": theirs})
+    assert items[0].action == action
