@@ -8,7 +8,9 @@ import math
 import re
 from typing import Any
 
-from .claims import SIGNED_NUMBER, answer_groups, claims_in, linked_rows, matching_rows, parse_number, row_values
+from .claims import (
+    SIGNED_NUMBER, answer_groups, claims_in, date_key, linked_rows, matching_rows, parse_number, row_values,
+)
 from .schemas import Ai2NumberSpan, Ai2Verification, Ai2VerificationItem, AnswerEvidence
 from .screen_facts import sanitize_context_for_model
 
@@ -262,13 +264,28 @@ def verify_answer(
         anchored = has_transactions and any(claim.kind in ("date", "row") for claim in group)
         # 음수 번호는 오차 표에만 있는(추출 밖) 거래라 거래 행 번호로 내보내지 않는다.
         row_numbers.update(number for number in linked if number > 0)
+        # 행 번호로 거래를 고른 묶음에 적힌 날짜는 그 거래의 계약일과 맞춰 본다(날짜만으로 고른 묶음은 그대로).
+        contract_dates = {
+            number: str(row["contract_date"])[:10] for number, row in linked.items() if row.get("contract_date")
+        } if anchored and any(claim.kind == "row" for claim in group) else {}
         for claim in group:
-            if claim.kind in ("date", "row"):
+            if claim.kind == "row" or claim.kind == "date" and (
+                not contract_dates or any(day.startswith(date_key(claim.raw)) for day in contract_dates.values())
+            ):
                 continue
             start = source[claim.start] if source is not None else claim.start
             end = source[claim.end - 1] + 1 if source is not None else claim.end
             raw = answer[start:end]
             detail = None
+            if claim.kind == "date":
+                detail = " · ".join(f"{number}번 계약일 {day}" for number, day in contract_dates.items())
+                items.append(Ai2VerificationItem(
+                    kind="row_mismatch", status="warning", value=raw,
+                    message=f"답의 날짜 {raw}와 거래 행 계약일이 다릅니다. {detail}.",
+                    row_numbers=[number for number in contract_dates if number > 0],
+                ))
+                spans.append(Ai2NumberSpan(start=offsets[start], end=offsets[end], kind="row_mismatch", detail=detail))
+                continue
             candidates = linked if anchored else lookup
             matches = matching_rows(claim, candidates, linked=anchored)
             evidence_values = year_bounds if claim.kind == "year" else linked_values if anchored else values
