@@ -17,10 +17,6 @@ import os
 from typing import Callable
 
 from fastapi import HTTPException, Request
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
-
-from app.config import Settings
 
 RENT_REGRESSION = "rent_regression"
 LAND_REGRESSION = "land_regression"
@@ -48,20 +44,6 @@ HIDDEN_DETAIL = "아직 공개하지 않은 기능입니다."
 _STATE_KEY = "ch2_is_admin"
 
 
-class _LateSwitches(BaseSettings):
-    """``Settings`` 에 칸이 없는 스위치. 같은 ``backend/.env`` 를 같은 방식으로 읽는다(IMP-037)."""
-
-    model_config = SettingsConfigDict(
-        env_file=Settings.model_config["env_file"],
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
-    feature_profile_city: str = Field(default="", validation_alias="FEATURE_PROFILE_CITY")
-
-
-late_switches = _LateSwitches()
-
-
 def feature_mode(name: str) -> str:
     """프로세스 환경변수 → backend/.env(settings) → 기본값 순."""
     if name not in FEATURES:
@@ -70,9 +52,7 @@ def feature_mode(name: str) -> str:
     if raw is None:
         from app.config import settings
 
-        attr = f"feature_{name}"
-        source = settings if hasattr(settings, attr) else late_switches
-        raw = getattr(source, attr, "") or ""
+        raw = getattr(settings, f"feature_{name}", "") or ""
     raw = raw.strip().lower()
     return raw if raw in MODES else FEATURES[name]
 

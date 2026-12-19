@@ -12,6 +12,7 @@ from app.regional_profile import market_size_lab, router
 from app.regional_profile.national_ranks import (
     fetch_national_ranks,
     merge_city_parents_into_sigungu_ranks,
+    split_city_codes,
 )
 
 
@@ -24,7 +25,7 @@ def _clean_switch(monkeypatch):
         return None
 
     monkeypatch.delenv("FEATURE_PROFILE_CITY", raising=False)
-    monkeypatch.setattr(feature_gates.late_switches, "feature_profile_city", "")
+    monkeypatch.setattr(settings, "feature_profile_city", "")
     monkeypatch.setattr(admin_auth, "_token_ok", lambda _r: False)
     monkeypatch.setattr(admin_auth, "caller_role", lambda _r: None)
     monkeypatch.setattr(settings, "api_token", "")
@@ -58,20 +59,19 @@ class _Result:
         return self._scalar
 
 
-def test_env_file_override_without_settings_field(monkeypatch):
-    """``Settings`` 에 칸이 없어도 ``backend/.env`` 값이 먹고, 환경변수가 앞선다."""
+def test_settings_field_override(tmp_path, monkeypatch):
+    """``backend/.env`` 값(Settings)이 먹고, 환경변수가 앞선다."""
+    from app.config import Settings, settings
+
     name = feature_gates.PROFILE_CITY
+    env = tmp_path / ".env"
+    env.write_text("FEATURE_PROFILE_CITY=public\n", encoding="utf-8")
+    assert Settings(_env_file=env).feature_profile_city == "public"
     assert feature_gates.feature_mode(name) == "off"
-    monkeypatch.setattr(feature_gates.late_switches, "feature_profile_city", "public")
+    monkeypatch.setattr(settings, "feature_profile_city", "public")
     assert feature_gates.feature_mode(name) == "public"
     monkeypatch.setenv("FEATURE_PROFILE_CITY", "admin")
     assert feature_gates.feature_mode(name) == "admin"
-
-
-def test_env_file_is_read(tmp_path, monkeypatch):
-    env = tmp_path / ".env"
-    env.write_text("FEATURE_PROFILE_CITY=public\n", encoding="utf-8")
-    assert feature_gates._LateSwitches(_env_file=env).feature_profile_city == "public"
 
 
 # ── ① 전국 순위 ──────────────────────────────────────────────
@@ -152,6 +152,39 @@ def test_ranks_public_is_unchanged(monkeypatch):
     assert db.levels == ["sigungu", "city"]
     assert (out["rows"], out["universe_n"], out["n_per_capita"]) == (rows, n, n_pc)
     assert {"43110", "41590"} <= {r[0] for r in out["rows"]}
+
+
+# ── 구로 나뉜 시의 시 코드 줄 (sigungu level) ─────────────────
+
+_MIXED = [
+    ("41110", "경기 수원시"),
+    ("41117", "경기 수원시 영통구"),
+    ("41590", "경기 화성시"),
+    ("41591", "경기 화성시 만세구"),
+    ("43130", "충북 충주시"),
+    ("36110", "세종 세종시"),
+    ("43740", "충북 영동군"),
+    ("43745", "충북 증평군"),
+]
+
+
+def test_split_city_codes():
+    assert split_city_codes(_MIXED) == {"41110", "41590"}
+    # 구가 목록에 없으면 시 줄은 그대로다.
+    assert split_city_codes([("41110", "경기 수원시"), ("43130", "충북 충주시")]) == set()
+
+
+@pytest.mark.parametrize("mode,dropped", [("off", True), ("admin", True), ("public", False)])
+def test_sigungu_city_code_rows(monkeypatch, mode, dropped):
+    monkeypatch.setenv("FEATURE_PROFILE_CITY", mode)
+    rows = [(c, n, 1000, 100.0 - i, 10, 1, 1, 1) for i, (c, n) in enumerate(_MIXED)]
+    monkeypatch.setitem(globals(), "_SIGUNGU", rows)
+    monkeypatch.setitem(globals(), "_CITY", [])
+    _db, out = _ranks()
+    codes = {r[0] for r in out["rows"]}
+    expected = {c for c, _ in _MIXED} - ({"41110", "41590"} if dropped else set())
+    assert codes == expected
+    assert out["universe_n"] == len(expected)
 
 
 # ── ② 프로필 API ─────────────────────────────────────────────
@@ -255,11 +288,6 @@ def test_lab_city_rows_and_cache_key():
     assert (off["added_city"], off["n"]) == (0, 2)
     assert (on["added_city"], on["n"]) == (1, 3)
     assert (again["added_city"], again["n"]) == (0, 2)
-
-
-def test_public_insight_path_keeps_city_rows():
-    """Insight 02 는 인자를 주지 않는다. 지시서 범위 밖이라 동작을 바꾸지 않았다."""
-    assert _lab()["added_city"] == 1
 
 
 @pytest.mark.parametrize(

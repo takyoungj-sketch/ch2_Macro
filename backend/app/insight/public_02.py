@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+from app.feature_gates import PROFILE_CITY, feature_mode
 from app.regional_profile.market_size_lab import MIX_TYPES, PRICE_TYPES, compute_market_size
 
 _CACHE: dict[str, Any] | None = None
@@ -74,6 +75,11 @@ def public_insight_02(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _include_city() -> bool:
+    """공개 화면이라 요청자가 아니라 모드로만 판단한다(IMP-037)."""
+    return feature_mode(PROFILE_CITY) == "public"
+
+
 def _open_collective():
     from app.collective.db import get_collective_session_factory
 
@@ -91,6 +97,7 @@ def compute_insight_02() -> dict[str, Any]:
             profile_version=_PROFILE_VERSION,
             window_years=_WINDOW_YEARS,
             region_level=_REGION_LEVEL,
+            include_city=_include_city(),
         )
         return public_insight_02(raw)
     finally:
@@ -131,6 +138,7 @@ def compute_insight_02_scatter(a: str, b: str, metric: str) -> dict[str, Any]:
             scatter_a=sa,
             scatter_b=sb,
             scatter_metric=met,
+            include_city=_include_city(),
         )
     finally:
         db.close()

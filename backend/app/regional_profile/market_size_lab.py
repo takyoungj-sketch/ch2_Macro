@@ -15,6 +15,7 @@ from app.regional_profile.national_ranks import (
     city_bucket_from_sigungu,
     is_general_gu_code,
     is_legal_dong_without_ri_code,
+    split_city_codes,
 )
 
 MIX_TYPES = (
@@ -405,6 +406,10 @@ def _load_bundle(
     dropped_dong = 0
     added_city = 0
     gu_parents: set[str] = set()
+    if region_level == "sigungu" and not include_city:
+        # 구로 나뉜 시의 시 코드 줄은 sigungu level 에 있어도 뺀다(화성 41590).
+        city_codes = split_city_codes((r["region_code"], r["name_short"]) for r in rows)
+        rows = [r for r in rows if str(r["region_code"] or "").strip() not in city_codes]
     for r in rows:
         code = str(r["region_code"] or "").strip()
         if region_level == "beopjungri" and is_legal_dong_without_ri_code(code):
