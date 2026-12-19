@@ -2,9 +2,11 @@
 
     python oneoff/ldg002_recover_unjudged_land.py --check   --from 2025-12 --to 2026-11
     python oneoff/ldg002_recover_unjudged_land.py --dry-run --from ... --to ... --out DIR
-    python oneoff/ldg002_recover_unjudged_land.py --apply   --from ... --to ... --out DIR --expect N --expect-port P
+    python oneoff/ldg002_recover_unjudged_land.py --apply   --from ... --to ... --out DIR \\
+        --plan DRY_DIR/summary.json --expect-port P
 
 접속 주소는 환경 변수 DATABASE_URL(비밀번호 없는 URL, pgpass 사용) 하나다. .env 파일은 읽지 않는다.
+apply 는 dry-run 의 summary.json 과 달마다 건수가 같을 때만 그 달을 넣는다. 넣은 뒤 확인은 --check 다.
 종료 코드: 0 정상 / 1 --check 에서 진짜 누락 있음 / 2 기존 연결 행 지문이 달라짐 / 3 거절·중단.
 """
 
@@ -12,8 +14,8 @@ from __future__ import annotations
 
 import os
 
-# 라이브러리 import 가 환경을 바꿔도 영향받지 않게 먼저 잡아 둔다.
-_ENV_URL = os.environ.get("DATABASE_URL")
+# 라이브러리 import 전의 환경. import 뒤에 달라졌으면 실행하지 않는다.
+_ENV_BEFORE = dict(os.environ)
 
 import argparse  # noqa: E402
 import csv  # noqa: E402
@@ -33,12 +35,35 @@ from pathlib import Path  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import dotenv  # noqa: E402
+import dotenv.main  # noqa: E402
+
+
+def _no_dotenv(*args, **kwargs):
+    return False
+
+
+# db_utils 는 import 할 때 load_dotenv 로 backend/.env 와 기본 .env 를 읽는다. 판정 모듈을 가져오는 동안만 막는다.
+_LOADERS = (dotenv.load_dotenv, dotenv.main.load_dotenv)
+dotenv.load_dotenv = dotenv.main.load_dotenv = _no_dotenv
+
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.engine import make_url  # noqa: E402
 
 from ledger_supply_store import append  # noqa: E402
 from parcel_master import land_trait_link_missing as judge  # noqa: E402
 from parcel_master.cheongju_land_link_probe import SUPPORTED_ZONES, exclusion_reason  # noqa: E402
+
+dotenv.load_dotenv, dotenv.main.load_dotenv = _LOADERS
+
+
+def env_changes(before, after):
+    """값은 돌려주지 않는다. 달라진 키 이름만."""
+    return sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+
+
+_ENV_CHANGED = env_changes(_ENV_BEFORE, dict(os.environ))
+LIBPQ_VARIABLES = ("PGPASSWORD", "PGUSER", "PGDATABASE", "PGHOST", "PGPORT", "PGHOSTADDR", "PGSERVICE")
 
 FIRST_MONTH = date(2019, 1, 1)  # 연결 표는 2019년 계약부터다.
 RULE_VERSION = judge.RULE_VERSION_V2
@@ -153,8 +178,9 @@ def months(first, last):
 def check_url(raw):
     if not raw:
         raise Stop("환경 변수 DATABASE_URL 이 없다")
-    if os.environ.get("PGHOSTADDR") or os.environ.get("PGSERVICE"):
-        raise Stop("PGHOSTADDR·PGSERVICE 가 있으면 접속 대상이 바뀔 수 있어 거절한다")
+    present = [name for name in LIBPQ_VARIABLES if name in os.environ]
+    if present:
+        raise Stop(f"접속 정보는 DATABASE_URL 과 pgpass 에서만 받는다. 환경에서 지운다: {', '.join(present)}")
     url = make_url(raw)
     if not url.drivername.startswith("postgresql"):
         raise Stop("PostgreSQL 주소가 아니다")
@@ -309,16 +335,61 @@ def write_keys(writer, records, meta):
                          record["trait_asof"], record["price_year"]])
 
 
+def file_sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None
+
+
+def load_plan(path, header, spans):
+    """dry-run 의 summary.json 이 지금 실행과 같은 조건인지 보고 {달: 값}을 돌려준다."""
+    try:
+        plan = json.loads(Path(path).read_text(encoding="utf-8"))
+        if plan["mode"] != "dry-run" or plan["exit_code"] != 0 or "error" in plan:
+            raise Stop("--plan 은 정상으로 끝난 dry-run 의 summary.json 이어야 한다")
+        different = [name for name in
+                     ("from", "to", "keys_file_count", "keys_file_sha256", "code_commit", "rule_version", "ledger")
+                     if plan[name] != header[name]]
+        if different or not header["code_commit"]:
+            raise Stop(f"--plan 과 지금 실행이 다르다: {', '.join(different) or 'code_commit 모름'}")
+        months_by_name = {m["month"]: m for m in plan["months"]}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise Stop(f"--plan 을 읽을 수 없다: {type(exc).__name__}") from exc
+    if sorted(months_by_name) != [start[:7] for _, start, _ in spans]:
+        raise Stop("--plan 의 달 목록이 범위와 다르다")
+    return months_by_name
+
+
+def do_month(store, span, mode, keys, pairs, db, planned, writer, handle, summary, inserted):
+    """한 달을 읽고 판정해 (apply 면) 넣는다. 판정 기록은 이 함수가 끝나면 버려진다."""
+    _, start, stop = span
+    stats, records, meta = scan_month(store, span, mode, keys, pairs, db)
+    summary["months"].append(stats)
+    print(json.dumps(stats, ensure_ascii=False), flush=True)
+    if mode == "dry-run":
+        write_keys(writer, records, meta)
+    elif mode == "apply":
+        expected = planned[start[:7]]
+        if not records:
+            stats["inserted"] = 0  # 넣을 것이 없는 달(이미 들어간 달 포함). 다시 실행할 때 지나간다.
+        else:
+            different = [name for name in ("judged", "link_status", "price_status") if stats[name] != expected[name]]
+            if different:
+                reason = f"판정 결과가 --plan 과 다르다: {', '.join(different)}"
+                summary["stopped"] = {"month": start[:7], "reason": reason}
+                raise Stop(f"{start[:7]}: {reason}. 이 달과 뒤 달은 넣지 않았다")
+            stats["inserted"] = store.append_month(records, (start, stop))
+            inserted[start] = [record["transaction_hash"] for record in records]
+            write_keys(writer, records, meta)
+            handle.flush()
+            print(f"{start[:7]} inserted {stats['inserted']}", flush=True)
+    stats["peak_memory_gb"] = peak_memory_gb()
+
+
 def run(args, store, ledger_path):
     spans = months(args.from_month, args.to_month)
     mode = args.mode
     keys = read_keys(args.keys_file) if args.keys_file else None
     out = Path(args.out) if args.out else None
     key_name = "inserted_keys.csv.gz" if mode == "apply" else "would_insert_keys.csv.gz"
-    if out is not None:
-        out.mkdir(parents=True, exist_ok=True)
-        if (out / "summary.json").exists() or (out / key_name).exists():
-            raise Stop("--out 폴더에 이전 실행 결과가 있다. 새 폴더를 준다")
     if mode == "apply":
         database, port = store.server()
         if database != "land_stats" or port != args.expect_port:
@@ -326,8 +397,14 @@ def run(args, store, ledger_path):
 
     summary = {"started": datetime.now().isoformat(timespec="seconds"), "mode": mode,
                "from": args.from_month.strftime("%Y-%m"), "to": args.to_month.strftime("%Y-%m"),
-               "keys_file_count": None if keys is None else len(keys), "code_commit": code_commit(),
+               "keys_file_count": None if keys is None else len(keys),
+               "keys_file_sha256": file_sha256(args.keys_file), "code_commit": code_commit(),
                "rule_version": RULE_VERSION, "ledger": ledger_info(ledger_path), "months": []}
+    planned = load_plan(args.plan, summary, spans) if mode == "apply" else None
+    if out is not None:
+        out.mkdir(parents=True, exist_ok=True)
+        if (out / "summary.json").exists() or (out / key_name).exists():
+            raise Stop("--out 폴더에 이전 실행 결과가 있다. 새 폴더를 준다")
     handle = writer = db = None
     code = 0
     try:
@@ -339,34 +416,16 @@ def run(args, store, ledger_path):
         if mode != "check":
             db = open_ledger(ledger_path)
             pairs, _ = judge.ledger_generation_pairs(store.pairs(), db)
+        inserted = {}
         if mode == "apply":
             summary["fingerprint_before"] = fingerprints(store, spans, {})
-
-        pending = []
-        for span in spans:
-            stats, records, meta = scan_month(store, span, mode, keys, pairs, db)
-            summary["months"].append(stats)
-            print(json.dumps(stats, ensure_ascii=False), flush=True)
+        try:
+            for span in spans:
+                do_month(store, span, mode, keys, pairs, db, planned, writer, handle, summary, inserted)
+                gc.collect()
+        finally:
+            # 중간에 멈춰도 기존 행이 그대로인지 반드시 본다.
             if mode == "apply":
-                pending.append((span, stats, records, meta))  # 거래 행은 버리고 판정 기록만 남긴다.
-            elif mode == "dry-run":
-                write_keys(writer, records, meta)
-            gc.collect()
-
-        if mode == "apply":
-            total = sum(len(records) for _, _, records, _ in pending)
-            if total != args.expect:
-                raise Stop(f"넣을 행 {total} 이 --expect {args.expect} 와 다르다. 아무것도 넣지 않았다")
-            inserted = {}
-            try:
-                for (_, start, stop), stats, records, meta in pending:
-                    stats["inserted"] = store.append_month(records, (start, stop))
-                    inserted[start] = [record["transaction_hash"] for record in records]
-                    write_keys(writer, records, meta)
-                    handle.flush()
-                    print(f"{start[:7]} inserted {stats['inserted']}", flush=True)
-            finally:
-                # 중간에 멈춰도 기존 행이 그대로인지 반드시 본다.
                 summary["fingerprint_after"] = fingerprints(store, spans, inserted)
                 if summary["fingerprint_after"] != summary["fingerprint_before"]:
                     code = 2
@@ -403,13 +462,13 @@ def parse_args(argv):
     parser.add_argument("--to", dest="to_month", type=parse_month, required=True)
     parser.add_argument("--keys-file")
     parser.add_argument("--out")
-    parser.add_argument("--expect", type=int)
+    parser.add_argument("--plan")
     parser.add_argument("--expect-port", type=int)
     args = parser.parse_args(argv)
     if args.mode != "check" and not args.out:
         parser.error("--dry-run·--apply 는 --out 이 필요하다")
-    if args.mode == "apply" and (args.expect is None or args.expect_port is None):
-        parser.error("--apply 는 --expect 와 --expect-port 가 필요하다")
+    if args.mode == "apply" and (args.plan is None or args.expect_port is None):
+        parser.error("--apply 는 --plan 과 --expect-port 가 필요하다")
     return args
 
 
@@ -419,8 +478,10 @@ def main(argv=None):
     except SystemExit as exc:  # argparse 의 2 는 지문 불일치 코드와 겹친다.
         return 0 if exc.code in (0, None) else 3
     try:
+        if _ENV_CHANGED:
+            raise Stop(f"라이브러리 import 가 환경 변수를 바꿨다: {', '.join(_ENV_CHANGED)}")
         months(args.from_month, args.to_month)
-        url = check_url(_ENV_URL)
+        url = check_url(_ENV_BEFORE.get("DATABASE_URL"))
         if args.mode == "apply" and (url.port or 5432) != args.expect_port:
             raise Stop("DATABASE_URL 의 포트가 --expect-port 와 다르다")
         engine = make_engine(url, args.mode)
