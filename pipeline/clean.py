@@ -552,7 +552,7 @@ def map_beopjungri_codes(df: pd.DataFrame, region_maps: dict) -> pd.DataFrame:
         .astype(str)
         .str.strip()
         # 「평사리 (平沙)」처럼 괄호 앞을 띄우면 끝 토큰이 「(平沙)」가 되어 리를 못 찾는다(REG-004).
-        .str.replace(r"\s+(?=[(（])", "", regex=True)
+        .str.replace(r"(?<=[리동가읍면])\s+(?=[(（])", "", regex=True)
     )
     umd = (
         df.get(

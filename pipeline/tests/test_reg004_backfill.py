@@ -112,14 +112,17 @@ def test_hwaseong_old_address_is_not_guessed():
     assert codes("경기도 화성시 동탄구 여울동") == "4159710100"
 
 
-def coded_row(row_id, code, price=10, notes=None):
-    return {"id": row_id, "beopjungri_code": code, "price": price, "mapping_notes": notes}
+HERE_ADDR = {"addr1": "경기도", "addr2": "평택시", "addr3": "고덕면"}
+
+
+def coded_row(row_id, code, price=10, notes=None, **addr):
+    return {"id": row_id, "beopjungri_code": code, "price": price, "mapping_notes": notes, **HERE_ADDR, **addr}
 
 
 def plan_prices(resolved_codes, coded, keep=False):
-    rows = [{"id": i + 1, "price": 10} for i in range(len(resolved_codes))]
+    rows = [{"id": i + 1, "price": 10, **HERE_ADDR} for i in range(len(resolved_codes))]
     resolved = [("x", c) for c in resolved_codes]
-    return reg.plan_other(rows, resolved, region(), reg.twin_index(coded, ("price",)), ("price",),
+    return reg.plan_other(rows, resolved, region(), reg.twin_index(coded, ("price",), by_name=True), ("price",),
                           keep_duplicates=keep)
 
 
@@ -140,15 +143,16 @@ def test_same_trade_under_other_code_in_same_sido_is_duplicate():
 
 def test_other_sido_or_other_field_is_not_duplicate():
     same = {"beopjungri_code": "4159710100"}
-    assert plan_prices([same], [coded_row(9, "4729025321")])[0].action == "attach"
+    assert plan_prices([same], [coded_row(9, "4729025321", addr1="경상북도")])[0].action == "attach"
     assert plan_prices([same], [coded_row(9, "4159710100", price=11)])[0].action == "attach"
 
 
 def test_rows_attached_by_reg004_are_not_twins_so_second_run_is_zero():
     partial = {"sido_code": "41", "sigungu_code": "41220"}
     attached = coded_row(9, "4122025000", notes="x; reg004")
-    items = reg.plan_other([{"id": 1, "price": 10, "sido_code": "41", "sigungu_code": "41220"}], [("x", partial)],
-                           region(), reg.twin_index([attached], ("price",)), ("price",), keep_duplicates=False)
+    items = reg.plan_other([{"id": 1, "price": 10, "sido_code": "41", "sigungu_code": "41220", **HERE_ADDR}],
+                           [("x", partial)], region(), reg.twin_index([attached], ("price",), by_name=True),
+                           ("price",), keep_duplicates=False)
     assert items[0].action == "unresolved"
 
 
@@ -251,7 +255,48 @@ def test_apply_requires_expect_and_manifest():
 ])
 def test_different_lease_terms_are_different_trades(mine, theirs, action):
     code = {"beopjungri_code": "4159710100"}
-    rows = [{"id": 1, "price": 10, "lease_term_raw": mine}]
-    items = reg.plan_other(rows, [("x", code)], region(), reg.twin_index([coded_row(9, "4122025000")], ("price",)),
+    rows = [{"id": 1, "price": 10, "lease_term_raw": mine, **HERE_ADDR}]
+    twins = reg.twin_index([coded_row(9, "4122025000")], ("price",), by_name=True)
+    items = reg.plan_other(rows, [("x", code)], region(), twins,
                            ("price",), keep_duplicates=False, veto="lease_term_raw", vetoes={"9": theirs})
     assert items[0].action == action
+
+
+@pytest.mark.parametrize("addr,action", [
+    ({"addr3": "고덕동"}, "delete_duplicate"),  # 같은 시군구, 다른 읍면동
+    ({"addr2": "안성시"}, "attach"),  # 같은 시도, 다른 시군구
+    ({"addr1": "강원특별자치도"}, "attach"),
+])
+def test_other_ledger_twin_needs_same_sido_and_sigungu_name(addr, action):
+    items = plan_prices([{"beopjungri_code": "4159710100"}], [coded_row(9, "4122025000", **addr)])
+    assert items[0].action == action
+
+
+def test_gu_is_part_of_sigungu_name_and_blank_sigungu_never_matches():
+    base = {"addr1": "경기도", "addr2": "용인시", "addr3": "처인구"}
+    assert reg.place_of(base) != reg.place_of({**base, "addr3": "수지구"})
+    assert reg.place_of({"addr1": "경기도", "addr2": "", "addr3": "고덕면"}) == ""
+
+
+def test_cluster_code_is_most_frequent_then_smallest():
+    def tx(cluster, code):
+        return {"cluster_key": cluster, "beopjungri_code": code, "sido_code": code[:2]}
+
+    rows = [tx("a", "4122025000"), tx("a", "4159710100"), tx("a", "4159710100"),
+            tx("b", "4159710100"), tx("b", "4122025000"), tx("c", "")]
+    at = 1 + list(reg.CODE_WIDTHS).index("beopjungri_code")
+    for order in (rows, rows[::-1]):
+        assert [(x[0], x[at]) for x in reg.pick_cluster_codes(order)] == [("a", "4159710100"), ("b", "4122025000")]
+
+
+@pytest.mark.parametrize("address,changed", [
+    ("경상북도 경산시 진량읍 평사리 (平沙)", True),
+    ("경기도 평택시 고덕면 (가칭)", True),
+    ("경기도 평택시 국제화계획지구 (고덕)", False),
+])
+def test_paren_space_is_removed_only_after_admin_name(address, changed):
+    import re
+
+    pattern = re.search(r'str\.replace\(r"(\(\?<=.*?)", "", regex=True\)',
+                        Path(reg.clean.__file__).read_text(encoding="utf-8")).group(1)
+    assert (re.sub(pattern, "", address) != address) is changed

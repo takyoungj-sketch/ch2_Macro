@@ -4,7 +4,7 @@
 코드 찾기는 각 원장의 적재기와 같은 함수를 쓴다(토지 clean.py, 그 밖 region_mapping).
 법정동·리를 못 찾으면 이름이 하나로 정해지는 시군구(·읍면동) 코드까지만 채운다.
 붙였을 때 같은 거래가 이미 있으면 붙이지 않고 보관 표에 복사한 뒤 지운다.
-「같은 거래」: 토지는 새 코드의 hash가 있는 행. 그 밖의 원장은 붙일 법정동이 달라도 같은 시도 안에
+「같은 거래」: 토지는 새 코드의 hash가 있는 행. 그 밖의 원장은 붙일 법정동이 달라도 같은 시도·시군구 이름(place_of) 안에
 거래 칸(Ledger.dup_fields)이 모두 같은 코드 행(REG-004가 붙인 행 제외)이 있는 것.
 토지는 여기에 더해, 거래 칸이 모두 같은 코드 행의 법정동이 region_code_history에서 붙일 법정동의
 옛 코드이면 「이미 있음」이다.
@@ -363,24 +363,34 @@ def plan_land(rows: Sequence[dict], resolved: Sequence[tuple[str, dict]], region
     return items
 
 
-def dup_key(row: Mapping[str, Any], fields: Sequence[str], sido: str) -> tuple:
-    return (sido, *(text_of(row.get(f)) for f in fields))
+def dup_key(row: Mapping[str, Any], fields: Sequence[str], area: str) -> tuple:
+    return (area, *(text_of(row.get(f)) for f in fields))
+
+
+def place_of(row: Mapping[str, Any]) -> str:
+    """비토지 짝의 경계: 시도·시군구 이름. 구가 있는 시는 구까지. 시도나 시군구가 비면 ""(짝 없음)."""
+    parts = [clean._normalize_admin_label(text_of(row.get(c))).replace(" ", "") for c in ADDR[:3]]
+    if not (parts[0] and parts[1]):
+        return ""
+    return " ".join(parts if parts[2].endswith("구") else parts[:2])
 
 
 def sido_of(codes: Mapping[str, str]) -> str:
     return (codes.get("sido_code") or codes.get("beopjungri_code") or "")[:2]
 
 
-def twin_index(coded: Iterable[Mapping[str, Any]], fields: Sequence[str]) -> dict[tuple, list[str]]:
-    """(시도, 거래 칸) → 코드 행 "id:법정동" 목록. REG-004가 붙인 행은 뺀다.
+def twin_index(coded: Iterable[Mapping[str, Any]], fields: Sequence[str],
+               *, by_name: bool = False) -> dict[tuple, list[str]]:
+    """(지역, 거래 칸). 지역은 by_name이면 시도·시군구 이름(비토지), 아니면 시도 코드(토지) → 코드 행 "id:법정동" 목록. REG-004가 붙인 행은 뺀다.
 
     빼지 않으면 같은 실행에서 붙인 행이 2회차에 남은 빈 행의 짝이 되어 재검사가 실패한다.
     """
     out: dict[tuple, list[str]] = {}
     for r in coded:
         code = text_of(r["beopjungri_code"])
-        if code and MARKER not in text_of(r.get("mapping_notes")):
-            out.setdefault(dup_key(r, fields, code[:2]), []).append(f"{r['id']}:{code}")
+        area = place_of(r) if by_name else code[:2]
+        if code and area and MARKER not in text_of(r.get("mapping_notes")):
+            out.setdefault(dup_key(r, fields, area), []).append(f"{r['id']}:{code}")
     return out
 
 
@@ -395,7 +405,7 @@ def plan_other(rows: Sequence[dict], resolved: Sequence[tuple[str, dict]], regio
         for row, item in zip(rows, items):
             if item.twin or not item.codes:
                 continue
-            found = left.get(dup_key(row, fields, sido_of(item.codes)), [])
+            found = left.get(dup_key(row, fields, place_of(row)), [])
             code = item.codes.get("beopjungri_code")
             for i, twin in enumerate(found):
                 twin_id, twin_code = twin.split(":")
@@ -493,7 +503,9 @@ def fetch_twins(conn, ledger: Ledger, rows: Sequence[dict], resolved: Sequence[t
                    if c and r.get("contract_date") is not None and r.get(money) is not None})
     if not keys:
         return {}
-    extra = f", {column}" if column else ""
+    # fields가 원장의 거래 칸(비토지)이면 시도·시군구 이름으로 짝을 짓는다.
+    by_name = bool(ledger.dup_fields)
+    extra = "".join(f", {c}" for c in ((*ADDR[:3], column) if by_name else (column,)) if c)
     found = stream(
         conn, f"SELECT id, beopjungri_code, mapping_notes, {', '.join(fields)}{extra} FROM {ledger.table} "
               f"WHERE (contract_date, {money}, left(beopjungri_code, 2)) IN "
@@ -506,7 +518,7 @@ def fetch_twins(conn, ledger: Ledger, rows: Sequence[dict], resolved: Sequence[t
                 values_by_id[str(r["id"])] = text_of(r[column])
             yield r
 
-    return twin_index(collect(), fields)
+    return twin_index(collect(), fields, by_name=by_name)
 
 
 def build_plan(conn, ledger: Ledger, region: Region, *, keep_duplicates: bool) -> Plan:
@@ -638,11 +650,36 @@ def apply_plan(conn, plan: Plan) -> None:
            len(attach), "코드 붙이기")
     if ledger.name == "commercial":
         # collective_commercial/backfill_region_codes.py와 같이 cluster에도 붙인다(빈 cluster만).
-        execute(conn, f"UPDATE commercial_clusters c SET {', '.join(f'{k} = s.{k}' for k in CODE_WIDTHS)} FROM ("
-                      f"SELECT DISTINCT ON (t.cluster_key) t.cluster_key, {', '.join(f't.{k}' for k in CODE_WIDTHS)} "
-                      f"FROM {ledger.table} t JOIN reg004_plan p ON p.id = t.id WHERE t.beopjungri_code IS NOT NULL "
-                      "ORDER BY t.cluster_key, t.id) s WHERE c.cluster_key = s.cluster_key "
-                      "AND coalesce(btrim(c.beopjungri_code::text), '') = ''")
+        fill_clusters(conn, ledger.table)
+
+
+def pick_cluster_codes(rows: Iterable[Mapping[str, Any]]) -> list[tuple]:
+    """cluster마다 거래가 가장 많은 법정동, 같으면 작은 코드. (cluster_key, *CODE_WIDTHS) 목록."""
+    count: Counter = Counter()
+    for r in rows:
+        if text_of(r.get("beopjungri_code")):
+            count[(r["cluster_key"], *(text_of(r.get(k)) for k in CODE_WIDTHS))] += 1
+    at = 1 + list(CODE_WIDTHS).index("beopjungri_code")
+    best: dict[Any, tuple] = {}
+    for key, n in count.items():
+        rank = (-n, key[at], key[1:])
+        if key[0] not in best or rank < best[key[0]][0]:
+            best[key[0]] = (rank, key)
+    return [tuple(v or None for v in key) for _, (_, key) in sorted(best.items())]
+
+
+def fill_clusters(conn, table: str) -> None:
+    """이번에 붙인 거래가 있는 cluster 중 코드가 빈 것만, 그 cluster의 모든 거래를 세어 채운다."""
+    values = pick_cluster_codes(stream(
+        conn, f"SELECT cluster_key, {', '.join(CODE_WIDTHS)} FROM {table} WHERE cluster_key IN "
+              f"(SELECT t.cluster_key FROM {table} t JOIN reg004_plan p ON p.id = t.id)"))
+    if not values:
+        return
+    with conn.cursor() as cur:
+        execute_values(cur, f"UPDATE commercial_clusters c SET {', '.join(f'{k} = s.{k}' for k in CODE_WIDTHS)} "
+                            f"FROM (VALUES %s) AS s(cluster_key, {', '.join(CODE_WIDTHS)}) "
+                            "WHERE c.cluster_key = s.cluster_key "
+                            "AND coalesce(btrim(c.beopjungri_code::text), '') = ''", values, page_size=5000)
 
 
 def verify(conn, plan: Plan, region: Region, *, keep_duplicates: bool) -> None:
