@@ -420,3 +420,65 @@ def test_filtered_server_body_rows_equal_the_screen_request_rows_on_the_local_db
         assert len(server) == cell.stats.count
     finally:
         db.close()
+
+
+def _mixed_rows(count, zones=None, lands=None):
+    """하위 분류가 섞인 셀 행. 마지막 값은 3건뿐이다(5건 미만)."""
+    rows = _rows(count)
+    for position, row in enumerate(rows):
+        if zones:
+            row["zone_type"] = zones[-1] if position % (count // 3) == 7 else zones[position % (len(zones) - 1)]
+        if lands:
+            row["land_category"] = lands[position % len(lands)]
+    return rows
+
+
+@pytest.mark.parametrize("field_name, label, kwargs", [
+    ("zone_type", "용도지역", {"zones": ("2주", "1주", "준주", "3주")}),
+    ("land_category", "지목", {"lands": ("전", "답", "과수원", "목장용지")}),
+])
+def test_sub_group_tables_match_an_independent_sort_and_stay_inside_the_received_rows(field_name, label, kwargs):
+    rows = _mixed_rows(3000, **kwargs)
+    cell = land_cell.build_cell(land_query.CellKey(zone_type="주거", land_category="전"), 3000, rows)
+    assert cell.sent == land_cell.CELL_ROW_LIMIT == 1_800 and len({row["row_no"] for row in cell.rows}) == 1_800
+    (name, values), = cell.groups
+    counts = {}
+    for row in rows:
+        counts[row[field_name]] = counts.get(row[field_name], 0) + 1
+    assert name == label and values == sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    numbered = {row["row_no"]: row for row in cell.rows}
+    tables = dict(cell.sub_tables)
+    assert len(tables) == 2 * len(counts)
+    for value, count in counts.items():
+        for title, sign in (("높은", -1), ("낮은", 1)):
+            entries = tables[f"{value} 단가 {title} 순(만원/㎡)"]
+            # 같은 단가는 최근 계약이 먼저(입력 순서가 최근 순이다).
+            expected = sorted((row for row in rows if row[field_name] == value),
+                              key=lambda row: sign * row["unit_price_per_sqm"])[:5]
+            assert len(entries) == min(5, count)
+            for (number, price), row in zip(entries, expected):
+                got = numbered[number]
+                assert price == got["unit_price"] == land_cell.rounded(row["unit_price_per_sqm"], "unit_price")
+                assert got[field_name] == value and got["date"] == row["contract_date"].isoformat()
+                assert got["area"] == land_cell.rounded(row["area_sqm"], "area")
+    for count in counts.values():
+        assert count in land_cell.cell_numbers(cell)
+
+
+def test_sub_group_lines_appear_in_the_text_only_when_values_differ(ai2, basic, monkeypatch):
+    response = _basic(cells=_cells_for(60))
+    basic(response)
+    rows = _rows(60)
+    Fetch(monkeypatch, rows)
+    assert ai2.ask(_browser(response), _cell_scope()).status_code == 200
+    single = ai2.evidence
+    assert "셀 안 " not in _cell_part(single)
+    for position, row in enumerate(rows):
+        row["zone_type"] = "준주" if position % 4 == 0 else "2주"
+    Fetch(monkeypatch, rows)
+    assert ai2.ask(_browser(response), _cell_scope()).status_code == 200
+    mixed = _cell_part(ai2.evidence)
+    assert "셀 안 용도지역별 건수: 2주 45, 준주 15" in mixed and "셀 안 지목별" not in mixed
+    # 하위 표는 셀 전체 표 5개 바로 뒤에 온다.
+    assert mixed.index("금액 큰 순(만원):") < mixed.index("2주 단가 높은 순(만원/㎡):\n순위|행|값\n1|")
+    assert "준주 단가 낮은 순(만원/㎡):" in mixed

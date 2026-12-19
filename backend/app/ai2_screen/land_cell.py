@@ -32,6 +32,9 @@ CELL_ROW_LIMIT = 1_800
 # 셀 조회 마감은 재계산 마감(LandResult.deadline)의 남은 시간이다. 마감이 없는 경로에서만 이 값을 쓴다.
 CELL_SECONDS_WITHOUT_DEADLINE = 30.0
 SORT_TOP = 10
+# 셀 안에서 값이 둘 이상인 칸(용도지역·지목)은 값마다 단가 순 표를 더 둔다.
+SUB_TOP = 5
+SUB_DIMENSIONS: tuple[tuple[str, str], ...] = (("용도지역", "zone_type"), ("지목", "land_category"))
 
 # 상태: rows(행 있음) | absent(서버 매트릭스에 셀 없음·0건) | big | timeout | empty(셀 거래 0건) | failed
 ROWS, ABSENT, BIG, TIMEOUT, EMPTY, FAILED = "rows", "absent", "big", "timeout", "empty", "failed"
@@ -62,6 +65,10 @@ class CellData:
     # 서버 정렬 표: 이름 -> [(행 번호, 값)]
     tables: list[tuple[str, list[tuple[int, float]]]] = field(default_factory=list)
     by_year: list[tuple[int, int]] = field(default_factory=list)
+    # 하위 분류별 건수: 칸 이름 -> [(값, 셀 전체 건수)]. 값이 하나뿐인 칸은 넣지 않는다.
+    groups: list[tuple[str, list[tuple[str, int]]]] = field(default_factory=list)
+    # 하위 분류별 단가 정렬 표: 이름 -> [(행 번호, 단가)]
+    sub_tables: list[tuple[str, list[tuple[int, float]]]] = field(default_factory=list)
     distinct_land_category: int = 0
     distinct_zone_type: int = 0
     lots: tuple[str, ...] = ()
@@ -167,6 +174,25 @@ def _sort_key(kind: str) -> str:
     return {"unit_price": "unit_price_per_sqm", "area": "area_sqm", "price": "total_price_10k"}[kind]
 
 
+def _sub_picks(fetched: list[dict[str, Any]]) -> tuple[list, list[tuple[str, list[int]]]]:
+    """값이 둘 이상인 칸의 (값별 건수, 값별 단가 순 표의 행 위치). 같은 단가는 최근 계약이 먼저(안정 정렬)."""
+    groups, picked = [], []
+    for label, field_name in SUB_DIMENSIONS:
+        members: dict[str, list[int]] = {}
+        for index, row in enumerate(fetched):
+            members.setdefault(str(row.get(field_name) or "미표시"), []).append(index)
+        if len(members) < 2:
+            continue
+        ordered = sorted(members, key=lambda value: (-len(members[value]), value))
+        groups.append((label, [(value, len(members[value])) for value in ordered]))
+        for value in ordered:
+            priced = [index for index in members[value] if fetched[index].get("unit_price_per_sqm") is not None]
+            for title, descending in (("높은", True), ("낮은", False)):
+                best = sorted(priced, key=lambda index: fetched[index]["unit_price_per_sqm"], reverse=descending)
+                picked.append((f"{value} 단가 {title} 순(만원/㎡)", best[:SUB_TOP]))
+    return groups, picked
+
+
 def build_cell(key: CellKey, matrix_count: int, fetched: list[dict[str, Any]], seconds: float = 0.0) -> CellData:
     """가져온 셀 전체 행(최근 계약 순)에서 서버 정렬 표와 모델 행을 만든다."""
     total = len(fetched)
@@ -177,7 +203,8 @@ def build_cell(key: CellKey, matrix_count: int, fetched: list[dict[str, Any]], s
         indexed = [(index, row[field_name]) for index, row in enumerate(fetched) if row.get(field_name) is not None]
         indexed.sort(key=lambda item: -item[1] if descending else item[1])
         picked.append((name, [index for index, _ in indexed[:SORT_TOP]]))
-    in_tables = {index for _, indexes in picked for index in indexes}
+    groups, sub_picked = _sub_picks(fetched)
+    in_tables = {index for _, indexes in picked + sub_picked for index in indexes}
     # 표에 나온 거래는 받은 행에 꼭 넣고, 남는 자리를 최근 계약 순으로 채운다.
     if total <= CELL_ROW_LIMIT:
         chosen = list(range(total))
@@ -195,6 +222,10 @@ def build_cell(key: CellKey, matrix_count: int, fetched: list[dict[str, Any]], s
         (name, [(number_of[index], rounded(fetched[index][_sort_key(kind)], kind)) for index in indexes])
         for (name, kind, _), (_, indexes) in zip(SORT_TABLES, picked)
     ]
+    sub_tables = [
+        (name, [(number_of[index], rounded(fetched[index]["unit_price_per_sqm"], "unit_price")) for index in indexes])
+        for name, indexes in sub_picked
+    ]
     years = Counter(
         row["contract_year"] for row in fetched if row.get("contract_year") is not None
     )
@@ -204,7 +235,7 @@ def build_cell(key: CellKey, matrix_count: int, fetched: list[dict[str, Any]], s
     }))
     return CellData(
         key=key, status=ROWS, matrix_count=matrix_count, total=total, rows=rows, recent=min(recent, total),
-        tables=tables, by_year=sorted(years.items()),
+        tables=tables, by_year=sorted(years.items()), groups=groups, sub_tables=sub_tables,
         distinct_land_category=len({row.get("land_category") for row in fetched}),
         distinct_zone_type=len({row.get("zone_type") for row in fetched}),
         lots=lots, seconds=seconds,
@@ -303,9 +334,22 @@ def table_text(cell: CellData) -> list[str]:
     return lines
 
 
+def sub_table_text(cell: CellData) -> list[str]:
+    lines: list[str] = []
+    for name, entries in cell.sub_tables:
+        lines.append(f"{name}:")
+        lines.append("순위|행|값")
+        lines += [f"{rank}|{number}|{shown(value, 'unit_price')}" for rank, (number, value) in enumerate(entries, 1)]
+    return lines
+
+
 def cell_numbers(cell: CellData) -> list[float]:
     """근거 글에 적힌 건수(답 검증이 근거 숫자로 받는다)."""
     numbers: list[float] = [CELL_BIG, CELL_ROW_LIMIT, SORT_TOP, cell.matrix_count, cell.total, cell.sent, cell.recent]
     for year, count in cell.by_year:
         numbers.extend((year, count))
+    for _, values in cell.groups:
+        numbers.extend(count for _, count in values)
+    if cell.groups:
+        numbers.append(SUB_TOP)
     return numbers

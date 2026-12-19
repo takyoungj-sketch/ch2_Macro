@@ -382,6 +382,8 @@ def cell_lines(view: MatrixView, cell: land_cell.CellData) -> list[str]:
         "",
         f"셀 계약연도별 건수(달력연도, 셀 거래 {cell.total:,}건 기준): "
         + ", ".join(f"{year} {count:,}건" for year, count in cell.by_year),
+        *(f"셀 안 {label}별 건수: " + ", ".join(f"{value} {count:,}" for value, count in values)
+          for label, values in cell.groups),
         "",
         "셀 거래 행(행 번호는 1부터, 지번·원장 식별자는 뺌):",
         land_cell.csv_text(cell),
@@ -389,4 +391,10 @@ def cell_lines(view: MatrixView, cell: land_cell.CellData) -> list[str]:
         f"서버 정렬 표(셀 전체 {cell.total:,}건에서 정렬한 상위 {land_cell.SORT_TOP}건, 행 번호는 위 행 번호):",
         *land_cell.table_text(cell),
     ]
+    if cell.sub_tables:
+        labels = "·".join(label for label, _ in cell.groups)
+        lines += [
+            f"셀 안 {labels}별 서버 정렬 표(셀 전체에서 값마다 따로 정렬, 최대 {land_cell.SUB_TOP}건):",
+            *land_cell.sub_table_text(cell),
+        ]
     return lines
