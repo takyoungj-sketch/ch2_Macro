@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import date
-from typing import Any, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -40,6 +40,22 @@ def is_general_gu_code(code: str) -> bool:
     """일반구(비자치구): 5자리이면서 끝이 0이 아님. 청주 흥덕구 43113."""
     c = str(code or "").strip()
     return len(c) == 5 and c.isdigit() and not c.endswith("0")
+
+
+def split_city_codes(code_names: Iterable[tuple[str, str]]) -> set[str]:
+    """같은 목록에 일반구 자식이 있는 시 버킷 코드. 그 줄은 구와 같은 지역을 한 번 더 센다(IMP-037).
+
+    코드만 보면 증평(43745)이 영동군(43740)의 자식이 되므로, 자식 이름이 「시 이름 + 구」일 때만 인정한다.
+    """
+    names = {str(c).strip(): str(n or "").strip() for c, n in code_names}
+    out: set[str] = set()
+    for code, name in names.items():
+        if not is_general_gu_code(code):
+            continue
+        parent = city_bucket_from_sigungu(code)
+        if parent in names and name.startswith(names[parent] + " "):
+            out.add(parent)
+    return out
 
 
 def _rerank_packed(kept: list[list[Any]]) -> tuple[list[list[Any]], int, int]:
@@ -232,7 +248,10 @@ def fetch_national_ranks(
             city_packed = load_packed("city")
             packed, universe_n, n_per_capita = merge_city_parents_into_sigungu_ranks(packed, city_packed)
         else:
-            packed, universe_n, n_per_capita = _rerank_packed(packed)
+            city_codes = split_city_codes((r[0], r[1]) for r in packed)
+            packed, universe_n, n_per_capita = _rerank_packed(
+                [r for r in packed if str(r[0]).strip() not in city_codes]
+            )
         out_level = "sigungu"
     else:
         packed = load_packed(region_level)

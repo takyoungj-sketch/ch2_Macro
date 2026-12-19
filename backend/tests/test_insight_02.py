@@ -1,4 +1,10 @@
+from datetime import date
+
+import pytest
+
+from app.insight import public_02
 from app.insight.public_02 import public_insight_02
+from app.regional_profile import market_size_lab
 
 
 def test_public_insight_02_strips_lab_and_share():
@@ -76,3 +82,68 @@ def test_insight_02_bundle_not_time_series():
     assert any("인과" in x or "결론" in x for x in pack.limitations)
     joined = " ".join(pack.limitations)
     assert "시군구 r가 없습니다" not in joined
+
+
+# ── IMP-037: 「시 전체」가 닫히면 시 줄이 점·n 에 없다 ──────────────
+
+_SIGUNGU_ROWS = [
+    ("43113", "충북 청주시 흥덕구"),
+    ("41590", "경기 화성시"),
+    ("41591", "경기 화성시 만세구"),
+    ("11680", "서울 강남구"),
+]
+
+
+class _Result:
+    def __init__(self, rows=(), scalar=None):
+        self._rows = list(rows)
+        self._scalar = scalar
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        return self._rows
+
+    def scalar(self):
+        return self._scalar
+
+
+def _row(code, name):
+    totals = {t: {"amount": 10, "count": 1} for t in ("토지", "아파트")}
+    return {"region_code": code, "name_short": name, "totals": totals, "pop_raw": "1000", "prices": {}}
+
+
+class _Db:
+    def execute(self, stmt, params=None):
+        sql = str(stmt)
+        if "GROUP BY as_of_month" in sql:
+            return _Result(scalar=date(2026, 6, 1))
+        if "r.region_level = 'city'" in sql:
+            return _Result([_row(c, "충북 청주시") for c in params["codes"] if c == "43110"])
+        return _Result([_row(c, n) for c, n in _SIGUNGU_ROWS])
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize(
+    "mode,codes",
+    [
+        ("off", {"43113", "41591", "11680"}),
+        ("admin", {"43113", "41591", "11680"}),
+        ("public", {"43113", "43110", "41590", "41591", "11680"}),
+    ],
+)
+def test_insight_02_city_rows_follow_switch(monkeypatch, mode, codes):
+    monkeypatch.setenv("FEATURE_PROFILE_CITY", mode)
+    monkeypatch.setattr(public_02, "_open_collective", _Db)
+    monkeypatch.setattr(public_02, "_CACHE", None)
+    market_size_lab._BUNDLE.clear()
+    try:
+        summary = public_02.compute_insight_02()
+        scatter = public_02.compute_insight_02_scatter("토지", "아파트", "count")
+    finally:
+        market_size_lab._BUNDLE.clear()
+    assert {p["code"] for p in scatter["points"]} == codes
+    assert summary["n"] == len(codes)

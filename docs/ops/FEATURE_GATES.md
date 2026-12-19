@@ -9,7 +9,7 @@
 | `rent_regression` | 임대 단지 전세 보증금 회귀 | 회귀 탭 자리에 안내문 | `POST /api/rent/buildings/{key}/regression/run`, `POST /api/rent/regression/run` → 403 |
 | `land_regression` | 토지 회귀식 탭·실행·추천·예측 | 회귀 탭 미노출(안내문 없음) | `POST /api/paid/matrix-cell-transactions/regression`, `…/suggest`, `…/predict` → 403 |
 | `land_ledger_link` | 토지 거래–대장 연결(공시지가·연결 상태·복원 지번·CSV 열·연결 건수·회귀 변수 개별공시지가) | 「공시지가 표시」·회귀 변수 미노출 | 목록 응답에서 대장 8칸 제거. `trait_enrich=true`(목록·CSV)·`variables.assessed_land_price=true`(회귀·예측) → 403 |
-| `profile_city` (**기본 `off`**) | 지역 프로필 「시 전체」(AUD-39: 시 단위 건수·금액 두 배, IMP-037). 다시 켜는 순서: 2월 프로필 재생성 → 「시 전체 = 구 합」 숫자 확인 → `admin` 으로 화면 확인 → `public` | 검색의 「시」 후보 미노출, 주소로 열면 안내문, 전국 순위에 시 줄 없음(`admin` 이어도 순위는 `public` 에서만 섞음) | `GET /api/regional-profile?region_level=city` → 404. 랩 유형 거래규모의 시 부모 줄 제외 |
+| `profile_city` (**기본 `off`**) | 지역 프로필 「시 전체」(AUD-39: 시 단위 건수·금액 두 배, IMP-037). 다시 켜는 순서: 2월 프로필 재생성 → 「시 전체 = 구 합」 숫자 확인 → `admin` 으로 화면 확인 → `public` | 검색의 「시」 후보 미노출, 주소로 열면 안내문, 전국 순위에 시 줄 없음(`admin` 이어도 순위는 `public` 에서만 섞음) | `GET /api/regional-profile?region_level=city` → 404. 랩 유형 거래규모·공개 인사이트 02의 시 줄 제외(구로 나뉜 시의 시군구 코드 줄 포함, 인사이트는 `public`에서만 넣음) |
 
 - 모드: `public`(모두) · `admin`(관리자만, 따로 적지 않으면 기본) · `off`(관리자도 닫음).
 - 관리자: 로그인 계정 `users.role = admin`(OAuth 관리자 또는 staff 로그인) 또는 QA 토큰(`X-Qa-Audit-Token`). `/lab/` Nginx 비밀번호(D-061)와는 별개다.

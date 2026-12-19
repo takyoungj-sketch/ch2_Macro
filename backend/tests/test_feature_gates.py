@@ -40,8 +40,7 @@ def _clean_env(monkeypatch):
 
     for name in FEATURES:
         monkeypatch.delenv(f"FEATURE_{name.upper()}", raising=False)
-        source = settings if hasattr(settings, f"feature_{name}") else feature_gates.late_switches
-        monkeypatch.setattr(source, f"feature_{name}", "")
+        monkeypatch.setattr(settings, f"feature_{name}", "")
     monkeypatch.setattr(admin_auth, "_token_ok", lambda _r: False)
     yield
     from app.main import app
