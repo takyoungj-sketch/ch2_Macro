@@ -17,12 +17,17 @@ import os
 from typing import Callable
 
 from fastapi import HTTPException, Request
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.config import Settings
 
 RENT_REGRESSION = "rent_regression"
 LAND_REGRESSION = "land_regression"
 LAND_LEDGER_LINK = "land_ledger_link"
 COLLECTIVE_NEXT = "collective_next"
 AI2_SCREEN = "ai2_screen"
+PROFILE_CITY = "profile_city"
 
 MODES = ("public", "admin", "off")
 
@@ -34,11 +39,27 @@ FEATURES: dict[str, str] = {
     COLLECTIVE_NEXT: "admin",
     # AI2 화면 실험은 명시적으로 FEATURE_AI2_SCREEN=admin 으로 켠다.
     AI2_SCREEN: "off",
+    # AUD-39(시 단위 두 배). 2월 프로필 재생성 뒤 숫자 확인하면 admin → public. IMP-037
+    PROFILE_CITY: "off",
 }
 
 HIDDEN_DETAIL = "아직 공개하지 않은 기능입니다."
 
 _STATE_KEY = "ch2_is_admin"
+
+
+class _LateSwitches(BaseSettings):
+    """``Settings`` 에 칸이 없는 스위치. 같은 ``backend/.env`` 를 같은 방식으로 읽는다(IMP-037)."""
+
+    model_config = SettingsConfigDict(
+        env_file=Settings.model_config["env_file"],
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+    feature_profile_city: str = Field(default="", validation_alias="FEATURE_PROFILE_CITY")
+
+
+late_switches = _LateSwitches()
 
 
 def feature_mode(name: str) -> str:
@@ -49,7 +70,9 @@ def feature_mode(name: str) -> str:
     if raw is None:
         from app.config import settings
 
-        raw = getattr(settings, f"feature_{name}", "") or ""
+        attr = f"feature_{name}"
+        source = settings if hasattr(settings, attr) else late_switches
+        raw = getattr(source, attr, "") or ""
     raw = raw.strip().lower()
     return raw if raw in MODES else FEATURES[name]
 

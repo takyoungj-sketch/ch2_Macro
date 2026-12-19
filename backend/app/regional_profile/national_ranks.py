@@ -9,6 +9,8 @@ from typing import Any, Optional, Sequence
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.feature_gates import PROFILE_CITY, feature_mode
+
 ROW_FIELDS = (
     "code",
     "name",
@@ -225,8 +227,12 @@ def fetch_national_ranks(
     out_level = region_level
     if region_level in ("sigungu", "city"):
         packed = load_packed("sigungu")
-        city_packed = load_packed("city")
-        packed, universe_n, n_per_capita = merge_city_parents_into_sigungu_ranks(packed, city_packed)
+        # 응답이 public 캐시라 요청자가 아니라 모드로만 판단한다(IMP-037).
+        if feature_mode(PROFILE_CITY) == "public":
+            city_packed = load_packed("city")
+            packed, universe_n, n_per_capita = merge_city_parents_into_sigungu_ranks(packed, city_packed)
+        else:
+            packed, universe_n, n_per_capita = _rerank_packed(packed)
         out_level = "sigungu"
     else:
         packed = load_packed(region_level)

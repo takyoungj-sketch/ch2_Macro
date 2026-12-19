@@ -7,7 +7,7 @@ import AiAssistantPanel from "@ch2/ai-assistant/AiAssistantPanel";
 import { Ai2HeaderSlot } from "@ch2/ai2-entry/Ai2Entry";
 import { ActiveAiViewProvider, emptyAiContext, PublishAiContext } from "@ch2/ai-assistant/ActiveAiView";
 import { CH2_AI_ACTION_EVENT, type AiScreenAction } from "@ch2/ai-assistant/aiActions";
-import { fetchNationalRanks, fetchRegionalProfile, fetchRentProfileYearly, fetchTwinNeighbors, resolveRegionName } from "./api/profile";
+import { CITY_CLOSED_MESSAGE, fetchNationalRanks, fetchRegionalProfile, fetchRentProfileYearly, fetchTwinNeighbors, isCityClosedError, profileCityQuery, resolveRegionName } from "./api/profile";
 import RentYearlyTable from "./components/RentYearlyTable";
 import type { RegionLevel, RegionNameInfo, YearlyMix } from "./types";
 import IdentityHeader from "./components/IdentityHeader";
@@ -93,12 +93,18 @@ export default function App() {
     openRegion(region.level, region.code, region.originBeopCode);
   }, [openRegion]);
 
+  // IMP-037: 「시 전체」가 닫혀 있으면 프로필을 요청하지 않는다.
+  const cityOpenQuery = useQuery(profileCityQuery);
+  const isCity = selection?.regionLevel === "city";
+
   const profileQuery = useQuery({
     queryKey: ["regional-profile", selection?.regionLevel, selection?.regionCode],
     queryFn: () => fetchRegionalProfile({ regionLevel: selection!.regionLevel, regionCode: selection!.regionCode }),
-    enabled: !!selection,
+    enabled: !!selection && (!isCity || cityOpenQuery.data === true),
     retry: false,
   });
+  const cityClosed = isCity && (cityOpenQuery.data === false || isCityClosedError(profileQuery.error));
+  const profileLoading = profileQuery.isLoading || (isCity && cityOpenQuery.isPending);
 
   // 읍면동 프로필이 없는 동(전국 3곳)은 원래 10자리로 되돌린다.
   useEffect(() => {
@@ -263,18 +269,22 @@ export default function App() {
             </div>
           )}
 
-          {selection && profileQuery.isLoading && (
+          {selection && profileLoading && (
             <div className="card p-8 text-center text-slate-400">프로필을 불러오는 중...</div>
           )}
 
-          {selection && profileQuery.isError && (
+          {selection && cityClosed && (
+            <div className="card p-8 text-center text-slate-500 dark:text-slate-400">{CITY_CLOSED_MESSAGE}</div>
+          )}
+
+          {selection && profileQuery.isError && !cityClosed && (
             <div className="card p-8 text-center text-rose-500">
               프로필을 찾을 수 없습니다 ({shortName || selection.regionCode}). 아직 Profile v2 재빌드가 반영되지 않은
               지역일 수 있습니다.
             </div>
           )}
 
-          {selection && profileQuery.data && (
+          {selection && profileQuery.data && !cityClosed && (
             <div className="flex flex-col gap-5 xl:flex-row xl:items-start">
               <aside className="w-full shrink-0 xl:w-[21.5rem]">
                 <NationalRankCard

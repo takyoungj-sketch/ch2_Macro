@@ -19,6 +19,29 @@ export const DEFAULT_WINDOW_YEARS = 3;
 export const DEFAULT_TWIN_PROFILE_VERSION = "v2.1-national";
 export const DEFAULT_TWIN_WINDOW_YEARS = 3;
 
+/** IMP-037 — 「시 전체」가 닫혔을 때 서버 404 `detail` 과 같은 문장. */
+export const CITY_CLOSED_MESSAGE = "시 전체 보기는 잠시 닫혀 있습니다. 구를 골라 주세요.";
+
+export function isCityClosedError(err: unknown): boolean {
+  return isAxiosError(err) && (err.response?.data as { detail?: unknown } | undefined)?.detail === CITY_CLOSED_MESSAGE;
+}
+
+/** `profile_city` 스위치가 이 요청자에게 켜져 있는가. 읽지 못하면 꺼진 것으로 본다. */
+async function fetchProfileCityOpen(): Promise<boolean> {
+  try {
+    const { data } = await apiClient.get<{ features?: unknown }>("/features", { timeout: 5000 });
+    return Array.isArray(data?.features) && data.features.includes("profile_city");
+  } catch {
+    return false;
+  }
+}
+
+export const profileCityQuery = {
+  queryKey: ["features", "profile_city"],
+  queryFn: fetchProfileCityOpen,
+  staleTime: Infinity,
+};
+
 async function getRegionalProfile(
   regionLevel: RegionLevel,
   regionCode: string,
